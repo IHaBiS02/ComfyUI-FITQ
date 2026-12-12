@@ -234,7 +234,15 @@ def quantize_minimax_h3(
     ldlq_layers = 0
     rtn_fallback = 0
 
-    meta = {"quantizer": "comfyui-fitq", "format": fmt, "preset": preset}
+    # Preserve source safetensors header metadata (e.g. "config" containing pdd_steps for MiniMax-H3 PDD).
+    meta: dict[str, str] = {}
+    for sp in shards:
+        with safe_open(sp, framework="pt", device="cpu") as f:
+            src_meta = f.metadata() or {}
+            for mk, mv in src_meta.items():
+                if mk != "_quantization_metadata" and mk not in meta:
+                    meta[mk] = mv
+    meta.update({"quantizer": "comfyui-fitq", "format": fmt, "preset": preset})
     if sharded:
         writer = _ShardedWriter(destination, int(max_shard_gb * (1024 ** 3)), meta)
         single_ctx = None

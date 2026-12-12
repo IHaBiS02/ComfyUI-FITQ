@@ -24,7 +24,7 @@ from safetensors import safe_open
 from fitq_comfy.quantizer.calibrate import HessianDir
 from fitq_comfy.quantizer.convert import _StreamWriter, _hessian_for, _int8_weight, _json_tensor
 from fitq_comfy.quantizer.dit_profiles import count_blocks, detect_architecture, select_code
-from fitq_comfy.quantizer.ldlq import prepare_hessian
+from fitq_comfy.quantizer.ldlq import asymmetric_target_shift, prepare_hessian
 
 _FLOAT_DTYPES = {torch.float32, torch.float16, torch.bfloat16}
 
@@ -79,20 +79,54 @@ def _convrot_reverse_cholesky(hessian: torch.Tensor, damp: float, group_size: in
 
 
 @torch.no_grad()
+def dequantize_int8_convrot(
+    q_i8: torch.Tensor,
+    scale: torch.Tensor,
+    *,
+    group_size: int = 256,
+    dtype: torch.dtype = torch.bfloat16,
+    device: torch.device | str | None = None,
+) -> torch.Tensor:
+    """Inverse-rotate INT8-ConvRot weight back to standard linear weight basis [N, K]."""
+    dev = torch.device(device) if device is not None else q_i8.device
+    h_reg = _regular_hadamard(group_size, dtype=torch.float32, device=dev)
+    w_rot = q_i8.to(device=dev, dtype=torch.float32) * scale.to(device=dev, dtype=torch.float32)
+    # _regular_hadamard is symmetric orthogonal (H_reg == H_reg.T, H_reg @ H_reg = I).
+    return _convrot_rotate_cols(w_rot, h_reg, group_size).to(dtype=dtype)
+
+
+@torch.no_grad()
 def quantize_int8_convrot_matrix(
     weight: torch.Tensor,
     *,
     hessian: torch.Tensor | None = None,
+    C: torch.Tensor | None = None,
     group_size: int = 256,
     damp: float = 0.01,
+    gptaq_alpha: float = 1.0,
+    gptaq_damp: float | None = None,
+    gptaq_max_rel_shift: float | None = None,
     panel_size: int = 128,
 ) -> tuple[torch.Tensor, torch.Tensor, float]:
-    """Quantize [N, K] weight to INT8-ConvRot (group_size=256), with optional LDLQ."""
+    """Quantize [N, K] weight to INT8-ConvRot (group_size=256), with optional LDLQ / GPTAQ."""
     n, k = weight.shape
     if k % group_size != 0:
         raise ValueError(f"K={k} must be divisible by convrot group_size={group_size}")
+    if C is not None and hessian is None:
+        raise ValueError("Asymmetric GPTAQ shift (C) requires hessian (H_hat)")
 
     w_f32 = weight.detach().to(device="cpu", dtype=torch.float32)
+    if C is not None and gptaq_alpha != 0.0:
+        solve_dev = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
+        w_f32 = asymmetric_target_shift(
+            w_f32,
+            hessian,
+            C,
+            damp=damp if gptaq_damp is None else gptaq_damp,
+            alpha=gptaq_alpha,
+            max_rel_shift=gptaq_max_rel_shift,
+            device=solve_dev,
+        ).to(device="cpu", dtype=torch.float32)
     h_reg32 = _regular_hadamard(group_size, dtype=torch.float32, device="cpu")
     U = dead = None
     if hessian is not None:

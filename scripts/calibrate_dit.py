@@ -75,7 +75,8 @@ def main():
     ap.add_argument("--width", type=int, default=0, help="Calibration width override (0 = arch default)")
     ap.add_argument("--height", type=int, default=0, help="Calibration height override (0 = arch default)")
     ap.add_argument("--cfg", type=float, default=-1.0, help="CFG override (< 0 = arch default)")
-    ap.add_argument("--frames", type=int, default=5, help="Latent video frames for minimax_h3 (default: 5)")
+    ap.add_argument("--frames", type=int, default=22,
+                    help="Video frame count for minimax_h3 (snaps to 17k+5 grid at 24fps, default: 22)")
     ap.add_argument("--blocks-per-pass", type=int, default=0,
                     help="Max transformer blocks accumulated per pass (0 = auto safe default)")
     args = ap.parse_args()
@@ -157,10 +158,12 @@ def main():
     elif args.arch == "minimax_h3_image":
         latent_img = torch.zeros([1, 24, 1, h // 16, w // 16], device=mm.intermediate_device())
     elif args.arch == "minimax_h3":
-        latent_img = torch.zeros([1, 32, args.frames, h // 16, w // 16], device=mm.intermediate_device())
+        from comfy_extras.nodes_minimax_h3 import EmptyMiniMaxH3LatentAV
+        latent_img = EmptyMiniMaxH3LatentAV.execute(w, h, args.frames).result[0]["samples"]
     else:
         latent_img = torch.zeros([1, 4, h // 8, w // 8], device=mm.intermediate_device())
-    latent_img = comfy.sample.fix_empty_latent_channels(model, latent_img)
+    if args.arch != "minimax_h3":
+        latent_img = comfy.sample.fix_empty_latent_channels(model, latent_img)
 
     total_saved = 0
     for ci, cblocks in enumerate(chunks):
