@@ -478,3 +478,162 @@ class HybridIntegration(unittest.TestCase):
                 print(f"{name} {code} hybrid {ops_per_ms / hybrid_ms:.2f} TOPS "
                       f"({hybrid_ms:.2f} ms), fused {ops_per_ms / fused_ms:.2f} TOPS "
                       f"({fused_ms:.2f} ms)", flush=True)
+
+
+class CacheSafetyAndStrictLDLQ(unittest.TestCase):
+    def setUp(self):
+        ops.clear_caches()
+
+    def tearDown(self):
+        ops.clear_caches()
+
+    def test_half_scale_cache_repeated_hits_mults_gc_and_id_reuse(self):
+        import gc
+
+        s = torch.linspace(0.5, 2.0, 64, dtype=torch.float32)
+        # 1) Repeated lookups on the same multi-element tensor must hit cache without RuntimeError.
+        r1 = ops._scaled_eff_scale(s, 0.5)
+        r2 = ops._scaled_eff_scale(s, 0.5)
+        self.assertIs(r1, r2)
+        torch.testing.assert_close(r1, s * 0.5)
+
+        # 2) Distinct scale_mult values on the same tensor must not collide.
+        r_quarter = ops._scaled_eff_scale(s, 0.25)
+        r_one = ops._scaled_eff_scale(s, 1.0)
+        torch.testing.assert_close(r_quarter, s * 0.25)
+        self.assertIs(r_one, s)
+        self.assertIs(ops._scaled_eff_scale(s, 0.5), r1)
+
+        # 3) In-place mutation of a normal tensor must invalidate cache via _version.
+        s.mul_(3.0)
+        r3 = ops._scaled_eff_scale(s, 0.5)
+        self.assertIsNot(r3, r1)
+        torch.testing.assert_close(r3, s * 0.5)
+
+        # 4) Stale finalize token must NOT evict a newer entry occupying the same cache key (id reuse).
+        cache_key = (id(s), 0.5)
+        stale_token = ops._HALF_SCALE_CACHE[cache_key][0] - 1
+        ops._evict_half_scale(cache_key, stale_token)
+        self.assertIn(cache_key, ops._HALF_SCALE_CACHE)
+
+        # 5) Garbage collection evicts entry automatically.
+        del s, r1, r2, r3, r_quarter, r_one
+        gc.collect()
+        self.assertNotIn(cache_key, ops._HALF_SCALE_CACHE)
+
+    def test_inference_mode_scale_and_inplace_mutation(self):
+        with torch.inference_mode():
+            s = torch.linspace(0.5, 2.0, 64, dtype=torch.float32)
+            self.assertTrue(s.is_inference())
+            a = ops._scaled_eff_scale(s, 0.5)
+            torch.testing.assert_close(a, s * 0.5)
+            s.add_(1.0)
+            b = ops._scaled_eff_scale(s, 0.5)
+            torch.testing.assert_close(b, s * 0.5)
+            self.assertFalse(torch.allclose(a, b))
+            self.assertEqual(len(ops._HALF_SCALE_CACHE), 0)
+
+    def test_t4_repeated_inference_mode_inplace_and_multistep_cuda(self):
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8:
+            self.skipTest("Requires SM80+ CUDA GPU")
+        torch.manual_seed(0)
+        m, n, k = 256, 64, 64
+        code = "t4"
+        spec = CODE_SPECS[code]
+        packed = _streams(code, n, k, "cuda")
+        scale = (torch.rand(n, device="cuda", dtype=torch.float16) + 0.5)
+        sign_in = torch.randint(-10000, 10000, ((k + 31) // 32,), dtype=torch.int32, device="cuda")
+
+        # 1) Repeated t4 calls on normal tensors hit _HALF_SCALE_CACHE & _ACT_CACHE and match uncached bit-for-bit.
+        x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        ops.clear_caches()
+        y1 = ops.fitq_linear(x, packed, scale, code, spec.default_unit, 64, 1, sign_in, None)
+        y2 = ops.fitq_linear(x, packed, scale, code, spec.default_unit, 64, 1, sign_in, None)
+        ops.clear_caches()
+        y_uncached = ops.fitq_linear(x, packed, scale, code, spec.default_unit, 64, 1, sign_in, None)
+        self.assertTrue(torch.equal(y1, y2))
+        self.assertTrue(torch.equal(y1, y_uncached))
+
+        # 2) inference_mode() repeated calls + in-place mutation of inference activation & scale (no silent corruption).
+        with torch.inference_mode():
+            xi = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+            si = torch.rand(n, device="cuda", dtype=torch.float16) + 0.5
+            yi1 = ops.fitq_linear(xi, packed, si, code, spec.default_unit, 64, 1, sign_in, None)
+            yi2 = ops.fitq_linear(xi, packed, si, code, spec.default_unit, 64, 1, sign_in, None)
+            self.assertTrue(torch.equal(yi1, yi2))
+
+            # Mutate activation in-place inside inference_mode
+            xi.add_(1.5)
+            yi_mut = ops.fitq_linear(xi, packed, si, code, spec.default_unit, 64, 1, sign_in, None)
+            ops.clear_caches()
+            yi_mut_ref = ops.fitq_linear(xi.clone(), packed, si, code, spec.default_unit, 64, 1, sign_in, None)
+            self.assertTrue(torch.equal(yi_mut, yi_mut_ref))
+            self.assertFalse(torch.equal(yi1, yi_mut))
+
+            # Mutate scale in-place inside inference_mode
+            si.mul_(2.0)
+            yi_smut = ops.fitq_linear(xi, packed, si, code, spec.default_unit, 64, 1, sign_in, None)
+            ops.clear_caches()
+            yi_smut_ref = ops.fitq_linear(xi, packed, si.clone(), code, spec.default_unit, 64, 1, sign_in, None)
+            self.assertTrue(torch.equal(yi_smut, yi_smut_ref))
+            self.assertFalse(torch.equal(yi_mut, yi_smut))
+
+            # 3) Multi-step denoising loop simulation (5 steps, shared input across Q/K/V projections).
+            packed_k = _streams(code, n, k, "cuda")
+            packed_v = _streams(code, n, k, "cuda")
+            lat = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+            for _step in range(5):
+                q_out = ops.fitq_linear(lat, packed, scale, code, spec.default_unit, 64, 1, sign_in, None)
+                k_out = ops.fitq_linear(lat, packed_k, scale, code, spec.default_unit, 64, 1, sign_in, None)
+                v_out = ops.fitq_linear(lat, packed_v, scale, code, spec.default_unit, 64, 1, sign_in, None)
+                ops.clear_caches()
+                q_ref = ops.fitq_linear(lat.clone(), packed, scale, code, spec.default_unit, 64, 1, sign_in, None)
+                k_ref = ops.fitq_linear(lat.clone(), packed_k, scale, code, spec.default_unit, 64, 1, sign_in, None)
+                v_ref = ops.fitq_linear(lat.clone(), packed_v, scale, code, spec.default_unit, 64, 1, sign_in, None)
+                self.assertTrue(torch.equal(q_out, q_ref))
+                self.assertTrue(torch.equal(k_out, k_ref))
+                self.assertTrue(torch.equal(v_out, v_ref))
+                lat.mul_(0.9).add_(0.05)
+
+    def test_convert_strict_ldlq_and_coverage_stats(self):
+        from safetensors.torch import save_file
+        from fitq_comfy.quantizer.convert import convert_checkpoint
+
+        state = {
+            "blocks.0.attn.qkv.weight": torch.randn(64, 64, dtype=torch.bfloat16),
+            "blocks.0.mlp.fc1.weight": torch.randn(64, 64, dtype=torch.bfloat16),
+        }
+        h = torch.eye(64, dtype=torch.float32)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.safetensors"
+            dst = Path(tmp) / "dst.safetensors"
+            save_file(state, src)
+
+            # Partial Hessian dict without strict_ldlq -> 50% coverage reported cleanly.
+            stats_partial = convert_checkpoint(
+                src, dst, code="t4", beam=2, rot_in_max=64, hessians={"blocks.0.attn.qkv": h}
+            )
+            self.assertEqual(stats_partial["quantized_layers"], 2)
+            self.assertEqual(stats_partial["ldlq_layers"], 1)
+            self.assertEqual(stats_partial["rtn_fallback"], 1)
+            self.assertAlmostEqual(stats_partial["hessian_coverage"], 50.0)
+
+            # strict_ldlq=True with missing Hessian -> raises KeyError.
+            with self.assertRaises(KeyError):
+                convert_checkpoint(
+                    src, dst, code="t4", beam=2, rot_in_max=64,
+                    hessians={"blocks.0.attn.qkv": h}, strict_ldlq=True,
+                )
+
+            # strict_ldlq=True with empty Hessians -> raises ValueError.
+            with self.assertRaises(ValueError):
+                convert_checkpoint(src, dst, code="t4", beam=2, rot_in_max=64, strict_ldlq=True)
+
+            # strict_ldlq=True with complete Hessians -> 100% coverage.
+            stats_full = convert_checkpoint(
+                src, dst, code="t4", beam=2, rot_in_max=64,
+                hessians={"blocks.0.attn.qkv": h, "blocks.0.mlp.fc1": h}, strict_ldlq=True,
+            )
+            self.assertEqual(stats_full["ldlq_layers"], 2)
+            self.assertEqual(stats_full["rtn_fallback"], 0)
+            self.assertAlmostEqual(stats_full["hessian_coverage"], 100.0)

@@ -26,6 +26,8 @@ def main():
     parser.add_argument("--rot-out", type=int, default=1)
     parser.add_argument("--beam", type=int, choices=range(1, 129), metavar="1..128")
     parser.add_argument("--hessians", type=Path, help="Optional Hessian directory or torch.save dict for LDLQ")
+    parser.add_argument("--strict-ldlq", action="store_true",
+                        help="Fail immediately if any quantized layer is missing a matching Hessian")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     if args.hessians is None:
@@ -36,7 +38,7 @@ def main():
         hessians = torch.load(args.hessians, map_location="cpu", weights_only=True, mmap=True)
     convert_checkpoint(args.source, args.destination, preset=args.preset, code=args.code,
                        rot_in_max=args.rot_in_max, rot_out=args.rot_out, beam=args.beam,
-                       hessians=hessians)
+                       hessians=hessians, strict_ldlq=args.strict_ldlq)
 
 
 if __name__ == "__main__":

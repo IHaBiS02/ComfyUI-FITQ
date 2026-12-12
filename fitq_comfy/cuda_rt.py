@@ -10,6 +10,7 @@ import importlib.util
 import math
 import os
 import re
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -152,13 +153,82 @@ def _cache():
     return directory
 
 
-def _cuda_home():
-    return Path(torch.__file__).resolve().parent.parent / "nvidia" / "cu13"
+def _cuda_lib_dirs() -> list[Path]:
+    site = Path(torch.__file__).resolve().parent.parent
+    candidates = [
+        site / "nvidia" / "cu13" / "lib",
+        site / "nvidia" / "cuda_runtime" / "lib",
+        site / "nvidia" / "cuda_nvrtc" / "lib",
+    ]
+    for env_var in ("CUDA_HOME", "CUDA_PATH"):
+        val = os.environ.get(env_var)
+        if val:
+            base = Path(val)
+            candidates.extend((base / "lib64", base / "lib"))
+    candidates.extend((Path("/usr/local/cuda/lib64"), Path("/usr/local/cuda/lib")))
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for d in candidates:
+        if d.is_dir() and d not in seen:
+            seen.add(d)
+            out.append(d)
+    return out
 
 
-def _ptxas():
+def _cuda_include_dirs() -> list[Path]:
+    site = Path(torch.__file__).resolve().parent.parent
+    candidates = [
+        site / "nvidia" / "cu13" / "include",
+        site / "nvidia" / "cuda_runtime" / "include",
+        site / "nvidia" / "cuda_nvrtc" / "include",
+    ]
     triton = importlib.util.find_spec("triton")
-    return Path(triton.origin).parent / "backends" / "nvidia" / "bin" / "ptxas"
+    if triton is not None and triton.origin:
+        candidates.append(Path(triton.origin).parent / "backends" / "nvidia" / "include")
+    for env_var in ("CUDA_HOME", "CUDA_PATH"):
+        val = os.environ.get(env_var)
+        if val:
+            candidates.append(Path(val) / "include")
+    candidates.append(Path("/usr/local/cuda/include"))
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for d in candidates:
+        if d.is_dir() and d not in seen:
+            seen.add(d)
+            out.append(d)
+    return out
+
+
+def _find_cuda_lib(sonames: tuple[str, ...]) -> Path:
+    for d in _cuda_lib_dirs():
+        for name in sonames:
+            p = d / name
+            if p.is_file():
+                return p
+    raise FileNotFoundError(
+        f"Could not locate any of {sonames} in {_cuda_lib_dirs()}. "
+        "ComfyUI-FITQ CUDA runtime currently requires Linux with CUDA 12 or CUDA 13 libraries."
+    )
+
+
+def _ptxas() -> Path:
+    triton = importlib.util.find_spec("triton")
+    if triton is not None and triton.origin:
+        p = Path(triton.origin).parent / "backends" / "nvidia" / "bin" / "ptxas"
+        if p.is_file():
+            return p
+    for env_var in ("CUDA_HOME", "CUDA_PATH"):
+        val = os.environ.get(env_var)
+        if val:
+            p = Path(val) / "bin" / "ptxas"
+            if p.is_file():
+                return p
+    found = shutil.which("ptxas")
+    if found:
+        return Path(found)
+    raise FileNotFoundError(
+        "Could not locate ptxas (checked Triton bundled binary, CUDA_HOME/bin, and PATH)."
+    )
 
 
 def _key(source, *settings):
@@ -182,17 +252,25 @@ def _build_cached(target, command, files=None):
 
 @lru_cache(maxsize=1)
 def _extension():
+    if os.name != "posix":
+        raise RuntimeError(
+            "ComfyUI-FITQ NVRTC/g++ runtime builder currently supports Linux (POSIX) only; "
+            "CPU/PyTorch eager fallback remains available."
+        )
+    if shutil.which("g++") is None:
+        raise FileNotFoundError("g++ not found on PATH; install g++ to compile the FITQ CUDA runtime wrapper.")
     source = _SOURCE / "fitq_rt_ext.cpp"
     torch_home = Path(torch.__file__).resolve().parent
-    cuda = _cuda_home()
+    cudart = _find_cuda_lib(("libcudart.so.13", "libcudart.so.12", "libcudart.so"))
+    inc_flags = [f"-I{d}" for d in _cuda_include_dirs()]
     flags = [
         "-std=c++20", "-O3", "-shared", "-fPIC", "-fvisibility=hidden",
         f"-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}",
         f"-I{sysconfig.get_path('include')}", f"-I{torch_home / 'include'}",
-        f"-I{_ptxas().parent.parent / 'include'}", str(source),
+        *inc_flags, str(source),
         f"-L{torch_home / 'lib'}", f"-Wl,-rpath,{torch_home / 'lib'}",
-        f"-L{cuda / 'lib'}", f"-Wl,-rpath,{cuda / 'lib'}",
-        "-lc10_cuda", "-lc10", "-l:libcudart.so.13", "-ldl",
+        f"-L{cudart.parent}", f"-Wl,-rpath,{cudart.parent}",
+        "-lc10_cuda", "-lc10", f"-l:{cudart.name}", "-ldl",
     ]
     compiler = subprocess.check_output(["g++", "--version"], text=True)
     key = _key(source.read_bytes(), torch.__version__, sys.version, compiler, *flags)
@@ -205,7 +283,8 @@ def _extension():
 
 
 def _nvrtc():
-    lib = ct.CDLL(str(_cuda_home() / "lib" / "libnvrtc.so.13"))
+    nvrtc_path = _find_cuda_lib(("libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.so"))
+    lib = ct.CDLL(str(nvrtc_path))
     ptr, string, size = ct.c_void_p, ct.c_char_p, ct.c_size_t
     signatures = {
         "nvrtcVersion": [ct.POINTER(ct.c_int), ct.POINTER(ct.c_int)],

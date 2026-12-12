@@ -25,23 +25,51 @@ _CENTERED_SPEC = {
 }
 _ACT_CACHE = None
 _ACT_CACHE_TOKEN = 0
-_HALF_SCALE_CACHE: "weakref.WeakKeyDictionary[torch.Tensor, tuple[int, torch.Tensor]]" = weakref.WeakKeyDictionary()
+_HALF_SCALE_CACHE: dict[tuple[int, float], tuple[int, "weakref.ref[torch.Tensor]", int, torch.Tensor]] = {}
+_HALF_SCALE_TOKEN = 0
 _DECODE_STREAMS: dict[int, torch.cuda.Stream] = {}
 
 
+def _evict_half_scale(cache_key: tuple[int, float], token: int) -> None:
+    entry = _HALF_SCALE_CACHE.get(cache_key)
+    if entry is not None and entry[0] == token:
+        _HALF_SCALE_CACHE.pop(cache_key, None)
+
+
 def _scaled_eff_scale(eff_scale: torch.Tensor, scale_mult: float) -> torch.Tensor:
+    global _HALF_SCALE_TOKEN
     if scale_mult == 1.0:
         return eff_scale
+    if eff_scale.is_inference():
+        return eff_scale * scale_mult
     ver = eff_scale._version
-    cached = _HALF_SCALE_CACHE.get(eff_scale)
-    if cached is not None and cached[0] == ver and cached[1].device == eff_scale.device:
-        return cached[1]
+    cache_key = (id(eff_scale), float(scale_mult))
+    entry = _HALF_SCALE_CACHE.get(cache_key)
+    if (
+        entry is not None
+        and entry[1]() is eff_scale
+        and entry[2] == ver
+        and entry[3].device == eff_scale.device
+        and entry[3].dtype == eff_scale.dtype
+        and entry[3].shape == eff_scale.shape
+    ):
+        return entry[3]
     scaled = eff_scale * scale_mult
     try:
-        _HALF_SCALE_CACHE[eff_scale] = (ver, scaled)
+        ref = weakref.ref(eff_scale)
     except TypeError:
-        pass
+        return scaled
+    _HALF_SCALE_TOKEN += 1
+    token = _HALF_SCALE_TOKEN
+    _HALF_SCALE_CACHE[cache_key] = (token, ref, ver, scaled)
+    weakref.finalize(eff_scale, _evict_half_scale, cache_key, token)
     return scaled
+
+
+def clear_caches() -> None:
+    """Explicitly drop cached activation and weight-scale entries (e.g. after model patching/offload)."""
+    _clear_act_cache()
+    _HALF_SCALE_CACHE.clear()
 
 
 def _decode_stream(device: torch.device) -> torch.cuda.Stream:
@@ -66,7 +94,7 @@ def _evict_act_cache(token):
 
 def _cached_fwht_quant_i8(x_orig, x_flat, sign_in, rot_in, act_code, sign_in_key):
     global _ACT_CACHE, _ACT_CACHE_TOKEN
-    can_cache = (rot_in == 1 or sign_in_key is not None)
+    can_cache = (not x_orig.is_inference()) and (rot_in == 1 or sign_in_key is not None)
     if can_cache:
         stream_id = torch.cuda.current_stream(x_orig.device).cuda_stream
         key = (

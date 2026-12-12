@@ -72,6 +72,8 @@ def main() -> None:
     ap.add_argument("--rot-out", type=int, default=1, help="FITQ output Hadamard block size (default: 1)")
     ap.add_argument("--hessians", type=Path, default=None, help="Hessian directory (auto-created/reused when LDLQ enabled)")
     ap.add_argument("--no-ldlq", action="store_true", help="Skip Hessian calibration and quantize with RTN only")
+    ap.add_argument("--strict-ldlq", action="store_true",
+                    help="Fail if any quantized FITQ layer is missing a matching Hessian")
     ap.add_argument("--clip", type=Path, default=None, help="Optional text encoder path for calibration")
     ap.add_argument("--calib-steps", type=int, default=4, help="Denoising steps per calibration prompt (default: 4)")
     ap.add_argument("--calib-prompts", type=int, default=2, help="Number of calibration prompts (default: 2)")
@@ -167,6 +169,8 @@ def main() -> None:
             cmd += ["--preset", args.preset]
         if hessian_dir is not None:
             cmd += ["--hessians", str(hessian_dir)]
+        if args.strict_ldlq:
+            cmd.append("--strict-ldlq")
     else:
         cmd = [
             sys.executable,

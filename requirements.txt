@@ -1,3 +1,6 @@
+# Accelerated SM80+ CUDA runtime currently targets Linux with g++ and CUDA 12/13
+# (PyTorch cu12x/cu130 wheels or system CUDA toolkit + Triton ptxas).
+# CPU / eager fallback works on any platform with PyTorch >= 2.4.
 torch>=2.4.0
 numpy>=1.26.0
 safetensors>=0.4.3

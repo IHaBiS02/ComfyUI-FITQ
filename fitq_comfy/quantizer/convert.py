@@ -92,7 +92,7 @@ def _hessian_for(hessians, key, expected_k=None):
 
 @torch.no_grad()
 def convert_checkpoint(source, destination, *, preset="balanced", code=None, rot_in_max=1024,
-                       rot_out=1, beam=None, hessians=None):
+                       rot_out=1, beam=None, hessians=None, strict_ldlq=False):
     """Write a ComfyUI mixed-precision safetensors checkpoint atomically."""
     source, destination = Path(source), Path(destination)
     if source.resolve() == destination.resolve():
@@ -105,10 +105,12 @@ def convert_checkpoint(source, destination, *, preset="balanced", code=None, rot
         raise ValueError("Unknown FITQ preset or code")
     if beam is not None and not 1 <= beam <= 128:
         raise ValueError("beam must be between 1 and 128")
+    if strict_ldlq and not hessians:
+        raise ValueError("strict_ldlq=True requires non-empty hessians")
     rot_cap = 1 << (rot_in_max.bit_length() - 1)
     hessians = {} if hessians is None else hessians
     started = time.perf_counter()
-    quantized = weight_count = fitq_bytes = 0
+    quantized = ldlq_layers = rtn_fallback = weight_count = fitq_bytes = 0
 
     with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".fitq-") as work:
         output = Path(work) / "checkpoint.safetensors"
@@ -167,6 +169,14 @@ def convert_checkpoint(source, destination, *, preset="balanced", code=None, rot
                 if n % rot_out:
                     raise ValueError(f"{layer}: rot_out={rot_out} must divide N={n}")
                 hessian = _hessian_for(hessians, key, expected_k=k)
+                if hessian is None:
+                    if strict_ldlq:
+                        raise KeyError(
+                            f"Missing Hessian for quantized layer {layer!r} (expected K={k}) with strict_ldlq=True"
+                        )
+                    rtn_fallback += 1
+                else:
+                    ldlq_layers += 1
                 q = quantize_matrix(weight, selected, H=hessian, rot_in=min(k & -k, rot_cap),
                                     rot_out=rot_out, beam=beam)
                 start = writer.offset
@@ -200,12 +210,19 @@ def convert_checkpoint(source, destination, *, preset="balanced", code=None, rot
             writer.finish(output, metadata)
         os.replace(output, destination)
 
+    coverage = (100.0 * ldlq_layers / quantized) if quantized else 0.0
     stats = {
         "architecture": architecture, "quantized_layers": quantized,
+        "ldlq_layers": ldlq_layers, "rtn_fallback": rtn_fallback,
+        "hessian_coverage": coverage,
         "file_size": destination.stat().st_size,
         "effective_bpw": 8 * fitq_bytes / weight_count if weight_count else 0.0,
         "elapsed_seconds": time.perf_counter() - started,
     }
+    logging.info(
+        "Quantized layers: %d | LDLQ layers: %d | RTN fallback: %d | Hessian coverage: %.2f%%",
+        quantized, ldlq_layers, rtn_fallback, coverage,
+    )
     logging.info("%d FITQ layers, %.2f MiB file, %.3f effective bpw, %.1fs",
                  quantized, stats["file_size"] / 2**20, stats["effective_bpw"], stats["elapsed_seconds"])
     return stats
