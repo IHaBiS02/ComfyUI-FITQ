@@ -9,7 +9,7 @@ from comfy_kitchen.tensor.base import (
 )
 
 from .encoder import quantize_matrix
-from .ops import _ACT_CODES, _sign_bytes, fitq_dequantize, fitq_linear
+from .ops import _ACT_CODES, _sign_bytes, centered_eff_scale, fitq_dequantize, fitq_linear
 
 
 def _sign_fingerprint(sign: torch.Tensor | None) -> bytes | None:
@@ -33,6 +33,7 @@ class FITQLayout(QuantizedLayout):
         eff_scale: torch.Tensor | None = None
         transposed: bool = False
         sign_in_key: bytes | None = None
+        eff_scale_centered: torch.Tensor | None = None
 
         def _tensor_fields(self):
             return [f.name for f in fields(self) if isinstance(getattr(self, f.name), torch.Tensor)]
@@ -58,9 +59,10 @@ class FITQLayout(QuantizedLayout):
         sign_in_t = None if q.sign_in is None else q.sign_in.view(torch.int32)
         sign_out_t = None if q.sign_out is None else q.sign_out.view(torch.int32)
         eff_scale = q.s_row.float().mul_(q.unit)
+        eff_scale_c = centered_eff_scale(q.code, eff_scale)
         params = cls.Params(q.s_row, tensor.dtype, tuple(tensor.shape), q.code, q.unit,
                             q.rot_in, q.rot_out, sign_in_t, sign_out_t, eff_scale,
-                            False, _sign_fingerprint(sign_in_t))
+                            False, _sign_fingerprint(sign_in_t), eff_scale_c)
         return q.streams, params
 
     @classmethod
@@ -99,7 +101,8 @@ class FITQLayout(QuantizedLayout):
         return fitq_linear(x, weight._qdata, p.scale, p.code, p.unit, p.rot_in, p.rot_out,
                            p.sign_in, p.sign_out, bias=bias, input_act=input_act,
                            residual=residual, residual_scale=residual_scale,
-                           eff_scale=p.eff_scale, sign_in_key=p.sign_in_key)
+                           eff_scale=p.eff_scale, sign_in_key=p.sign_in_key,
+                           eff_scale_centered=p.eff_scale_centered)
 
 
 def _is_fitq(weight):

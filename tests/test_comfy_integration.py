@@ -581,11 +581,30 @@ class CacheSafetyAndStrictLDLQ(unittest.TestCase):
             # 3) Multi-step denoising loop simulation (5 steps, shared input across Q/K/V projections).
             packed_k = _streams(code, n, k, "cuda")
             packed_v = _streams(code, n, k, "cuda")
+            eff_s = scale.float() * spec.default_unit
+            eff_sc = ops.centered_eff_scale(code, eff_s)
+            self.assertIsNotNone(eff_sc)
+            self.assertIsNone(ops.centered_eff_scale("t3p5", eff_s))
             lat = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
             for _step in range(5):
-                q_out = ops.fitq_linear(lat, packed, scale, code, spec.default_unit, 64, 1, sign_in, None)
-                k_out = ops.fitq_linear(lat, packed_k, scale, code, spec.default_unit, 64, 1, sign_in, None)
-                v_out = ops.fitq_linear(lat, packed_v, scale, code, spec.default_unit, 64, 1, sign_in, None)
+                ops.reset_cache_stats()
+                with ops.shared_activation_scope():
+                    q_out = ops.fitq_linear(lat, packed, scale, code, spec.default_unit, 64, 1, sign_in, None,
+                                            eff_scale=eff_s, eff_scale_centered=eff_sc, sign_in_key=b"k")
+                    k_out = ops.fitq_linear(lat, packed_k, scale, code, spec.default_unit, 64, 1, sign_in, None,
+                                            eff_scale=eff_s, eff_scale_centered=eff_sc, sign_in_key=b"k")
+                    v_out = ops.fitq_linear(lat, packed_v, scale, code, spec.default_unit, 64, 1, sign_in, None,
+                                            eff_scale=eff_s, eff_scale_centered=eff_sc, sign_in_key=b"k")
+                st = ops.cache_stats()
+                self.assertEqual(st["act_misses"], 1)
+                self.assertEqual(st["act_hits"], 2)
+                self.assertEqual(st["act_bypass_inference"], 0)
+                if cuda_rt.has_cutlass_int8(lat.device):
+                    self.assertEqual(st["scale_precomputed"], 3)
+                    self.assertEqual(st["scale_bypass_inference"], 0)
+                # Exiting shared_activation_scope() must have cleared _ACT_CACHE.
+                self.assertIsNone(ops._ACT_CACHE)
+
                 ops.clear_caches()
                 q_ref = ops.fitq_linear(lat.clone(), packed, scale, code, spec.default_unit, 64, 1, sign_in, None)
                 k_ref = ops.fitq_linear(lat.clone(), packed_k, scale, code, spec.default_unit, 64, 1, sign_in, None)

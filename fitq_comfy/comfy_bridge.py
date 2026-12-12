@@ -6,7 +6,7 @@ import math
 import torch
 
 from .cuda_rt import _rotation
-from .ops import _add_residual
+from .ops import _add_residual, centered_eff_scale, clear_caches
 from .spec import _spec
 
 
@@ -69,9 +69,11 @@ def install_comfy_fitq():
                 sign_in = pop("weight_sign_in", torch.int32, ((k + 31) // 32,), rot_in > 1)
                 sign_out = pop("weight_sign_out", torch.int32, ((n + 31) // 32,), rot_out > 1)
                 state_dict.pop(meta_key)
+                eff_scale = scale.float().mul_(unit)
                 params = FITQLayout.Params(scale, module.factory_kwargs["dtype"], (n, k),
                                            code.name, unit, rot_in, rot_out, sign_in, sign_out,
-                                           scale.float().mul_(unit), False, _sign_fingerprint(sign_in))
+                                           eff_scale, False, _sign_fingerprint(sign_in),
+                                           centered_eff_scale(code.name, eff_scale))
                 module.quant_format = "fitq"
                 module.layout_type = "FITQLayout"
                 module._full_precision_mm_config = conf.get("full_precision_matrix_mult", False)
@@ -169,6 +171,23 @@ def install_comfy_fitq():
             return resolve_vbar_original(s, dtype, device, bias_dtype, compute_dtype, want_requant=want_requant)
 
         ops.resolve_cast_module_with_vbar = resolve_vbar
+
+    try:
+        from comfy import model_patcher
+        for method_name in ("unpatch_model", "partially_unload", "patch_model"):
+            orig_method = getattr(model_patcher.ModelPatcher, method_name, None)
+            if orig_method is not None and not getattr(orig_method, "_fitq_cache_wrapped", False):
+                @wraps(orig_method)
+                def _wrapped_mp(self, *args, _orig=orig_method, **kwargs):
+                    clear_caches()
+                    try:
+                        return _orig(self, *args, **kwargs)
+                    finally:
+                        clear_caches()
+                _wrapped_mp._fitq_cache_wrapped = True
+                setattr(model_patcher.ModelPatcher, method_name, _wrapped_mp)
+    except Exception:
+        pass
 
     quant_ops.register_layout_class("FITQLayout", FITQLayout)
     quant_ops.QUANT_ALGOS["fitq"] = {
