@@ -66,30 +66,50 @@ def _convrot_reverse_cholesky(
     else:
         gpu = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
 
-    def factor(dev: torch.device):
+    def factor(dev: torch.device, solve_dtype: torch.dtype):
         h, dead = prepare_hessian(hessian, damp=damp, device=dev)
-        h_reg = _regular_hadamard(group_size, dtype=torch.float64, device=dev)
-        # Rotate both column and row bases: H_rot = B H B^T where B = block_diag(h_reg)
-        h = _convrot_rotate_cols(h, h_reg, group_size)
-        h = _convrot_rotate_cols(h.T, h_reg, group_size).T
-        chol = torch.linalg.cholesky(h.flip((0, 1)))
-        del h
-        eye = torch.eye(chol.shape[0], dtype=torch.float64, device=dev)
-        inv = torch.linalg.solve_triangular(chol, eye, upper=False)
-        del chol, eye
-        target_dev = dev if (keep_on_gpu and dev.type == "cuda") else torch.device("cpu")
-        u_out = inv.flip((0, 1)).to(device=target_dev, dtype=out_dtype)
-        del inv
-        return u_out, dead.to(device=target_dev)
+        if solve_dtype != torch.float64:
+            h = h.to(dtype=solve_dtype)
+        prev_mm = torch.backends.cuda.matmul.allow_tf32
+        prev_cudnn = torch.backends.cudnn.allow_tf32
+        if dev.type == "cuda" and solve_dtype == torch.float32:
+            torch.backends.cuda.matmul.allow_tf32 = False
+            torch.backends.cudnn.allow_tf32 = False
+        try:
+            h_reg = _regular_hadamard(group_size, dtype=solve_dtype, device=dev)
+            # Rotate both column and row bases: H_rot = B H B^T where B = block_diag(h_reg)
+            h = _convrot_rotate_cols(h, h_reg, group_size)
+            h = _convrot_rotate_cols(h.T, h_reg, group_size).T
+            chol = torch.linalg.cholesky(h.flip((0, 1)))
+            del h
+            eye = torch.eye(chol.shape[0], dtype=solve_dtype, device=dev)
+            inv = torch.linalg.solve_triangular(chol, eye, upper=False)
+            del chol, eye
+            target_dev = dev if (keep_on_gpu and dev.type == "cuda") else torch.device("cpu")
+            u_out = inv.flip((0, 1)).to(device=target_dev, dtype=out_dtype)
+            del inv
+            if solve_dtype != torch.float64 and not torch.isfinite(u_out).all():
+                raise torch.linalg.LinAlgError("FP32 convrot reverse_cholesky produced non-finite inverse")
+            return u_out, dead.to(device=target_dev)
+        finally:
+            if dev.type == "cuda" and solve_dtype == torch.float32:
+                torch.backends.cuda.matmul.allow_tf32 = prev_mm
+                torch.backends.cudnn.allow_tf32 = prev_cudnn
 
     if gpu.type == "cuda":
         free, _ = torch.cuda.mem_get_info(gpu)
+        if damp >= 1e-3 and 6 * hessian.numel() * 4 + hessian.numel() * 8 + (128 << 20) <= free:
+            try:
+                return factor(gpu, torch.float32)
+            except (torch.linalg.LinAlgError, torch.cuda.OutOfMemoryError):
+                torch.cuda.empty_cache()
+        free, _ = torch.cuda.mem_get_info(gpu)
         if 8 * hessian.numel() * 8 + (128 << 20) <= free:
             try:
-                return factor(gpu)
+                return factor(gpu, torch.float64)
             except torch.cuda.OutOfMemoryError:
                 torch.cuda.empty_cache()
-    return factor(torch.device("cpu"))
+    return factor(torch.device("cpu"), torch.float64)
 
 
 @torch.no_grad()

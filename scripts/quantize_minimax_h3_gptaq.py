@@ -30,6 +30,8 @@ Recommended cloud workflow (capture samples ONCE, quantize BOTH formats):
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import gc
 import json
 import logging
@@ -269,18 +271,34 @@ def _accum_hc_safe(
     k = x_q.shape[-1]
     xf = x_fp.reshape(-1, k)
     xq = x_q.reshape(-1, k)
-    for rf, rq in zip(xf.split(512), xq.split(512)):
+    batch_rows = 512
+    if h_acc.is_cuda:
+        free, _ = torch.cuda.mem_get_info(h_acc.device)
+        if free >= (4 << 30):
+            batch_rows = 8192
+        elif free >= (1 << 30):
+            batch_rows = 2048
+    for rf, rq in zip(xf.split(batch_rows), xq.split(batch_rows)):
+        rq_f = None
         if h_acc.is_cuda:
+            prev_tf32 = torch.backends.cuda.matmul.allow_tf32
             try:
                 dev = h_acc.device
                 rq_f = rq.to(device=dev, dtype=torch.float32)
+                # BF16 inputs (7 mantissa bits) are represented bit-exactly in TF32 (10 mantissa bits)
+                # with FP32 accumulation, giving ~2x Tensor Core throughput with zero precision loss.
+                if rq.dtype == torch.bfloat16:
+                    torch.backends.cuda.matmul.allow_tf32 = True
                 h_acc.addmm_(rq_f.T, rq_f)
             except torch.cuda.OutOfMemoryError:
+                rq_f = None
                 h_acc = h_acc.to("cpu")
                 c_acc = c_acc.to("cpu")
                 torch.cuda.empty_cache()
                 rq_c = rq.to(device="cpu", dtype=torch.float32)
                 h_acc.addmm_(rq_c.T, rq_c)
+            finally:
+                torch.backends.cuda.matmul.allow_tf32 = prev_tf32
         else:
             rq_c = rq.to(device="cpu", dtype=torch.float32)
             h_acc.addmm_(rq_c.T, rq_c)
@@ -288,7 +306,8 @@ def _accum_hc_safe(
         if c_acc.is_cuda:
             try:
                 dev = c_acc.device
-                rq_f = rq.to(device=dev, dtype=torch.float32)
+                if rq_f is None or rq_f.device != dev:
+                    rq_f = rq.to(device=dev, dtype=torch.float32)
                 diff_f = rf.to(device=dev, dtype=torch.float32) - rq_f
                 c_acc.addmm_(diff_f.T, rq_f)
             except torch.cuda.OutOfMemoryError:
@@ -301,6 +320,7 @@ def _accum_hc_safe(
             rq_c = rq.to(device="cpu", dtype=torch.float32)
             diff_c = rf.to(device="cpu", dtype=torch.float32) - rq_c
             c_acc.addmm_(diff_c.T, rq_c)
+        del rq_f
     return h_acc, c_acc
 
 
@@ -687,17 +707,36 @@ def quantize_minimax_h3_gptaq(
                 continue
         non_block_keys.append(k)
 
+    # Persistent safe_open handles across all source shards avoid ~750 open/mmap/JSON-parse cycles.
+    shard_stack = ExitStack()
+    shard_handles: dict[Path, object] = {}
+    for sp in info["shards"]:
+        shard_handles[sp] = shard_stack.enter_context(safe_open(sp, framework="pt", device="cpu"))
+
+    low_vram_gpu = dev.type == "cuda" and torch.cuda.get_device_properties(dev).total_memory < (12 << 30)
+
+    def _maybe_free_vram() -> None:
+        if dev.type != "cuda":
+            return
+        if low_vram_gpu:
+            torch.cuda.empty_cache()
+            return
+        free, _ = torch.cuda.mem_get_info(dev)
+        if free < (6 << 30):
+            torch.cuda.empty_cache()
+
     def _load_tensor(k: str) -> torch.Tensor:
-        with safe_open(weight_map[k], framework="pt", device="cpu") as f:
-            return f.get_tensor(k)
+        return shard_handles[weight_map[k]].get_tensor(k)
+
+    def _load_block(b_idx: int) -> dict[str, torch.Tensor]:
+        return {k: shard_handles[weight_map[k]].get_tensor(k) for k in block_keys[b_idx]}
 
     def _write_passthrough(k: str, tensor: torch.Tensor) -> None:
         if tensor.dtype in _FLOAT_DTYPES:
             keep = tensor if tensor.dtype == torch.float32 else tensor.to(torch.bfloat16)
             writer.write(k, keep)
         else:
-            with safe_open(weight_map[k], framework="pt", device="cpu") as f:
-                raw_dtype = f.get_slice(k).get_dtype()
+            raw_dtype = shard_handles[weight_map[k]].get_slice(k).get_dtype()
             writer.write(k, tensor, dtype=raw_dtype)
 
     def _write_quantized(k: str, w_cpu: torch.Tensor, sel: str,
@@ -778,14 +817,21 @@ def quantize_minimax_h3_gptaq(
             _write_passthrough(k, t)
             del t
 
-        # Maintain paired FP and Quantized trajectories on CPU between blocks
-        xs_fp = [s["h"].to(device="cpu", dtype=torch.bfloat16, copy=True) for s in samples]
+        # Keep paired trajectories on GPU on >=20 GB GPUs when compact (eliminates PCIe ping-pong);
+        # <=16 GB GPUs keep trajectories on CPU to preserve Cholesky / LDLQ VRAM headroom.
+        traj_bytes = sum(s["h"].numel() * 2 for s in samples) * 2  # BF16 paired FP + Q
+        high_vram_gpu = dev.type == "cuda" and torch.cuda.get_device_properties(dev).total_memory >= (20 << 30)
+        traj_dev = dev if (high_vram_gpu and traj_bytes <= (2 << 30)) else torch.device("cpu")
+        xs_fp = [s["h"].to(device=traj_dev, dtype=torch.bfloat16, copy=True) for s in samples]
         xs_q = [x.clone() for x in xs_fp]
 
+        prefetch_pool = shard_stack.enter_context(ThreadPoolExecutor(max_workers=1))
+        next_future = prefetch_pool.submit(_load_block, 0) if num_blocks > 0 else None
         for b in range(num_blocks):
             tb0 = time.perf_counter()
             bp = f"{prefix}blocks.{b}."
-            b_tensors = {k: _load_tensor(k) for k in block_keys[b]}
+            b_tensors = next_future.result() if next_future is not None else _load_block(b)
+            next_future = prefetch_pool.submit(_load_block, b + 1) if (b + 1 < num_blocks) else None
 
             qkv_k = bp + "attn.qkv_proj.weight"
             out_k = bp + "attn.out_proj.weight"
@@ -841,7 +887,7 @@ def quantize_minimax_h3_gptaq(
                         xf, t_emb_d, s["mod_segments"], rope_d, bw,
                         hidden=hidden, heads=heads, head_dim=head_dim, apply_silu=apply_silu,
                     )
-                    new_fp.append(yf.to("cpu"))
+                    new_fp.append(yf.to(traj_dev))
                     if torch.equal(xs_fp[idx], xs_q[idx]):
                         new_q.append(new_fp[-1].clone())
                     else:
@@ -850,12 +896,11 @@ def quantize_minimax_h3_gptaq(
                             xq, t_emb_d, s["mod_segments"], rope_d, bw,
                             hidden=hidden, heads=heads, head_dim=head_dim, apply_silu=apply_silu,
                         )
-                        new_q.append(yq.to("cpu"))
+                        new_q.append(yq.to(traj_dev))
                 xs_fp, xs_q = new_fp, new_q
                 logging.info("Block %02d/%02d kept BF16 (edge protection) in %.1fs", b, num_blocks - 1, time.perf_counter() - tb0)
                 del bw, b_tensors
-                if dev.type == "cuda":
-                    torch.cuda.empty_cache()
+                _maybe_free_vram()
                 continue
 
             # Precompute AdaLN modulation tensors per sample (kept on CPU if large, moved per sample)
@@ -874,8 +919,8 @@ def quantize_minimax_h3_gptaq(
                 h1_fp = _mod_scale_shift(_rms_norm(xf, bw["norm1_w"]), shift_msa, scale_msa, s["mod_segments"])
                 h1_q = _mod_scale_shift(_rms_norm(xq, bw["norm1_w"]), shift_msa, scale_msa, s["mod_segments"])
                 H_qkv, C_qkv = _accum_hc_safe(H_qkv, C_qkv, h1_fp, h1_q)
-                h1_fps.append(h1_fp.to("cpu"))
-                h1_qs.append(h1_q.to("cpu"))
+                h1_fps.append(h1_fp.to(traj_dev))
+                h1_qs.append(h1_q.to(traj_dev))
                 del xf, xq, h1_fp, h1_q
 
             q_qkv = None
@@ -890,8 +935,7 @@ def quantize_minimax_h3_gptaq(
                 logging.info("  [%d] %s %s %.2f dB SQNR (GPTAQ, shared H/C)", quantized_layers, gate_k[:-7],
                              sel_map[gate_k] if fmt == "fitq" else "int8_convrot", sqnr_gate)
             del H_qkv, C_qkv
-            if dev.type == "cuda":
-                torch.cuda.empty_cache()
+            _maybe_free_vram()
 
             # --- Stage 2: Attention core + out_proj ---
             inner = heads * head_dim
@@ -906,8 +950,8 @@ def quantize_minimax_h3_gptaq(
                 ac_fp = _attention_core(qkv_fp, bw["q_norm_w"], bw["k_norm_w"], rope_d, heads=heads, head_dim=head_dim)
                 ac_q = _attention_core(qkv_q, bw["q_norm_w"], bw["k_norm_w"], rope_d, heads=heads, head_dim=head_dim)
                 H_out, C_out = _accum_hc_safe(H_out, C_out, ac_fp, ac_q)
-                ac_fps.append(ac_fp.to("cpu"))
-                ac_qs.append(ac_q.to("cpu"))
+                ac_fps.append(ac_fp.to(traj_dev))
+                ac_qs.append(ac_q.to(traj_dev))
                 del h1_fp, h1_q, qkv_fp, qkv_q, ac_fp, ac_q
             del h1_fps, h1_qs, q_qkv
 
@@ -918,8 +962,7 @@ def quantize_minimax_h3_gptaq(
                 logging.info("  [%d] %s %s %.2f dB SQNR (GPTAQ)", quantized_layers, out_k[:-7],
                              sel_map[out_k] if fmt == "fitq" else "int8_convrot", sqnr_out)
             del H_out, C_out
-            if dev.type == "cuda":
-                torch.cuda.empty_cache()
+            _maybe_free_vram()
 
             # --- Stage 3: Residual 1 + norm2 + MLP fc1 ---
             xmid_fps, xmid_qs = [], []
@@ -938,10 +981,10 @@ def quantize_minimax_h3_gptaq(
                 h2_fp = _mod_scale_shift(_rms_norm(xmid_fp, bw["norm2_w"]), shift_mlp, scale_mlp, s["mod_segments"])
                 h2_q = _mod_scale_shift(_rms_norm(xmid_q, bw["norm2_w"]), shift_mlp, scale_mlp, s["mod_segments"])
                 H_fc1, C_fc1 = _accum_hc_safe(H_fc1, C_fc1, h2_fp, h2_q)
-                xmid_fps.append(xmid_fp.to("cpu"))
-                xmid_qs.append(xmid_q.to("cpu"))
-                h2_fps.append(h2_fp.to("cpu"))
-                h2_qs.append(h2_q.to("cpu"))
+                xmid_fps.append(xmid_fp.to(traj_dev))
+                xmid_qs.append(xmid_q.to(traj_dev))
+                h2_fps.append(h2_fp.to(traj_dev))
+                h2_qs.append(h2_q.to(traj_dev))
                 del xf, xq, ac_fp, ac_q, out_fp, out_q, xmid_fp, xmid_q, h2_fp, h2_q
             del ac_fps, ac_qs, q_out
 
@@ -952,8 +995,7 @@ def quantize_minimax_h3_gptaq(
                 logging.info("  [%d] %s %s %.2f dB SQNR (GPTAQ)", quantized_layers, fc1_k[:-7],
                              sel_map[fc1_k] if fmt == "fitq" else "int8_convrot", sqnr_fc1)
             del H_fc1, C_fc1
-            if dev.type == "cuda":
-                torch.cuda.empty_cache()
+            _maybe_free_vram()
 
             # --- Stage 4: SwiGLU + MLP fc2 + Residual 2 ---
             ffn_dim = b_tensors[fc2_k].shape[1]
@@ -973,8 +1015,8 @@ def quantize_minimax_h3_gptaq(
                         for hs in h2_q.tensor_split(2)
                     ], dim=0)
                 H_fc2, C_fc2 = _accum_hc_safe(H_fc2, C_fc2, act_fp, act_q)
-                act_fps.append(act_fp.to("cpu"))
-                act_qs.append(act_q.to("cpu"))
+                act_fps.append(act_fp.to(traj_dev))
+                act_qs.append(act_q.to(traj_dev))
                 del h2_fp, h2_q, act_fp, act_q
                 if "fc1_q_out" in locals():
                     del fc1_q_out
@@ -987,8 +1029,7 @@ def quantize_minimax_h3_gptaq(
                 logging.info("  [%d] %s %s %.2f dB SQNR (GPTAQ)", quantized_layers, fc2_k[:-7],
                              sel_map[fc2_k] if fmt == "fitq" else "int8_convrot", sqnr_fc2)
             del H_fc2, C_fc2
-            if dev.type == "cuda":
-                torch.cuda.empty_cache()
+            _maybe_free_vram()
 
             # Propagate trajectories to next block
             new_fp, new_q = [], []
@@ -1005,8 +1046,8 @@ def quantize_minimax_h3_gptaq(
                 yq = _mod_gate(xm_q, gate_mlp, mlp_q, s["mod_segments"])
                 drift = float((yf.float() - yq.float()).norm() / yf.float().norm().clamp_min(1e-12))
                 rel_drifts.append(drift)
-                new_fp.append(yf.to("cpu"))
-                new_q.append(yq.to("cpu"))
+                new_fp.append(yf.to(traj_dev))
+                new_q.append(yq.to(traj_dev))
                 del xm_fp, xm_q, af, aq, mlp_fp, mlp_q, yf, yq
             xs_fp, xs_q = new_fp, new_q
             mean_drift = sum(rel_drifts) / max(1, len(rel_drifts))
@@ -1016,9 +1057,9 @@ def quantize_minimax_h3_gptaq(
                 b, num_blocks - 1, time.perf_counter() - tb0, mean_drift,
             )
             del xmid_fps, xmid_qs, act_fps, act_qs, q_fc2, mods, bw, b_tensors
-            gc.collect()
-            if dev.type == "cuda":
-                torch.cuda.empty_cache()
+            if low_vram_gpu:
+                gc.collect()
+            _maybe_free_vram()
 
         if sharded:
             total_bytes = writer.finish()
@@ -1041,6 +1082,8 @@ def quantize_minimax_h3_gptaq(
             single_ctx[1].close()
             shutil.rmtree(single_ctx[0], ignore_errors=True)
         raise
+    finally:
+        shard_stack.close()
 
     elapsed = time.perf_counter() - t0
     mean_sqnr = sum(sqnr_values) / max(1, len(sqnr_values))

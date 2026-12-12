@@ -107,9 +107,17 @@ echo "=================================================================="
 echo "=== [1/5] Installing Python transfer/hub deps & checking HF auth ==="
 "${PYTHON_BIN}" -m pip install -q --upgrade "huggingface_hub[hf_transfer]" safetensors numpy imageio-ffmpeg pillow
 export HF_HUB_ENABLE_HF_TRANSFER=1
-# Redirect large model/xet caches onto WORK_DIR (/workspace) while keeping ~/.cache/huggingface/token from `hf auth login`
+# Redirect large HF model cache onto WORK_DIR (/workspace), and place Xet staging cache on local /tmp
+# when /tmp has >= 15 GiB free to avoid competing with /workspace network I/O during async uploads.
 export HF_HUB_CACHE="${HF_HUB_CACHE:-${WORK_DIR}/.hf_cache/hub}"
-export HF_XET_CACHE="${HF_XET_CACHE:-${WORK_DIR}/.hf_cache/xet}"
+if [[ -z "${HF_XET_CACHE:-}" ]]; then
+    TMP_AVAIL_KB="$(df -Pk /tmp 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)"
+    if [[ "${TMP_AVAIL_KB:-0}" -ge 15728640 ]]; then
+        export HF_XET_CACHE="/tmp/minimax_h3_hf_xet_cache"
+    else
+        export HF_XET_CACHE="${WORK_DIR}/.hf_cache/xet"
+    fi
+fi
 export TRITON_CACHE_DIR="${WORK_DIR}/.triton_cache"
 mkdir -p "${HF_HUB_CACHE}" "${HF_XET_CACHE}" "${TRITON_CACHE_DIR}"
 

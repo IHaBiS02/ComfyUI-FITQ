@@ -151,7 +151,7 @@ def quantize_matrix(W, code, *, H=None, C=None, rot_in=None, rot_out=1, sign_in=
     U = dead_gpu = None
     work = None
     if H is not None:
-        U, dead = reverse_cholesky(H, damp, device=gpu, rot_in=rot_in, sign_in=sign_in)
+        U, dead = reverse_cholesky(H, damp, device=gpu, rot_in=rot_in, sign_in=sign_in, prefer_fp32=True)
         if bool(dead.all()):
             raise ValueError("Hessian has zero activation energy across all channels (empty or invalid calibration)")
         dead_gpu = dead.to(gpu)

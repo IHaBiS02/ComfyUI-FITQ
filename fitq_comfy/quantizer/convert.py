@@ -42,10 +42,18 @@ def _int8_weight(weight, scale, conf):
 
 
 class _StreamWriter:
-    def __init__(self, payload):
+    # Reserve an 8-byte-aligned header slot (512 KiB holds ~4,500 tensors) so finish()
+    # can patch the header in place and atomically rename without a second 10-20 GiB copy.
+    _DEFAULT_HEADER_RESERVE = 512 * 1024
+
+    def __init__(self, payload, *, reserve_header=_DEFAULT_HEADER_RESERVE):
         self.payload = payload
         self.header = {}
         self.offset = 0
+        self.reserve_header = int(reserve_header)
+        if self.reserve_header > 0:
+            self.reserve_header = (self.reserve_header + 7) & ~7
+            self.payload.seek(8 + self.reserve_header)
 
     def write(self, key, tensor, dtype=None):
         if key in self.header:
@@ -60,12 +68,29 @@ class _StreamWriter:
     def finish(self, destination, metadata):
         header = json.dumps({**self.header, "__metadata__": metadata},
                             ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        payload_name = getattr(self.payload, "name", None)
+        if (
+            self.reserve_header > 0
+            and len(header) <= self.reserve_header
+            and isinstance(payload_name, (str, os.PathLike))
+            and os.path.exists(payload_name)
+        ):
+            padded = header + b" " * (self.reserve_header - len(header))
+            self.payload.seek(0)
+            self.payload.write(struct.pack("<Q", len(padded)))
+            self.payload.write(padded)
+            self.payload.flush()
+            try:
+                os.replace(payload_name, destination)
+                return
+            except OSError:
+                pass
         header += b" " * (-len(header) % 8)
         with destination.open("wb") as handle:
             handle.write(struct.pack("<Q", len(header)))
             handle.write(header)
-            self.payload.seek(0)
-            shutil.copyfileobj(self.payload, handle, length=4 * 1024 * 1024)
+            self.payload.seek(8 + self.reserve_header if self.reserve_header > 0 else 0)
+            shutil.copyfileobj(self.payload, handle, length=32 * 1024 * 1024)
 
 
 def _hessian_for(hessians, key, expected_k=None):

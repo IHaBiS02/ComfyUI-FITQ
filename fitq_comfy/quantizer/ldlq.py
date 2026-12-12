@@ -26,32 +26,74 @@ def prepare_hessian(H, damp=0.01, *, device=None):
     return h, dead
 
 
-def reverse_cholesky(H, damp=0.01, *, device=None, rot_in=1, sign_in=None):
-    """Return (U, dead), with U = flip(chol(flip(H_prepared))⁻¹)."""
+def _no_tf32_ctx():
+    """Context manager that temporarily disables CUDA matmul TF32 for exact IEEE FP32 solves."""
+    class _Ctx:
+        def __enter__(self):
+            self.prev_mm = torch.backends.cuda.matmul.allow_tf32
+            self.prev_cudnn = torch.backends.cudnn.allow_tf32
+            torch.backends.cuda.matmul.allow_tf32 = False
+            torch.backends.cudnn.allow_tf32 = False
+
+        def __exit__(self, exc_type, exc, tb):
+            torch.backends.cuda.matmul.allow_tf32 = self.prev_mm
+            torch.backends.cudnn.allow_tf32 = self.prev_cudnn
+
+    return _Ctx()
+
+
+def reverse_cholesky(H, damp=0.01, *, device=None, rot_in=1, sign_in=None, prefer_fp32=False):
+    """Return (U, dead), with U = flip(chol(flip(H_prepared))⁻¹).
+
+    When ``prefer_fp32=True`` on CUDA with ``damp >= 1e-3``, runs exact IEEE FP32
+    Cholesky + triangular solve (avoiding 1/64-rate consumer FP64 on GeForce GPUs)
+    with automatic FP64 fallback on LinAlgError or non-finite output.
+    """
     device = torch.device(device if device is not None else H.device)
 
-    def factor(on_device):
+    def factor(on_device, solve_dtype):
         h, dead = prepare_hessian(H, damp, device=on_device)
-        if rot_in != 1:
-            h = rotate_in(h, sign_in, rot_in, dtype=torch.float64)
-            h = rotate_in(h.T, sign_in, rot_in, dtype=torch.float64).T
-        chol = torch.linalg.cholesky(h.flip((0, 1)))
-        del h
-        eye = torch.eye(chol.shape[0], dtype=torch.float64, device=on_device)
-        inverse = torch.linalg.solve_triangular(chol, eye, upper=False)
-        del chol, eye
-        return inverse.flip((0, 1)), dead
+        if solve_dtype != torch.float64:
+            h = h.to(dtype=solve_dtype)
+        ctx = _no_tf32_ctx() if (on_device.type == "cuda" and solve_dtype == torch.float32) else None
+        if ctx is not None:
+            ctx.__enter__()
+        try:
+            if rot_in != 1:
+                h = rotate_in(h, sign_in, rot_in, dtype=solve_dtype)
+                h = rotate_in(h.T, sign_in, rot_in, dtype=solve_dtype).T
+            chol = torch.linalg.cholesky(h.flip((0, 1)))
+            del h
+            eye = torch.eye(chol.shape[0], dtype=solve_dtype, device=on_device)
+            inverse = torch.linalg.solve_triangular(chol, eye, upper=False)
+            del chol, eye
+            out = inverse.flip((0, 1))
+            del inverse
+            if solve_dtype != torch.float64 and not torch.isfinite(out).all():
+                raise torch.linalg.LinAlgError("FP32 reverse_cholesky produced non-finite inverse")
+            return out, dead
+        finally:
+            if ctx is not None:
+                ctx.__exit__(None, None, None)
 
     if device.type == "cuda":
         free, _ = torch.cuda.mem_get_info(device)
+        if prefer_fp32 and damp >= 1e-3 and 6 * H.numel() * 4 + H.numel() * 8 + (128 << 20) <= free:
+            try:
+                return factor(device, torch.float32)
+            except torch.linalg.LinAlgError:
+                torch.cuda.empty_cache()
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
         # Rotation, Cholesky, and the triangular solve need dense work buffers.
+        free, _ = torch.cuda.mem_get_info(device)
         if 8 * H.numel() * 8 + (128 << 20) <= free:
             try:
-                return factor(device)
+                return factor(device, torch.float64)
             except torch.cuda.OutOfMemoryError:
-                pass
+                torch.cuda.empty_cache()
         device = torch.device("cpu")
-    return factor(device)
+    return factor(device, torch.float64)
 
 
 def asymmetric_target_shift(W, H, C, *, damp=0.01, alpha=1.0, max_rel_shift=None,
@@ -95,56 +137,119 @@ def asymmetric_target_shift(W, H, C, *, damp=0.01, alpha=1.0, max_rel_shift=None
         return W.to(dtype=torch.float32, copy=True)
 
     solve_device = torch.device(device if device is not None else W.device)
+    use_gpu_fp32 = solve_device.type == "cuda" and float(damp) >= 1e-3
     if solve_device.type == "cuda":
         free, _ = torch.cuda.mem_get_info(solve_device)
-        # Need h_prep, c, chol, shift_mat in FP64 plus headroom (~6 * K^2 * 8 bytes).
-        if 6 * k * k * 8 + (256 << 20) > free:
+        need_bytes = (4 * k * k * 4 + k * k * 8 + (256 << 20)) if use_gpu_fp32 else (6 * k * k * 8 + (256 << 20))
+        if need_bytes > free:
             solve_device = torch.device("cpu")
+            use_gpu_fp32 = False
 
-    def solve_shift_matrix(on_device):
+    def _factor_chol(on_device, solve_dtype):
         cur_damp = float(damp)
         chol = None
         dead = None
         last_err = None
-        for attempt in range(5):
+        for _ in range(5):
             h_prep, dead = prepare_hessian(H, cur_damp, device=on_device)
-            try:
-                chol = torch.linalg.cholesky(h_prep)
+            if solve_dtype != torch.float64:
+                h_work = h_prep.to(dtype=solve_dtype)
                 del h_prep
+            else:
+                h_work = h_prep
+            try:
+                chol = torch.linalg.cholesky(h_work)
+                del h_work
                 break
             except torch.cuda.OutOfMemoryError:
-                del h_prep
+                del h_work
                 raise
             except torch.linalg.LinAlgError as exc:
-                del h_prep
+                del h_work
                 last_err = exc
                 cur_damp = max(cur_damp * 10.0, 1e-4)
         if chol is None:
             raise RuntimeError(f"Cholesky factorization failed even after adaptive damping ({cur_damp:g}): {last_err}")
-        c_mat = C.to(device=on_device, dtype=torch.float64, copy=True)
-        if not torch.isfinite(c_mat).all():
-            raise ValueError("C must be finite")
-        # Dead columns in X_hat have zero leverage; keep dead rows so live correlated
-        # channels in X_hat can still absorb error from channels that dropped out.
-        c_mat.masked_fill_(dead[None, :], 0)
-        # Solve H_prep @ S^T = C^T  =>  S = C @ H_prep^-1
-        shift_mat = torch.cholesky_solve(c_mat.T, chol).T
-        del chol, c_mat
-        if not torch.isfinite(shift_mat).all():
-            raise RuntimeError("asymmetric_target_shift produced non-finite shift matrix")
-        shift_f32 = shift_mat.to(dtype=torch.float32)
-        del shift_mat
-        return shift_f32
+        return chol, dead
 
+    def _solve_direct_or_matrix(on_device, solve_dtype):
+        ctx = _no_tf32_ctx() if (on_device.type == "cuda" and solve_dtype == torch.float32) else None
+        if ctx is not None:
+            ctx.__enter__()
+        try:
+            chol, dead = _factor_chol(on_device, solve_dtype)
+            c_mat = C.to(device=on_device, dtype=solve_dtype, copy=True)
+            if not torch.isfinite(c_mat).all():
+                raise ValueError("C must be finite")
+            # Dead columns in X_hat have zero leverage; keep dead rows so live correlated
+            # channels in X_hat can still absorb error from channels that dropped out.
+            c_mat.masked_fill_(dead[None, :], 0)
+
+            # When N < K (e.g., MLP down_proj 5376x14336), compute B = W @ C first and solve
+            # H @ delta^T = B^T for N RHS instead of K RHS (2.67x faster & avoids [K, K] S buffer).
+            if n < k:
+                wc = torch.empty((n, k), dtype=solve_dtype, device=on_device)
+                for start in range(0, n, row_batch):
+                    stop = min(start + row_batch, n)
+                    w_blk = W[start:stop].to(device=on_device, dtype=solve_dtype)
+                    wc[start:stop] = w_blk @ c_mat
+                del c_mat
+                delta_full = torch.cholesky_solve(wc.T, chol).T
+                del wc, chol
+                if not torch.isfinite(delta_full).all():
+                    raise RuntimeError("asymmetric_target_shift produced non-finite delta")
+                if alpha != 1.0:
+                    delta_full.mul_(alpha)
+                out_buf = torch.empty((n, k), dtype=torch.float32, device=W.device)
+                for start in range(0, n, row_batch):
+                    stop = min(start + row_batch, n)
+                    w_blk = W[start:stop].to(device=on_device, dtype=torch.float32)
+                    d_blk = delta_full[start:stop].to(dtype=torch.float32)
+                    if max_rel_shift is not None:
+                        w_norm = torch.linalg.vector_norm(w_blk, dim=1, keepdim=True)
+                        d_norm = torch.linalg.vector_norm(d_blk, dim=1, keepdim=True)
+                        cap = w_norm * max_rel_shift
+                        scale = torch.where(d_norm > cap, cap / d_norm.clamp_min(1e-12), torch.ones_like(d_norm))
+                        d_blk = d_blk * scale
+                    out_buf[start:stop] = (w_blk + d_blk).to(device=W.device)
+                del delta_full
+                return out_buf, None
+
+            # Solve H_prep @ S^T = C^T  =>  S = C @ H_prep^-1
+            shift_mat = torch.cholesky_solve(c_mat.T, chol).T
+            del chol, c_mat
+            if not torch.isfinite(shift_mat).all():
+                raise RuntimeError("asymmetric_target_shift produced non-finite shift matrix")
+            shift_f32 = shift_mat.to(dtype=torch.float32)
+            del shift_mat
+            return None, shift_f32
+        finally:
+            if ctx is not None:
+                ctx.__exit__(None, None, None)
+
+    direct_out = None
+    shift_f32 = None
     if solve_device.type == "cuda":
         try:
-            shift_f32 = solve_shift_matrix(solve_device)
+            if use_gpu_fp32:
+                try:
+                    direct_out, shift_f32 = _solve_direct_or_matrix(solve_device, torch.float32)
+                except (torch.linalg.LinAlgError, RuntimeError):
+                    torch.cuda.empty_cache()
+                    direct_out, shift_f32 = _solve_direct_or_matrix(solve_device, torch.float64)
+            else:
+                direct_out, shift_f32 = _solve_direct_or_matrix(solve_device, torch.float64)
         except torch.cuda.OutOfMemoryError:
             torch.cuda.empty_cache()
             solve_device = torch.device("cpu")
-            shift_f32 = solve_shift_matrix(solve_device)
+            direct_out, shift_f32 = _solve_direct_or_matrix(solve_device, torch.float64)
     else:
-        shift_f32 = solve_shift_matrix(solve_device)
+        direct_out, shift_f32 = _solve_direct_or_matrix(solve_device, torch.float64)
+
+    if direct_out is not None:
+        if not torch.isfinite(direct_out).all():
+            raise RuntimeError("asymmetric_target_shift produced non-finite shifted weights")
+        return direct_out
 
     if alpha != 1.0:
         shift_f32.mul_(alpha)
