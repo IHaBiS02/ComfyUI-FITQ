@@ -87,16 +87,32 @@ __device__ __forceinline__ uint32_t decode_step(const uint32_t* words, int step,
     return decode_value<Code>(state, decode_k0<Code>(step), decode_k1(step), fine);
 }
 
-template<int Code, bool Signed = false>
+template<int Code>
+__device__ __forceinline__ uint32_t center_s8(uint32_t word) {
+    // Overflow-free SWAR centering of 4 uint8 codes into signed int8:
+    //   t3p5: q in [0, 42],  centre=21.0  -> q - 21 in [-21, 21]      (exact zero-centre, scale 1.0)
+    //   t4:   q in [0, 57],  centre=28.5  -> 2*q - 57 in [-57, 57]    (exact zero-centre, scale 0.5)
+    //   t5:   q in [0, 229], centre=114.5 -> q - 115 in [-115, 114]   (rem_centre = -0.5)
+    //   t6:   q in [0, 225], centre=112.5 -> q - 113 in [-113, 112]   (rem_centre = -0.5)
+    //   t2..3:q in [0, 255], centre=126.35546875 -> q - 128           (rem_centre = -1.64453125)
+    if constexpr (Code == 3) return (word + 0x6B6B6B6Bu) ^ 0x80808080u;
+    else if constexpr (Code == 4) return ((word << 1) + 0x47474747u) ^ 0x80808080u;
+    else if constexpr (Code == 5) return (word + 0x0D0D0D0Du) ^ 0x80808080u;
+    else if constexpr (Code == 6) return (word + 0x0F0F0F0Fu) ^ 0x80808080u;
+    else return word ^ 0x80808080u;
+}
+
+template<int Code, bool Signed = false, bool Centered = false>
 __device__ void dequant(const uint32_t* streams, uint32_t* output, int cols, int nvals) {
     if (nvals == 256) {
         int step = threadIdx.x;
         int tile = blockIdx.x;
         int row = 16 * (tile / (cols / 16)) + step / 4;
         int col4 = 4 * (tile % (cols / 16)) + step % 4;
-        output[(long long)row * (cols / 4) + col4] =
-            decode_step<Code, true>(streams + (long long)tile * Spec<Code>::words, step, 64) ^
-            (Signed ? 0x80808080u : 0u);
+        uint32_t word = decode_step<Code, true>(streams + (long long)tile * Spec<Code>::words, step, 64);
+        if constexpr (Centered) word = center_s8<Code>(word);
+        else if constexpr (Signed) word ^= 0x80808080u;
+        output[(long long)row * (cols / 4) + col4] = word;
     } else {
         for (int step = threadIdx.x; step < nvals / 4; step += blockDim.x) {
             output[step] = decode_step<Code, false>(streams, step, nvals / 4);
@@ -117,7 +133,7 @@ extern "C" __global__ void fitq_dequant_tiles_u8(
     }
 }
 
-template<int Code>
+template<int Code, bool Centered = false>
 __device__ void dequant_s8_c4(const uint32_t* streams, uint32_t* output, int cols) {
     // 256 threads decode 4 adjacent K-tiles (64 cols x 16 rows), then emit 64B coalesced row stores.
     __shared__ uint32_t smem[16][17];
@@ -129,7 +145,8 @@ __device__ void dequant_s8_c4(const uint32_t* streams, uint32_t* output, int col
     int t_local = tid >> 6;
     int step = tid & 63;
     long long tile_idx = (long long)tr * tiles_per_row + tc_base + t_local;
-    uint32_t word = decode_step<Code, true>(streams + tile_idx * Spec<Code>::words, step, 64) ^ 0x80808080u;
+    uint32_t word = decode_step<Code, true>(streams + tile_idx * Spec<Code>::words, step, 64);
+    word = Centered ? center_s8<Code>(word) : (word ^ 0x80808080u);
     smem[step >> 2][(t_local << 2) + (step & 3)] = word;
     __syncthreads();
     int r_local = tid >> 4;
@@ -163,6 +180,32 @@ extern "C" __global__ void fitq_dequant_tiles_s8_c4(
         case 4: dequant_s8_c4<4>(streams, output, cols); break;
         case 5: dequant_s8_c4<5>(streams, output, cols); break;
         case 6: dequant_s8_c4<6>(streams, output, cols); break;
+    }
+}
+
+extern "C" __global__ void fitq_dequant_tiles_s8_centered(
+    const uint32_t* streams, uint32_t* output, int cols, int code) {
+    switch (code) {
+        case 0: dequant<0, true, true>(streams, output, cols, 256); break;
+        case 1: dequant<1, true, true>(streams, output, cols, 256); break;
+        case 2: dequant<2, true, true>(streams, output, cols, 256); break;
+        case 3: dequant<3, true, true>(streams, output, cols, 256); break;
+        case 4: dequant<4, true, true>(streams, output, cols, 256); break;
+        case 5: dequant<5, true, true>(streams, output, cols, 256); break;
+        case 6: dequant<6, true, true>(streams, output, cols, 256); break;
+    }
+}
+
+extern "C" __global__ void fitq_dequant_tiles_s8_centered_c4(
+    const uint32_t* streams, uint32_t* output, int cols, int code) {
+    switch (code) {
+        case 0: dequant_s8_c4<0, true>(streams, output, cols); break;
+        case 1: dequant_s8_c4<1, true>(streams, output, cols); break;
+        case 2: dequant_s8_c4<2, true>(streams, output, cols); break;
+        case 3: dequant_s8_c4<3, true>(streams, output, cols); break;
+        case 4: dequant_s8_c4<4, true>(streams, output, cols); break;
+        case 5: dequant_s8_c4<5, true>(streams, output, cols); break;
+        case 6: dequant_s8_c4<6, true>(streams, output, cols); break;
     }
 }
 
@@ -422,7 +465,9 @@ __device__ __forceinline__ float bf16_bits_to_f32(uint32_t bits) {
 
 extern "C" __global__ void fitq_int32_epilogue_bf16_v4(
     const int* acc, const float* x_scale, const int* sum_a, const float* eff_scale,
-    const void* bias, void* out, int N, int chunk, int col_offset, float shifted_centre) {
+    const void* bias, const void* residual, void* out, int N, int chunk, int col_offset,
+    long long residual_stride, float shifted_centre, float res_scale,
+    const float* res_scales, int res_scale_stride) {
     int row = blockIdx.x;
     int col4 = blockIdx.y * blockDim.x + threadIdx.x;
     int col = col4 * 4;
@@ -446,6 +491,103 @@ extern "C" __global__ void fitq_int32_epilogue_bf16_v4(
         v1 += bf16_bits_to_f32(b4.x >> 16);
         v2 += bf16_bits_to_f32(b4.y & 0xFFFFu);
         v3 += bf16_bits_to_f32(b4.y >> 16);
+    }
+
+    if (residual) {
+        uint32_t q01 = pack_bf16x2(v0, v1);
+        uint32_t q23 = pack_bf16x2(v2, v3);
+        v0 = bf16_bits_to_f32(q01 & 0xFFFFu);
+        v1 = bf16_bits_to_f32(q01 >> 16);
+        v2 = bf16_bits_to_f32(q23 & 0xFFFFu);
+        v3 = bf16_bits_to_f32(q23 >> 16);
+
+        uint2 r4 = reinterpret_cast<const uint2*>(
+            static_cast<const uint16_t*>(residual) + (long long)row * residual_stride)[col4];
+        float rs0, rs1, rs2, rs3;
+        if (res_scales) {
+            if (res_scale_stride) {
+                float4 sc4 = reinterpret_cast<const float4*>(res_scales)[col4];
+                rs0 = sc4.x; rs1 = sc4.y; rs2 = sc4.z; rs3 = sc4.w;
+            } else {
+                rs0 = rs1 = rs2 = rs3 = res_scales[0];
+            }
+        } else {
+            rs0 = rs1 = rs2 = rs3 = res_scale;
+        }
+        v0 = fmaf(rs0, v0, bf16_bits_to_f32(r4.x & 0xFFFFu));
+        v1 = fmaf(rs1, v1, bf16_bits_to_f32(r4.x >> 16));
+        v2 = fmaf(rs2, v2, bf16_bits_to_f32(r4.y & 0xFFFFu));
+        v3 = fmaf(rs3, v3, bf16_bits_to_f32(r4.y >> 16));
+    }
+
+    uint2 out4;
+    out4.x = pack_bf16x2(v0, v1);
+    out4.y = pack_bf16x2(v2, v3);
+    reinterpret_cast<uint2*>(static_cast<uint16_t*>(out) + (long long)row * N + col_offset)[col4] = out4;
+}
+
+// Vectorized 4xBF16 post-CUTLASS epilogue: applies optional rank-1 centre correction
+// (-rem_centre * sum_a[r] * x_scale[r] * eff_scale[c]), bias, and residual add, writing to
+// out[row, col_offset:col_offset+chunk]. Works both in-place (src == out) and as chunk scatter.
+extern "C" __global__ void fitq_bf16_rank1_epilogue_v4(
+    const void* src, const float* x_scale, const int* sum_a, const float* eff_scale,
+    const void* bias, const void* residual, void* out, int N, int chunk,
+    int col_offset, long long residual_stride, float neg_rem_centre,
+    float res_scale, const float* res_scales, int res_scale_stride) {
+    int row = blockIdx.x;
+    int col4 = blockIdx.y * blockDim.x + threadIdx.x;
+    int col = col4 * 4;
+    if (col >= chunk) return;
+
+    uint2 s4 = reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(src) + (long long)row * chunk)[col4];
+    float v0 = bf16_bits_to_f32(s4.x & 0xFFFFu);
+    float v1 = bf16_bits_to_f32(s4.x >> 16);
+    float v2 = bf16_bits_to_f32(s4.y & 0xFFFFu);
+    float v3 = bf16_bits_to_f32(s4.y >> 16);
+
+    if (neg_rem_centre != 0.0f) {
+        float corr = neg_rem_centre * (float)sum_a[row] * x_scale[row];
+        float4 e4 = reinterpret_cast<const float4*>(eff_scale)[col4];
+        v0 += corr * e4.x;
+        v1 += corr * e4.y;
+        v2 += corr * e4.z;
+        v3 += corr * e4.w;
+    }
+
+    if (bias) {
+        uint2 b4 = reinterpret_cast<const uint2*>(bias)[col4];
+        v0 += bf16_bits_to_f32(b4.x & 0xFFFFu);
+        v1 += bf16_bits_to_f32(b4.x >> 16);
+        v2 += bf16_bits_to_f32(b4.y & 0xFFFFu);
+        v3 += bf16_bits_to_f32(b4.y >> 16);
+    }
+
+    if (residual) {
+        // Match ComfyUI BF16 rounding before scaled residual add.
+        uint32_t q01 = pack_bf16x2(v0, v1);
+        uint32_t q23 = pack_bf16x2(v2, v3);
+        v0 = bf16_bits_to_f32(q01 & 0xFFFFu);
+        v1 = bf16_bits_to_f32(q01 >> 16);
+        v2 = bf16_bits_to_f32(q23 & 0xFFFFu);
+        v3 = bf16_bits_to_f32(q23 >> 16);
+
+        uint2 r4 = reinterpret_cast<const uint2*>(
+            static_cast<const uint16_t*>(residual) + (long long)row * residual_stride)[col4];
+        float rs0, rs1, rs2, rs3;
+        if (res_scales) {
+            if (res_scale_stride) {
+                float4 sc4 = reinterpret_cast<const float4*>(res_scales)[col4];
+                rs0 = sc4.x; rs1 = sc4.y; rs2 = sc4.z; rs3 = sc4.w;
+            } else {
+                rs0 = rs1 = rs2 = rs3 = res_scales[0];
+            }
+        } else {
+            rs0 = rs1 = rs2 = rs3 = res_scale;
+        }
+        v0 = fmaf(rs0, v0, bf16_bits_to_f32(r4.x & 0xFFFFu));
+        v1 = fmaf(rs1, v1, bf16_bits_to_f32(r4.x >> 16));
+        v2 = fmaf(rs2, v2, bf16_bits_to_f32(r4.y & 0xFFFFu));
+        v3 = fmaf(rs3, v3, bf16_bits_to_f32(r4.y >> 16));
     }
 
     uint2 out4;
@@ -726,6 +868,156 @@ __device__ __forceinline__ void gemm(
     }
 }
 
+// Wide 128x128 SM86 fused kernel: 1 M-warp x 8 N-warps (256 threads, M_TILES=8, N_TILES=2).
+// Halves both A global-memory reads (BN=128 vs 64) and B trellis-decode ops per MMA (reused across 8 M-tiles).
+template<int Code>
+__device__ __forceinline__ void gemm_wide(
+    const signed char* x, const uint32_t* weights, const float* x_scale, const int* sum_a,
+    const float* eff_scale, const void* bias, const void* residual, void* out,
+    int M, int N, int K, int dtype, int bias_dtype, int residual_dtype, float res_scale,
+    const float* res_scales, int res_scale_stride) {
+    constexpr int W = Spec<Code>::words;
+    constexpr int STAGES = 3, BM = 128, BN = 128, BK = 64, GROUP_M = 8;
+    constexpr int K_TILES = 4, M_TILES = 8, N_TILES = 2;
+    constexpr int A_ROW_WORDS = 16;
+    constexpr int A_STAGE_WORDS = BM * A_ROW_WORDS;
+    constexpr int B_STAGE_WORDS = 8 * K_TILES * W;
+    __shared__ __align__(16) uint32_t a[STAGES][A_STAGE_WORDS], b[STAGES][B_STAGE_WORDS];
+
+    int thread = threadIdx.x;
+    int lane = thread & 31, warp = thread >> 5;
+    int group = lane >> 2, tid = lane & 3;
+    int blocks_m = (unsigned(M) + BM - 1) / BM;
+    int blocks_n = (unsigned(N) + BN - 1) / BN;
+    unsigned group_size = GROUP_M * unsigned(blocks_n);
+    int first_m = (blockIdx.x / group_size) * GROUP_M;
+    int group_m = min(blocks_m - first_m, GROUP_M);
+    unsigned in_group = blockIdx.x % group_size;
+    int row_base = BM * (first_m + in_group % group_m);
+    int col_base = BN * (in_group / group_m);
+    int warp_col = warp * 16;
+    int accum[N_TILES][M_TILES][4] = {};
+
+    // A copy setup: 256 threads -> 64 rows x 4 chunks (16B each), doubled for rows 64..127.
+    int a_row = thread >> 2;
+    int a_chunk = thread & 3;
+    int row = row_base + a_row;
+    int valid_a_bytes = (row < M ? 16 : 0) | (row + 64 < M ? 16 << 8 : 0);
+    auto a_gmem = reinterpret_cast<unsigned long long>(x) + (long long)row * K + 16 * a_chunk;
+    uint32_t a_smem = (uint32_t)__cvta_generic_to_shared(a[0] + a_shared_word<BK>(a_row, a_chunk));
+
+    // B copy setup: 8 N-tiles x 4 K-tiles x (W/4) = 8*W chunks of 16B per stage.
+    constexpr int B_CHUNKS_PER_N_TILE = K_TILES * W / 4; // == W
+    constexpr int B_TOTAL_CHUNKS = 8 * B_CHUNKS_PER_N_TILE;
+    constexpr int B_ITERS = (B_TOTAL_CHUNKS + 255) / 256;
+    constexpr int B_K_BYTES = K_TILES * W * sizeof(uint32_t);
+    int col_tile0 = col_base / 16 + thread / B_CHUNKS_PER_N_TILE;
+    int valid_b0 = (thread < B_TOTAL_CHUNKS && col_tile0 < N / 16) ? 16 : 0;
+    bool copy_b0 = thread < B_TOTAL_CHUNKS;
+    auto b_gmem0 = reinterpret_cast<unsigned long long>(weights +
+        (long long)(valid_b0 ? col_tile0 : 0) * (K / 16) * W + 4 * (thread % B_CHUNKS_PER_N_TILE));
+    uint32_t b_smem0 = (uint32_t)__cvta_generic_to_shared(b[0] + 4 * (copy_b0 ? thread : 0));
+
+    int t1 = thread + 256;
+    int col_tile1 = col_base / 16 + t1 / B_CHUNKS_PER_N_TILE;
+    int valid_b1 = (B_ITERS > 1 && t1 < B_TOTAL_CHUNKS && col_tile1 < N / 16) ? 16 : 0;
+    bool copy_b1 = B_ITERS > 1 && t1 < B_TOTAL_CHUNKS;
+    auto b_gmem1 = reinterpret_cast<unsigned long long>(weights +
+        (long long)(valid_b1 ? col_tile1 : 0) * (K / 16) * W + 4 * (t1 % B_CHUNKS_PER_N_TILE));
+    uint32_t b_smem1 = (uint32_t)__cvta_generic_to_shared(b[0] + 4 * (copy_b1 ? t1 : 0));
+
+    constexpr int A_STAGE_BYTES = A_STAGE_WORDS * sizeof(uint32_t);
+    constexpr int B_STAGE_BYTES = B_STAGE_WORDS * sizeof(uint32_t);
+
+    copy_a_stage<false, BK>(a_smem, a_gmem, valid_a_bytes, K);
+    copy_async_16<true>(b_smem0, b_gmem0, valid_b0, copy_b0);
+    if constexpr (B_ITERS > 1) copy_async_16<true>(b_smem1, b_gmem1, valid_b1, copy_b1);
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    if (K > BK) {
+        copy_a_stage<false, BK>(a_smem + A_STAGE_BYTES, a_gmem + BK, valid_a_bytes, K);
+        copy_async_16<true>(b_smem0 + B_STAGE_BYTES, b_gmem0 + B_K_BYTES, valid_b0, copy_b0);
+        if constexpr (B_ITERS > 1)
+            copy_async_16<true>(b_smem1 + B_STAGE_BYTES, b_gmem1 + B_K_BYTES, valid_b1, copy_b1);
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+
+    uint32_t a_load = (uint32_t)__cvta_generic_to_shared(a[0]);
+    uint32_t a_lane = 4 * a_shared_word<BK>(lane % 16, lane / 16);
+    uint32_t b_base = (uint32_t)__cvta_generic_to_shared(b[0] + warp * K_TILES * W);
+    uint32_t k0 = decode_k0<Code>(tid), k1 = decode_k1(tid);
+    TileDecode<Code> layout(lane, b_base);
+    asm volatile("" : "+r"(a_lane), "+r"(k0), "+r"(layout.index), "+r"(layout.next), "+r"(layout.shift));
+    asm volatile("" : "+r"(layout.hi_index), "+r"(layout.hi_next));
+    if constexpr (Code >= 4) asm volatile("" : "+r"(k1));
+    if constexpr (Code >= 3) asm volatile("" : "+r"(layout.fine_index), "+r"(layout.fine_shift));
+    if constexpr (Code == 5)
+        asm volatile("" : "+r"(layout.fine_next), "+r"(layout.fine_next_shift),
+                          "+r"(layout.fine_mask), "+r"(layout.fine_next_mask));
+
+    a_gmem += 2 * BK;
+    b_gmem0 += 2 * B_K_BYTES;
+    b_gmem1 += 2 * B_K_BYTES;
+    uint32_t a_read = 0, b_read = 0;
+    uint32_t a_write = 2 * A_STAGE_BYTES, b_write = 2 * B_STAGE_BYTES;
+    #pragma unroll 1
+    for (int k = 0; k < K; k += BK) {
+        asm volatile("cp.async.wait_group 1;" ::: "memory");
+        __syncthreads();
+        bool prefetch = K - k > 2 * BK;
+        copy_a_stage<true, BK>(a_smem + a_write, a_gmem, valid_a_bytes, K, prefetch);
+        copy_async_16<true>(b_smem0 + b_write, b_gmem0, valid_b0, prefetch && copy_b0);
+        if constexpr (B_ITERS > 1)
+            copy_async_16<true>(b_smem1 + b_write, b_gmem1, valid_b1, prefetch && copy_b1);
+        a_gmem += BK;
+        b_gmem0 += B_K_BYTES;
+        b_gmem1 += B_K_BYTES;
+        asm volatile("cp.async.commit_group;" ::: "memory");
+
+        #pragma unroll
+        for (int k_sub = 0; k_sub < 2; ++k_sub) {
+            uint32_t av = a_load + a_read + (a_lane ^ (32 * k_sub));
+            uint32_t bv = b_read + 2 * W * sizeof(uint32_t) * k_sub;
+            uint32_t b0_0 = decode_tile_step<Code, 0, 0, K_TILES>(bv, layout, k0, k1);
+            uint32_t b1_0 = decode_tile_step<Code, 0, 1, K_TILES>(bv, layout, k0, k1);
+            uint32_t b0_1 = decode_tile_step<Code, 1, 0, K_TILES>(bv, layout, k0, k1);
+            uint32_t b1_1 = decode_tile_step<Code, 1, 1, K_TILES>(bv, layout, k0, k1);
+            #pragma unroll
+            for (int m = 0; m < M_TILES; ++m) {
+                uint32_t frag[4];
+                load_a(av + m * 16 * A_ROW_WORDS * sizeof(uint32_t), frag);
+                mma(accum[0][m], frag[0], frag[1], frag[2], frag[3], b0_0, b1_0);
+                mma(accum[1][m], frag[0], frag[1], frag[2], frag[3], b0_1, b1_1);
+            }
+        }
+        uint32_t a_previous = a_read, b_previous = b_read;
+        bool wrap = a_read == 2 * A_STAGE_BYTES;
+        a_read = wrap ? 0 : a_read + A_STAGE_BYTES;
+        b_read = wrap ? 0 : b_read + B_STAGE_BYTES;
+        a_write = a_previous;
+        b_write = b_previous;
+    }
+
+    #pragma unroll
+    for (int n = 0; n < N_TILES; ++n) {
+        #pragma unroll
+        for (int m = 0; m < M_TILES; ++m) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                int r = row_base + 16 * m + group + (i / 2) * 8;
+                int c = col_base + warp_col + 8 * n + 2 * tid + (i & 1);
+                if (r < M && c < N) {
+                    float val = ((float)accum[n][m][i] - Spec<Code>::centre * (float)sum_a[r]) *
+                                x_scale[r] * eff_scale[c];
+                    long long index = (long long)r * N + c;
+                    val = epilogue(index, dtype, val, bias, bias_dtype,
+                                   c, residual, residual_dtype, res_scale, res_scales, res_scale_stride);
+                    write_float(out, index, dtype, val);
+                }
+            }
+        }
+    }
+}
+
 #define FITQ_GEMM_TILE(NAME, CODE, BM) \
 extern "C" __global__ __launch_bounds__(2 * BM, 2) \
 void fitq_gemm_sm86_##NAME( \
@@ -736,9 +1028,20 @@ void fitq_gemm_sm86_##NAME( \
     gemm<CODE, BM>(x, weights, x_scale, sum_a, eff_scale, bias, residual, out, \
                    M, N, K, dtype, bias_dtype, residual_dtype, res_scale, res_scales, res_scale_stride); \
 }
+#define FITQ_GEMM_WIDE(NAME, CODE) \
+extern "C" __global__ __launch_bounds__(256, 2) \
+void fitq_gemm_sm86_##NAME##_wide( \
+    const signed char* x, const uint32_t* weights, const float* x_scale, const int* sum_a, \
+    const float* eff_scale, const void* bias, const void* residual, void* out, \
+    int M, int N, int K, int dtype, int bias_dtype, int residual_dtype, float res_scale, \
+    const float* res_scales, int res_scale_stride) { \
+    gemm_wide<CODE>(x, weights, x_scale, sum_a, eff_scale, bias, residual, out, \
+                    M, N, K, dtype, bias_dtype, residual_dtype, res_scale, res_scales, res_scale_stride); \
+}
 #define FITQ_GEMM(NAME, CODE) \
 FITQ_GEMM_TILE(NAME, CODE, 128) \
-FITQ_GEMM_TILE(NAME##_small, CODE, 64)
+FITQ_GEMM_TILE(NAME##_small, CODE, 64) \
+FITQ_GEMM_WIDE(NAME, CODE)
 FITQ_GEMM(t2, 0)
 FITQ_GEMM(t2p5, 1)
 FITQ_GEMM(t3, 2)

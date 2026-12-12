@@ -6,10 +6,23 @@ import torch.nn.functional as F
 
 from . import cuda_rt
 from .hadamard import inv_rotate_out
-from .spec import _spec, decode_tiles
+from .spec import CODE_SPECS, _spec, decode_tiles
 
 _ACT_CODES = {None: 0, "situ": 1, "gelu_tanh": 2, "swiglu": 3}
-_CHUNK_BYTES = 16 * 1024 * 1024
+_DEFAULT_CHUNK_BYTES = 16 * 1024 * 1024
+_CHUNK_BYTES = _DEFAULT_CHUNK_BYTES
+_CUTLASS_W_BYTES = 48 * 1024 * 1024
+# (scale_mult, rem_centre) for centered signed int8 decode:
+#   q - centre = scale_mult * w_s8 - rem_centre
+_CENTERED_SPEC = {
+    0: (1.0, CODE_SPECS["t2"].centre - 128.0),
+    1: (1.0, CODE_SPECS["t2p5"].centre - 128.0),
+    2: (1.0, CODE_SPECS["t3"].centre - 128.0),
+    3: (1.0, 0.0),    # t3p5: w_s8 = q - 21 (exact zero-centre)
+    4: (0.5, 0.0),    # t4:   w_s8 = 2*q - 57 (exact zero-centre, 0.5x scale)
+    5: (1.0, -0.5),   # t5:   w_s8 = q - 115
+    6: (1.0, -0.5),   # t6:   w_s8 = q - 113
+}
 _ACT_CACHE = None
 _ACT_CACHE_TOKEN = 0
 
@@ -108,6 +121,110 @@ def fitq_dequantize(streams, s_row, code, unit, rot_in, rot_out, sign_in, sign_o
     return weight.to(out_dtype).contiguous()
 
 
+def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residual,
+                    res_scale, out_dtype, sign_out, rot_out):
+    m, k = a.shape
+    n = eff_scale.numel()
+    if k % 16 or n % 16 or not cuda_rt.has_cutlass_int8(a.device):
+        return None
+    scale_mult, rem_centre = _CENTERED_SPEC[spec.code_id]
+    rotated = rot_out > 1
+    work_dtype = torch.float32 if rotated else out_dtype
+    # Use CUTLASS fused path for BF16/FP16 inference; keep FP32 on exact --fmad=false epilogue.
+    if work_dtype == torch.float32:
+        return None
+    if rem_centre != 0.0:
+        if rotated or out_dtype != torch.bfloat16:
+            return None
+        if bias is not None and bias.dtype != torch.bfloat16:
+            return None
+        if residual is not None and (residual.dtype != torch.bfloat16 or residual.stride(0) % 4 or (residual.data_ptr() & 7)):
+            return None
+    ws_full = eff_scale * scale_mult if scale_mult != 1.0 else eff_scale
+    w_cap = _CUTLASS_W_BYTES if _CHUNK_BYTES == _DEFAULT_CHUNK_BYTES else _CHUNK_BYTES
+    # When K >= 16384 and weights exceed a single chunk, cuBLASLt split-K beats multi-chunk CUTLASS+copy.
+    if k >= 16384 and n * k > w_cap:
+        return None
+    max_n_w = w_cap // k
+    max_chunk = max(64, (max_n_w // 64) * 64)
+    if n <= max_chunk:
+        chunk_size = n
+    else:
+        n_chunks = (n + max_chunk - 1) // max_chunk
+        chunk_size = min(n, (((n + n_chunks - 1) // n_chunks + 63) // 64) * 64)
+    out = torch.empty((m, n), device=a.device, dtype=work_dtype)
+
+    if rem_centre == 0.0 and chunk_size == n and not rotated:
+        w_s8 = cuda_rt.dequant_s8_centered(spec, streams, n, k, 0, n)
+        if residual is not None:
+            ok = cuda_rt.cutlass_int8_dequant(
+                a, w_s8, x_scale, ws_full, out, bias=bias, residual=residual, res_scale=res_scale,
+            )
+            if ok:
+                del w_s8
+                return out
+            # Fall back to CUTLASS without residual + vectorized BF16 residual epilogue.
+            if out_dtype == torch.bfloat16 and (residual.stride(0) % 4 == 0) and ((residual.data_ptr() & 7) == 0):
+                ok = cuda_rt.cutlass_int8_dequant(a, w_s8, x_scale, ws_full, out, bias=bias)
+                del w_s8
+                if ok:
+                    cuda_rt.bf16_rank1_epilogue(
+                        out, x_scale, sum_a, ws_full, 0.0, out,
+                        col_offset=0, bias=None, residual=residual, res_scale=res_scale,
+                    )
+                    return out
+            else:
+                del w_s8
+            return None
+        ok = cuda_rt.cutlass_int8_dequant(a, w_s8, x_scale, ws_full, out, bias=bias)
+        del w_s8
+        return out if ok else None
+
+    for start in range(0, n, chunk_size):
+        stop = min(start + chunk_size, n)
+        chunk = stop - start
+        w_s8 = cuda_rt.dequant_s8_centered(spec, streams, n, k, start, chunk)
+        in_place = (start == 0 and stop == n)
+        tmp = out if in_place else torch.empty((m, chunk), device=a.device, dtype=work_dtype)
+        # For rem_centre == 0, fuse bias directly in CUTLASS; for rem_centre != 0, bf16_rank1_epilogue fuses it.
+        cutlass_bias = None if (rotated or rem_centre != 0.0 or bias is None) else bias[start:stop]
+        ok = cuda_rt.cutlass_int8_dequant(a, w_s8, x_scale, ws_full[start:stop], tmp, bias=cutlass_bias)
+        del w_s8
+        if not ok:
+            if not in_place:
+                del tmp
+            return None
+        chunk_scale = res_scale
+        if not rotated and isinstance(res_scale, torch.Tensor) and res_scale.numel() != 1:
+            chunk_scale = res_scale[start:stop]
+        if rem_centre != 0.0:
+            cuda_rt.bf16_rank1_epilogue(
+                tmp, x_scale, sum_a, ws_full[start:stop], rem_centre, out,
+                col_offset=start, bias=None if bias is None else bias[start:stop],
+                residual=residual, res_scale=chunk_scale,
+            )
+        elif not rotated and residual is not None:
+            if out_dtype == torch.bfloat16 and (residual.stride(0) % 4 == 0) and ((residual.data_ptr() & 7) == 0):
+                cuda_rt.bf16_rank1_epilogue(
+                    tmp, x_scale, sum_a, ws_full[start:stop], 0.0, out,
+                    col_offset=start, bias=None, residual=residual, res_scale=chunk_scale,
+                )
+            else:
+                scale_t = chunk_scale
+                if not isinstance(scale_t, torch.Tensor):
+                    scale_t = tmp.new_tensor(scale_t, dtype=torch.float32)
+                out[:, start:stop] = torch.addcmul(residual[:, start:stop], tmp, scale_t)
+        elif not in_place:
+            out[:, start:stop].copy_(tmp)
+        if not in_place:
+            del tmp
+
+    if rotated:
+        return cuda_rt.inv_hadamard(out, sign_out, rot_out, out_dtype=out_dtype,
+                                    bias=bias, residual=residual, res_scale=res_scale)
+    return out
+
+
 def _hybrid_attempt(code, a, streams, x_scale, sum_a, eff_scale, *, bias, residual,
                     res_scale, out_dtype, sign_out, rot_out):
     m, k = a.shape
@@ -115,7 +232,14 @@ def _hybrid_attempt(code, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
         raise ValueError(f"K={k} exceeds safe int32 accumulator limit (65536)")
     n = eff_scale.numel()
     spec = _spec(code)
-    # Cap dequantized weight chunk to 16 MiB and int32 accumulator to 48 MiB (preserves 30+ TOPS cuBLASLt tiles while preventing 128+ MiB OOM spikes on 4GB GPUs).
+    cutlass_out = _hybrid_cutlass(
+        spec, a, streams, x_scale, sum_a, eff_scale,
+        bias=bias, residual=residual, res_scale=res_scale,
+        out_dtype=out_dtype, sign_out=sign_out, rot_out=rot_out,
+    )
+    if cutlass_out is not None:
+        return cutlass_out
+    # Fallback: cap dequantized weight chunk to 16 MiB and int32 accumulator to 48 MiB.
     max_n_w = _CHUNK_BYTES // k
     max_n_acc = (48 * 1024 * 1024) // (4 * m)
     chunk_size = min(n, max(64, (min(max_n_w, max_n_acc) // 64) * 64))

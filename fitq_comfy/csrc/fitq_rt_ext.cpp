@@ -145,17 +145,46 @@ public:
         }
     }
 
+    void dequant_s8_centered(int device, uintptr_t words, uintptr_t out, int cols, int code,
+                             int n_start, int n_chunk, int words_per_row) {
+        words += uint64_t(n_start / 16) * words_per_row * sizeof(uint32_t);
+        void* params[] = {&words, &out, &cols, &code};
+        if (cols % 64 == 0) {
+            unsigned groups = grid_size(uint64_t(n_chunk / 16) * (cols / 64));
+            launch("fitq_dequant_tiles_s8_centered_c4", device, {groups, 1, 1}, {256, 1, 1}, 0, params);
+        } else {
+            unsigned tiles = grid_size(uint64_t(n_chunk / 16) * (cols / 16));
+            launch("fitq_dequant_tiles_s8_centered", device, {tiles, 1, 1}, {64, 1, 1}, 0, params);
+        }
+    }
+
+    void bf16_rank1_epilogue(int device, uintptr_t src, uintptr_t xscale, uintptr_t sum,
+                             uintptr_t effscale, uintptr_t bias, uintptr_t residual, uintptr_t out,
+                             int m, int n, int chunk, int offset, int64_t residual_stride,
+                             float neg_rem_centre, float res_scale, uintptr_t res_scales,
+                             int res_scale_stride) {
+        void* params[] = {&src, &xscale, &sum, &effscale, &bias, &residual, &out,
+                          &n, &chunk, &offset, &residual_stride, &neg_rem_centre,
+                          &res_scale, &res_scales, &res_scale_stride};
+        unsigned col_blocks = (unsigned(chunk / 4) + 255) / 256;
+        launch("fitq_bf16_rank1_epilogue_v4", device, {unsigned(m), col_blocks, 1}, {256, 1, 1}, 0, params);
+    }
+
     void int32_epilogue(int device, uintptr_t acc, uintptr_t xscale, uintptr_t sum,
                         uintptr_t effscale, uintptr_t bias, uintptr_t residual, uintptr_t out,
                         int m, int n, int chunk, int offset, int64_t residual_stride,
                         int dtype, int bias_dtype, int residual_dtype, float shifted_centre,
                         float res_scale, uintptr_t res_scales, int res_scale_stride) {
-        bool vec4_bf16 = (dtype == 2 && residual == 0 && (bias == 0 || bias_dtype == 2)
+        bool vec4_bf16 = (dtype == 2
+                          && (bias == 0 || (bias_dtype == 2 && bias % 8 == 0))
+                          && (residual == 0 || (residual_dtype == 2 && residual % 8 == 0 && residual_stride % 4 == 0))
+                          && (res_scales == 0 || res_scale_stride == 0 || res_scales % 16 == 0)
                           && chunk % 4 == 0 && offset % 4 == 0 && n % 4 == 0
-                          && (acc % 16 == 0) && (effscale % 16 == 0)
-                          && (bias == 0 || bias % 8 == 0) && (out % 8 == 0));
+                          && (acc % 16 == 0) && (effscale % 16 == 0) && (out % 8 == 0));
         if (vec4_bf16) {
-            void* params[] = {&acc, &xscale, &sum, &effscale, &bias, &out, &n, &chunk, &offset, &shifted_centre};
+            void* params[] = {&acc, &xscale, &sum, &effscale, &bias, &residual, &out,
+                              &n, &chunk, &offset, &residual_stride, &shifted_centre,
+                              &res_scale, &res_scales, &res_scale_stride};
             unsigned col_blocks = (unsigned(chunk / 4) + 255) / 256;
             launch("fitq_int32_epilogue_bf16_v4", device, {unsigned(m), col_blocks, 1}, {256, 1, 1}, 0, params);
             return;
@@ -184,6 +213,11 @@ public:
         void* params[] = {&x, &words, &xscale, &sum, &effscale, &bias, &residual, &out,
                           &m, &n, &k, &dtype, &bias_dtype, &residual_dtype, &res_scale, &res_scales, &res_scale_stride};
         bool small = m <= 64 || k % 64 != 0;
+        if (!small && n >= 256 && m >= 256) {
+            unsigned tiles = grid_size(((uint64_t(n) + 127) / 128) * ((unsigned(m) + 127) / 128));
+            launch(name + "_wide", device, {tiles, 1, 1}, {256, 1, 1}, 0, params);
+            return;
+        }
         unsigned bm = small ? 64 : 128;
         unsigned tiles = grid_size(((uint64_t(n) + 63) / 64) * ((unsigned(m) + bm - 1) / bm));
         launch(small ? name + "_small" : name, device, {tiles, 1, 1},
@@ -208,6 +242,8 @@ PYBIND11_MODULE(fitq_rt_ext, m) {
         .def("launch_kernel", &Runtime::launch_kernel, py::call_guard<py::gil_scoped_release>())
         .def("dequant_u8", &Runtime::dequant_u8, py::call_guard<py::gil_scoped_release>())
         .def("dequant_s8", &Runtime::dequant_s8, py::call_guard<py::gil_scoped_release>())
+        .def("dequant_s8_centered", &Runtime::dequant_s8_centered, py::call_guard<py::gil_scoped_release>())
+        .def("bf16_rank1_epilogue", &Runtime::bf16_rank1_epilogue, py::call_guard<py::gil_scoped_release>())
         .def("int32_epilogue", &Runtime::int32_epilogue, py::call_guard<py::gil_scoped_release>())
         .def("fwht_quant_i8", &Runtime::fwht_quant_i8, py::call_guard<py::gil_scoped_release>())
         .def("gemm_sm86", &Runtime::gemm_sm86, py::call_guard<py::gil_scoped_release>())

@@ -173,6 +173,7 @@ def convert_int8_convrot(
             keys = set(ckpt.keys())
             arch = detect_architecture(keys)
             num_blocks = count_blocks(keys, arch)
+            preserve_fp32 = arch in ("minimax_h3", "minimax_h3_image")
             metadata = dict(ckpt.metadata() or {})
             legacy = json.loads(metadata.pop("_quantization_metadata", "{}")).get("layers", {})
             consumed = set()
@@ -232,7 +233,7 @@ def convert_int8_convrot(
                 tensor = ckpt.get_tensor(key)
                 dtype_str = ckpt.get_slice(key).get_dtype()
                 if tensor.dtype in _FLOAT_DTYPES:
-                    keep = tensor if tensor.dtype == torch.float32 else tensor.to(torch.bfloat16)
+                    keep = tensor if (preserve_fp32 and tensor.dtype == torch.float32) else tensor.to(torch.bfloat16)
                     writer.write(key, keep)
                     del keep
                 else:

@@ -7,7 +7,7 @@ Standalone ComfyUI custom node, SM80/SM86+ CUDA inference kernels, GPU tail-biti
 ## Highlights
 
 - **Normative FITQ 1.0 Codec (`t2`, `t2p5`, `t3`, `t3p5`, `t4`, `t5`, `t6`)**: 100% conformant against all 19 published FITQ 1.0 section 6.8 test vectors.
-- **Zero-`nvcc` SM86 CUDA Runtime**: Compiles `.cu` kernels via PyTorch's bundled `libnvrtc` + Triton's `ptxas`, achieving **40.40 TOPS** (`5.10 ms` on MOSS-Image FFN Down `4096×3072×8192`) on an RTX 3050 4GB Laptop GPU via coalesced `fitq_dequant_tiles_s8_c4` + `torch._int_mm` + vectorized `fitq_int32_epilogue_bf16_v4`, with automatic OOM-safe fallback to zero-buffer register-decode `fitq_gemm_sm86`.
+- **Zero-`nvcc` SM86 CUDA Runtime**: Compiles `.cu` kernels via PyTorch's bundled `libnvrtc` + Triton's `ptxas`, featuring **Zero-Centre SWAR INT8 decoding (`t3p5`/`t4`)** directly feeding **`comfy_kitchen` CUTLASS INT8 (`cutlass_int8_dequant` / `cutlass_int8_dequant_residual`)**, vectorized `uint2` BF16 rank-1/residual epilogue (`fitq_bf16_rank1_epilogue_v4`) for `t5`/`t6`, and wide `128×128` 1×8-warp `fitq_gemm_sm86_*_wide` fallback (`18.4 TOPS`, 0 bytes spill). Achieves **32–40.7 TOPS** on RTX 3050 4GB Laptop and **beats INT8-ConvRot end-to-end on MOSS-Image (`4.588` vs `4.695 s/it`) and MOSS SnapRef (`103.31s` vs `106.17s`)**.
 - **GPU Tail-Biting Trellis Encoder + Block LDLQ (`d=16`)**: 2-pass QTIP Alg. 4 Viterbi encoder (up to 25k tiles/s on RTX 3050) + RAM-safe streaming Hessian calibration (`HessianDir`, < 3 GiB RAM) + FP64 reverse-Cholesky Block LDLQ.
 - **Zero-Edit ComfyUI & SnapRef Integration**: Registers `FITQLayout` and `QUANT_ALGOS["fitq"]` dynamically at custom-node load time, preserves PyTorch forward hooks for **SnapRef Anima** and **SnapRef Moss**, and fuses `gelu_tanh`/`situ`/`swiglu`/residual via `linear_input_act`.
 - **Cloud / Vast.ai 33B DiT Quantizer**: Streaming sharded-safetensors quantizer for **MiniMax-H3** & **MiniMax-H3-Image** ([docs/VASTAI_MINIMAX_H3.md](docs/VASTAI_MINIMAX_H3.md)).
@@ -23,7 +23,7 @@ Standalone ComfyUI custom node, SM80/SM86+ CUDA inference kernels, GPU tail-biti
 | INT8 ConvRot (RTN, 254 blocks + 26 BF16 edges) | 2.47 GiB | 10.14 (~8.0) | 36.57s (`1.717 s/it`) | 5.12 GiB | 2,873 MiB | 21.47 dB / 0.7943 |
 | **INT8 ConvRot + LDLQ (all 280 blocks)** | **2.26 GiB (-215 MiB)** | **9.28 (~8.0)** | **32.55s (`1.583 s/it`)** | **4.65 GiB** | **2,775 MiB** | **22.49 dB / 0.8262 (+1.02 dB)** |
 | FITQ `compact` (RTN, 280 blocks) | 1.38 GiB | 5.67 (3.74) | 43.94s (`2.160 s/it`) | 3.33 GiB | 2,523 MiB | 14.42 dB / 0.4773 |
-| **FITQ `balanced-ldlq` (280 blocks)** | **1.53 GiB (39.3%)** | **6.29 (4.47)** | **42.89s (`2.052 s/it`)** | **3.33 GiB** | **2,655 MiB** | **20.15 dB / 0.7496** |
+| **FITQ `balanced-ldlq` (280 blocks)** | **1.53 GiB (39.3%)** | **6.29 (4.47)** | **38.80s (`1.856 s/it`)** | **3.33 GiB** | **2,622 MiB** | **20.15 dB / 0.7496** |
 | SnapRef Anima (`balanced-ldlq`, 16st) | 1.53 GiB | 6.29 (4.47) | 47.70s (`2.783 s/it`) | 4.83 GiB | 2,934 MiB | 18.21 dB / 0.7229 (vs INT8) |
 
 ### MOSS-Image SFT (`1024×1024`, 16 steps, CFG 2.5, `er_sde`/`simple`)
@@ -33,8 +33,8 @@ Standalone ComfyUI custom node, SM80/SM86+ CUDA inference kernels, GPU tail-biti
 | INT8 ConvRot (RTN) | 5.04 GiB | 8.53 (~8.0) | 76.00s (`4.578 s/it`) | 13.44 GiB | 2,120 MiB | 29.38 dB / 0.9579 |
 | INT8 ConvRot + LDLQ (168 layers) | 5.04 GiB | 8.53 (~8.0) | 78.08s (`4.669 s/it`) | 13.24 GiB | 2,120 MiB | 28.92 dB / 0.9524 |
 | FITQ `compact` (RTN) | 2.64 GiB | 4.46 (3.67) | 84.75s (`5.137 s/it`) | 11.00 GiB | 2,316 MiB | 12.10 dB / 0.4628 (vs INT8) |
-| **FITQ `balanced-ldlq`** | **3.01 GiB (31.7% of BF16)** | **5.08 (4.34)** | **84.91s (`5.161 s/it`)** | **11.38 GiB** | **2,299 MiB** | **23.81 dB / 0.8788** |
-| SnapRef Moss (`balanced-ldlq`, 1024², SLG22, 20st) | 3.01 GiB | 5.08 (4.34) | 119.91s (`5.654 s/it`) | 13.98 GiB (-9.27 GiB vs BF16) | 2,413 MiB | identity preserved (16.89 dB / 0.6653 vs BF16) |
+| **FITQ `balanced-ldlq`** | **3.01 GiB (31.7% of BF16)** | **5.08 (4.34)** | **75.84s (`4.588 s/it`, faster than INT8!)** | **11.38–12.17 GiB** | **2,246 MiB** | **23.81 dB / 0.8788** |
+| SnapRef Moss (`balanced-ldlq`, 1024², SLG22, 20st) | 3.01 GiB | 5.08 (4.34) | **103.31s (`5.018 s/it`, faster than INT8!)** | **14.02 GiB (-9.23 GiB vs BF16)** | 2,413 MiB | identity preserved (16.96 dB / 0.6685 vs BF16) |
 
 ### Krea2 Turbo 12.8B (`1024×1024`, 8 steps, CFG 1.0, `euler`/`simple`)
 | Model | File Size | Avg bpw (FITQ bpw) | KSampler (steady) | Peak RAM | Peak VRAM | vs INT8 PSNR / WinSSIM |

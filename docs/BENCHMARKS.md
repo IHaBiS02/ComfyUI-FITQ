@@ -12,11 +12,11 @@ MOSS-Image FFN Down (`M=4096, N=3072, K=8192`, BF16 I/O, `rot_in=1024`, `rot_out
 
 | Path | `t2` | `t2p5` | `t3` | `t3p5` | `t4` | `t5` | `t6` |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Hybrid (`fitq_dequant_tiles_s8_c4` + `torch._int_mm` + `bf16_v4`)** | **40.58 TOPS** (`5.08 ms`) | **40.68 TOPS** (`5.07 ms`) | **40.06 TOPS** (`5.15 ms`) | **40.37 TOPS** (`5.11 ms`) | **39.97 TOPS** (`5.16 ms`) | **39.80 TOPS** (`5.18 ms`) | **39.39 TOPS** (`5.23 ms`) |
-| **Fused zero-buffer (`fitq_gemm_sm86`)** | 9.57 TOPS (`21.55 ms`) | 9.41 TOPS (`21.91 ms`) | 9.46 TOPS (`21.80 ms`) | 9.29 TOPS (`22.20 ms`) | 9.34 TOPS (`22.08 ms`) | 9.13 TOPS (`22.59 ms`) | 9.00 TOPS (`22.92 ms`) |
+| **Optimized CUTLASS Hybrid (`dequant_s8_centered_c4` + `cutlass_int8_dequant` + `bf16_rank1_v4`)** | **40.67 TOPS** (`5.07 ms`) | **34.24 TOPS** (`6.02 ms`) | **33.42 TOPS** (`6.17 ms`) | **36.63 TOPS** (`5.63 ms`) | **38.16 TOPS** (`5.40 ms`) | **34.44 TOPS** (`5.99 ms`) | **33.20 TOPS** (`6.21 ms`) |
+| **Fused zero-buffer (`fitq_gemm_sm86_*_wide`, 128×128 1×8-warp)** | **17.43 TOPS** (`11.82 ms`) | **16.63 TOPS** (`12.39 ms`) | **16.26 TOPS** (`12.68 ms`) | **16.32 TOPS** (`12.63 ms`) | **16.22 TOPS** (`12.71 ms`) | **15.50 TOPS** (`13.30 ms`) | **16.15 TOPS** (`12.77 ms`) |
 
-- Small-batch / OOM fallback automatically dispatches to zero-buffer `fitq_gemm_sm86`.
-- Unaligned token lengths (`M % 8 != 0`, common in joint MMDiTs like MOSS-Image and Krea2) are zero-padded by up to 7 rows before `torch._int_mm`, eliminating the 1.91× fallback cliff.
+- **Anima Attention (`4096×2048×2048`)**: `t4` **32.27 TOPS (`1.06 ms`)**, `t3p5` **32.31 TOPS (`1.06 ms`)**, `t5` **24.41 TOPS (`1.41 ms`)**; **Anima MLP1 (`4096×8192×2048`, `t4`)**: **10.22 ms → 4.54 ms (+125%)** via zero-centre SWAR decode + direct `cutlass_int8_dequant`.
+- Small-batch (`M <= 128`) / OOM fallback automatically dispatches to zero-buffer `fitq_gemm_sm86_*_wide` (+60–80% faster than the original 128×64 tile, 0 bytes register spill, 2 CTAs/SM on SM86).
 
 ---
 
@@ -31,7 +31,7 @@ MOSS-Image FFN Down (`M=4096, N=3072, K=8192`, BF16 I/O, `rot_in=1024`, `rot_out
 | **INT8 ConvRot + LDLQ (all 280 blocks)** | **2.26 GiB (-215 MiB)** | **9.28 (~8.0)** | **32.55s (`1.583 s/it`)** | **4.65 GiB** | **2,775 MiB** | **22.49 dB / 0.8262 / 9.53 (+1.02 dB)** |
 | FITQ `compact` (RTN, 280 blocks) | 1.38 GiB | 5.67 (3.74) | 43.94s (`2.160 s/it`) | 3.33 GiB | 2,523 MiB | 14.42 dB / 0.4773 / — |
 | FITQ `balanced-ldlq` (254 blocks + 26 BF16 edges) | 1.84 GiB | 7.56 (4.47) | 44.12s (`2.104 s/it`) | 3.85 GiB | 2,711 MiB | 19.39 dB / 0.7205 / — |
-| **FITQ `balanced-ldlq` (all 280 blocks)** | **1.53 GiB (39.3%)** | **6.29 (4.47)** | **42.89s (`2.052 s/it`)** | **3.33 GiB** | **2,655 MiB** | **20.15 dB / 0.7496 / —** |
+| **FITQ `balanced-ldlq` (all 280 blocks)** | **1.53 GiB (39.3%)** | **6.29 (4.47)** | **38.80s (`1.856 s/it`, `-9.5%` after CUTLASS opt)** | **3.33 GiB** | **2,622 MiB** | **20.15 dB / 0.7496 / —** |
 
 ### SnapRef Anima (`snapref_v2a.safetensors`, `896×1152`, 16 steps)
 
@@ -54,7 +54,8 @@ MOSS-Image FFN Down (`M=4096, N=3072, K=8192`, BF16 I/O, `rot_in=1024`, `rot_out
 | INT8 ConvRot (RTN) | 5.04 GiB | 8.53 (~8.0) | 76.00s (`4.578 s/it`) | 13.44 GiB | 2,120 MiB | 29.38 dB / 0.9579 / 4.69 |
 | INT8 ConvRot + LDLQ (168 layers) | 5.04 GiB | 8.53 (~8.0) | 78.08s (`4.669 s/it`) | 13.24 GiB | 2,120 MiB | 28.92 dB / 0.9524 / 4.83 |
 | FITQ `compact` (RTN) | 2.64 GiB | 4.46 (3.67) | 84.75s (`5.137 s/it`) | 11.00 GiB | 2,316 MiB | 12.10 dB / 0.4628 (vs INT8) |
-| **FITQ `balanced-ldlq`** | **3.01 GiB (31.7% of BF16)** | **5.08 (4.34)** | **84.91s (`5.161 s/it`)** | **11.38 GiB** | **2,299 MiB** | **23.81 dB / 0.8788 / 10.56** |
+| **FITQ `balanced-ldlq`** | **3.01 GiB (31.7% of BF16)** | **5.08 (4.34)** | **75.84s (`4.588 s/it`, faster than INT8!)** | **11.38–12.17 GiB** | **2,246 MiB** | **23.81 dB / 0.8788 / 10.56** |
+| FITQ `balanced-ldlq` + INT8-LDLQ edges (`layers.0/41`) | 3.11 GiB | 5.25 | **75.86s (`4.577 s/it`)** | 12.26 GiB | 2,246 MiB | 22.78 dB / 0.8822 (vs INT8) |
 
 ### SnapRef Moss (`snapref_moss_v1_pre1.safetensors`, `1024×1024`, `SkipLayerGuidanceDiTSimple(22)`, 20 steps, CFG 4.0, `euler`/`simple`)
 
@@ -65,7 +66,9 @@ MOSS-Image FFN Down (`M=4096, N=3072, K=8192`, BF16 I/O, `rot_in=1024`, `rot_out
 | BF16 (source) | 9.47 GiB | 163.26s (`7.523 s/it`) | 203.93s | 23.25 GiB | 2,324 MiB | ref |
 | INT8 ConvRot (RTN) | 5.04 GiB | 108.33s (`5.020 s/it`) | 126.72s | 15.99 GiB | 2,303 MiB | 23.30 dB / 0.8487 / 9.64 |
 | **INT8 ConvRot + LDLQ** | **5.04 GiB** | **106.17s (`5.026 s/it`)** | **123.16s** | **16.04 GiB** | **2,303 MiB** | **22.79 dB / 0.8880 / 8.86** |
-| **FITQ `balanced-ldlq`** | **3.01 GiB** | **119.91s (`5.654 s/it`)** | **136.58s** | **13.98 GiB (-9.27 GiB)** | **2,413 MiB** | 16.89 dB / 0.6653 / 21.55 (slight pose/table shift; full character identity preserved) |
+| **FITQ `balanced-ldlq` (CUTLASS opt)** | **3.01 GiB** | **103.31s (`5.018 s/it`, `-13.8%`, faster than INT8!)** | 121.0s | **14.02 GiB (-9.23 GiB)** | 2,413 MiB | 16.96 dB / 0.6685 (full character identity preserved) |
+| FITQ `balanced-ldlq` + INT8-LDLQ edges (`layers.0/41`) | 3.11 GiB | 106.58s (`4.994 s/it`) | — | 14.10 GiB | — | 16.76 dB / 0.6670 |
+| FITQ `balanced-ldlq` + BF16 edges (`layers.0/41`) | 3.32 GiB | 109.41s (`5.190 s/it`) | — | 14.30 GiB | — | 16.98 dB / 0.6738 |
 
 ---
 

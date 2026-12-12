@@ -7,7 +7,7 @@ Diffusion Transformer(DiT) 모델을 위한 **FITQ 1.0**(Fewest-Instruction Trel
 ## 주요 특징
 
 - **표준 FITQ 1.0 코덱 (`t2`, `t2p5`, `t3`, `t3p5`, `t4`, `t5`, `t6`)**: 공식 FITQ 1.0 §6.8 테스트 벡터 19종 100% 일치.
-- **`nvcc` 없는 SM80/SM86+ CUDA 런타임**: PyTorch 내장 `libnvrtc` + Triton `ptxas`로 `.cu` 커널을 자동 컴파일합니다. 병합 쓰기 `fitq_dequant_tiles_s8_c4` + `torch._int_mm` + 벡터화 `fitq_int32_epilogue_bf16_v4` 경로로 RTX 3050 4GB 노트북 GPU에서 **40.40 TOPS**(MOSS-Image FFN Down `4096×3072×8192` 기준 `5.10 ms`)를 달성하며, VRAM 부족 시 버퍼 없는 레지스터 디코드 커널(`fitq_gemm_sm86`)로 자동 폴백합니다. (RTX 30/40/50 시리즈, A100/H100 등 SM80 이상 전 세대 호환; SM75 이하/ROCm/CPU는 청크 PyTorch eager 폴백)
+- **`nvcc` 없는 SM80/SM86+ CUDA 런타임**: PyTorch 내장 `libnvrtc` + Triton `ptxas`로 `.cu` 커널을 자동 컴파일합니다. **Zero-Centre SWAR INT8 디코드(`t3p5`/`t4`) + `comfy_kitchen` CUTLASS INT8 직결(`cutlass_int8_dequant` / `cutlass_int8_dequant_residual`)**, `t5`/`t6`용 벡터화 `uint2` BF16 랭크-1/residual 에필로그, `128×128` 1×8-워프 `fitq_gemm_sm86_*_wide` 폴백(`18.4 TOPS`, 0바이트 스필)으로 RTX 3050 4GB 노트북 GPU에서 **32~40.7 TOPS**를 달성하고, **MOSS-Image(`4.588` vs `4.695 s/it`)와 MOSS SnapRef(`103.31s` vs `106.17s`) 실측 생성 속도에서 INT8-ConvRot을 역전**했습니다. (RTX 30/40/50 시리즈, A100/H100 등 SM80 이상 전 세대 호환; SM75 이하/ROCm/CPU는 청크 PyTorch eager 폴백)
 - **GPU Tail-Biting Trellis 인코더 + Block LDLQ (`d=16`)**: 2-패스 QTIP Alg. 4 비터비 인코더(RTX 3050 기준 최대 25k tiles/s) + 저RAM 스트리밍 헤시안 수집(`HessianDir`, RAM 3 GiB 미만) + FP64 역방향 Cholesky Block LDLQ.
 - **무수정 ComfyUI · SnapRef · LoRA 통합**: 커스텀 노드 로드 시 `FITQLayout`과 `QUANT_ALGOS["fitq"]`를 동적 등록하고, **SnapRef Anima / SnapRef Moss**의 PyTorch forward hook을 보존하며, `linear_input_act`에서 `gelu_tanh`/`situ`/`swiglu`/residual 퓨전 및 일반 LoRA(임시 float 패치 / 저VRAM 패치) 폴백을 지원합니다.
 - **클라우드 / Vast.ai 33B DiT 양자화기**: **MiniMax-H3** 및 **MiniMax-H3-Image**용 샤딩 safetensors 스트리밍 양자화 스크립트 포함([docs/VASTAI_MINIMAX_H3.md](docs/VASTAI_MINIMAX_H3.md)).
@@ -23,7 +23,7 @@ Diffusion Transformer(DiT) 모델을 위한 **FITQ 1.0**(Fewest-Instruction Trel
 | INT8 ConvRot (RTN, 254블록 + 민감 26개 BF16) | 2.47 GiB | 10.14 (~8.0) | 36.57s (`1.717 s/it`) | 5.12 GiB | 2,873 MiB | 21.47 dB / 0.7943 |
 | **INT8 ConvRot + LDLQ (전 280블록)** | **2.26 GiB (-215 MiB)** | **9.28 (~8.0)** | **32.55s (`1.583 s/it`)** | **4.65 GiB** | **2,775 MiB** | **22.49 dB / 0.8262 (+1.02 dB)** |
 | FITQ `compact` (RTN, 280블록) | 1.38 GiB | 5.67 (3.74) | 43.94s (`2.160 s/it`) | 3.33 GiB | 2,523 MiB | 14.42 dB / 0.4773 |
-| **FITQ `balanced-ldlq` (280블록)** | **1.53 GiB (39.3%)** | **6.29 (4.47)** | **42.89s (`2.052 s/it`)** | **3.33 GiB** | **2,655 MiB** | **20.15 dB / 0.7496** |
+| **FITQ `balanced-ldlq` (280블록)** | **1.53 GiB (39.3%)** | **6.29 (4.47)** | **38.80s (`1.856 s/it`)** | **3.33 GiB** | **2,622 MiB** | **20.15 dB / 0.7496** |
 | SnapRef Anima (`balanced-ldlq`, 16st) | 1.53 GiB | 6.29 (4.47) | 47.70s (`2.783 s/it`) | 4.83 GiB | 2,934 MiB | 18.21 dB / 0.7229 (vs INT8) |
 
 ### MOSS-Image SFT (`1024×1024`, 16 steps, CFG 2.5, `er_sde`/`simple`)
@@ -33,8 +33,8 @@ Diffusion Transformer(DiT) 모델을 위한 **FITQ 1.0**(Fewest-Instruction Trel
 | INT8 ConvRot (RTN) | 5.04 GiB | 8.53 (~8.0) | 76.00s (`4.578 s/it`) | 13.44 GiB | 2,120 MiB | 29.38 dB / 0.9579 |
 | INT8 ConvRot + LDLQ (168 레이어) | 5.04 GiB | 8.53 (~8.0) | 78.08s (`4.669 s/it`) | 13.24 GiB | 2,120 MiB | 28.92 dB / 0.9524 |
 | FITQ `compact` (RTN) | 2.64 GiB | 4.46 (3.67) | 84.75s (`5.137 s/it`) | 11.00 GiB | 2,316 MiB | 12.10 dB / 0.4628 (vs INT8) |
-| **FITQ `balanced-ldlq`** | **3.01 GiB (BF16의 31.7%)** | **5.08 (4.34)** | **84.91s (`5.161 s/it`)** | **11.38 GiB** | **2,299 MiB** | **23.81 dB / 0.8788** |
-| SnapRef Moss (`balanced-ldlq`, 1024², SLG22, 20st) | 3.01 GiB | 5.08 (4.34) | 119.91s (`5.654 s/it`) | 13.98 GiB | 2,413 MiB | 캐릭터 정체성 유지 (vs BF16 RAM `-9.27 GiB`) |
+| **FITQ `balanced-ldlq`** | **3.01 GiB (BF16의 31.7%)** | **5.08 (4.34)** | **75.84s (`4.588 s/it`, INT8 역전!)** | **11.38–12.17 GiB** | **2,246 MiB** | **23.81 dB / 0.8788** |
+| SnapRef Moss (`balanced-ldlq`, 1024², SLG22, 20st) | 3.01 GiB | 5.08 (4.34) | **103.31s (`5.018 s/it`, INT8 역전!)** | **14.02 GiB** | 2,413 MiB | 캐릭터 정체성 유지 (vs BF16 RAM `-9.23 GiB`) |
 
 ### Krea2 Turbo 12.8B (`1024×1024`, 8 steps, CFG 1.0, `euler`/`simple`)
 | 모델 | 파일 크기 | 평균 bpw (FITQ bpw) | KSampler (steady) | 피크 RAM | 피크 VRAM | vs INT8 PSNR / WinSSIM |

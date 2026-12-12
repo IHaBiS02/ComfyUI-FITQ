@@ -24,6 +24,87 @@ _SOURCE = Path(__file__).resolve().parent / "csrc"
 _CHECKOUT = _SOURCE.parent.parent
 _DTYPE = {torch.float32: 0, torch.float16: 1, torch.bfloat16: 2}
 _STREAM_DTYPES = (torch.int32, torch.uint32)
+_CUTLASS_C = None
+_CUTLASS_PROBED = False
+_EMPTY_CACHE = {}
+
+
+def _cutlass_c():
+    global _CUTLASS_C, _CUTLASS_PROBED
+    if not _CUTLASS_PROBED:
+        _CUTLASS_PROBED = True
+        try:
+            from comfy_kitchen.backends.cuda import _C as ck_c
+            if hasattr(ck_c, "cutlass_int8_dequant"):
+                _CUTLASS_C = ck_c
+        except Exception:
+            _CUTLASS_C = None
+    return _CUTLASS_C
+
+
+def has_cutlass_int8(device) -> bool:
+    return (_cutlass_c() is not None and device.type == "cuda"
+            and torch.cuda.get_device_capability(device)[0] >= 8)
+
+
+def _empty_cuda(device, dtype):
+    key = (device.index, dtype)
+    t = _EMPTY_CACHE.get(key)
+    if t is None:
+        t = torch.empty(0, device=device, dtype=dtype)
+        _EMPTY_CACHE[key] = t
+    return t
+
+
+def _dlpack(tensor: torch.Tensor):
+    if tensor.requires_grad:
+        tensor = tensor.detach()
+    return tensor.__dlpack__(stream=-1)
+
+
+def cutlass_int8_dequant(a, b, x_scale, w_scale, out, *, bias=None, residual=None, res_scale=None) -> bool:
+    """Run comfy_kitchen SM80+ CUTLASS INT8 GEMM with fused dequant, bias, and optional residual."""
+    ck_c = _cutlass_c()
+    if ck_c is None:
+        return False
+    m, k = a.shape
+    n = b.shape[0]
+    if k % 16 or n % 16:
+        return False
+    dtype_code = _DTYPE.get(out.dtype)
+    if dtype_code is None:
+        return False
+    device = a.device
+    stream_ptr = torch.cuda.current_stream(device).cuda_stream
+    if bias is None:
+        bias_arg = _empty_cuda(device, out.dtype)
+    else:
+        bias_arg = bias if (bias.dtype == out.dtype and bias.is_contiguous()) else bias.to(out.dtype).contiguous()
+    xs_2d = x_scale.reshape(m, 1)
+    if residual is not None and hasattr(ck_c, "cutlass_int8_dequant_residual"):
+        if (residual.dtype == out.dtype and residual.shape == out.shape
+                and residual.is_contiguous() and (residual.data_ptr() & 15) == 0
+                and (out.data_ptr() & 15) == 0):
+            if isinstance(res_scale, torch.Tensor):
+                if res_scale.numel() == 1:
+                    rscale_arg = res_scale.to(out.dtype).reshape(1).expand(n).contiguous()
+                else:
+                    rscale_arg = (res_scale if (res_scale.dtype == out.dtype and res_scale.is_contiguous())
+                                  else res_scale.to(out.dtype).contiguous())
+            else:
+                rscale_arg = torch.full((n,), 1.0 if res_scale is None else float(res_scale),
+                                        device=device, dtype=out.dtype)
+            if ck_c.cutlass_int8_dequant_residual(
+                _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(w_scale),
+                _dlpack(bias_arg), _dlpack(rscale_arg), _dlpack(residual), _dlpack(out),
+                dtype_code, stream_ptr,
+            ):
+                return True
+        return False
+    return bool(ck_c.cutlass_int8_dequant(
+        _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(w_scale),
+        _dlpack(bias_arg), _dlpack(out), dtype_code, stream_ptr,
+    ))
 
 
 def _cache():
@@ -229,6 +310,55 @@ def dequant_s8(code, words, N, K, n_start=0, n_chunk=None):
         n_start, n_chunk, words.shape[1],
     )
     return out
+
+
+def dequant_s8_centered(code, words, N, K, n_start=0, n_chunk=None):
+    """Decode a tile-aligned N slice to centered signed int8 weights (zero-centre for t3p5/t4)."""
+    spec = _spec(code)
+    n_chunk = N - n_start if n_chunk is None else n_chunk
+    if (N < 1 or K < 1 or n_start < 0 or n_chunk < 1 or n_start + n_chunk > N
+            or any(v % 16 for v in (N, K, n_start, n_chunk))):
+        raise ValueError("Expected positive tile-aligned dimensions and an in-bounds N slice")
+    _check(words, "words", words.device, _STREAM_DTYPES, (N // 16, K // 16 * spec.W))
+    out = torch.empty((n_chunk, K), device=words.device, dtype=torch.int8)
+    _device_runtime(words.device).dequant_s8_centered(
+        words.device.index, _ptr(words), _ptr(out), K, spec.code_id,
+        n_start, n_chunk, words.shape[1],
+    )
+    return out
+
+
+def bf16_rank1_epilogue(src, x_scale, sum_a, eff_scale, rem_centre, out, *,
+                        col_offset=0, bias=None, residual=None, res_scale=1.0):
+    """Vectorized 4xBF16 rank-1 correction + bias + residual + chunk scatter epilogue."""
+    m, chunk = src.shape
+    device = src.device
+    _check(src, "src", device, (torch.bfloat16,))
+    _check(x_scale, "x_scale", device, (torch.float32,), (m,))
+    _check(sum_a, "sum_a", device, (torch.int32,), (m,))
+    _check(eff_scale, "eff_scale", device, (torch.float32,), (chunk,))
+    _check(out, "out", device, (torch.bfloat16,))
+    if (m < 1 or chunk < 1 or chunk % 4 or col_offset % 4 or out.shape[1] % 4
+            or out.ndim != 2 or out.shape[0] != m or not 0 <= col_offset <= out.shape[1] - chunk
+            or (src.data_ptr() & 7) or (out.data_ptr() & 7) or (eff_scale.data_ptr() & 15)):
+        raise ValueError("bf16_rank1_epilogue requires 4-col aligned BF16 tensors")
+    if bias is not None:
+        _check(bias, "bias", device, (torch.bfloat16,), (chunk,))
+        if bias.data_ptr() & 7:
+            raise ValueError("bf16_rank1_epilogue bias must be 8-byte aligned")
+    if residual is not None:
+        if residual.shape == out.shape:
+            residual = residual[:, col_offset:col_offset + chunk]
+        if (residual.shape != src.shape or residual.device != device or residual.dtype != torch.bfloat16
+                or residual.stride(1) != 1 or residual.stride(0) % 4 or (residual.data_ptr() & 7)):
+            raise ValueError("bf16_rank1_epilogue residual must be 4-col aligned BF16")
+    scales, res_scale, scale_stride = _residual_scale(res_scale, device, chunk)
+    _device_runtime(device).bf16_rank1_epilogue(
+        device.index, _ptr(src), _ptr(x_scale), _ptr(sum_a), _ptr(eff_scale),
+        _ptr(bias), _ptr(residual), _ptr(out), m, out.shape[1], chunk, col_offset,
+        0 if residual is None else residual.stride(0), float(-rem_centre),
+        res_scale, _ptr(scales), scale_stride,
+    )
 
 
 def _residual_scale(scale, device, n):

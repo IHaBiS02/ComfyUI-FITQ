@@ -119,6 +119,7 @@ def convert_checkpoint(source, destination, *, preset="balanced", code=None, rot
             keys = set(checkpoint.keys())
             architecture = detect_architecture(keys)
             num_blocks = count_blocks(keys, architecture)
+            preserve_fp32 = architecture in ("minimax_h3", "minimax_h3_image")
             metadata = dict(checkpoint.metadata() or {})
             legacy = json.loads(metadata.pop("_quantization_metadata", "{}")).get("layers", {})
             consumed = set()
@@ -156,8 +157,8 @@ def convert_checkpoint(source, destination, *, preset="balanced", code=None, rot
                     continue
                 consumed.add(key)
                 if selected is None:
-                    # Preserve FP32 islands (e.g. MiniMax-H3 patch_proj/video_out/time_embedder/adaln curves)
-                    keep = weight if weight.dtype == torch.float32 else weight.to(torch.bfloat16)
+                    # Preserve FP32 islands on MiniMax-H3 / H3-Image (patch_proj, video_out, time_embedder, adaln curves)
+                    keep = weight if (preserve_fp32 and weight.dtype == torch.float32) else weight.to(torch.bfloat16)
                     writer.write(key, keep)
                     del weight, keep
                     continue
@@ -190,7 +191,7 @@ def convert_checkpoint(source, destination, *, preset="balanced", code=None, rot
             for key in sorted(keys - consumed):
                 tensor = checkpoint.get_tensor(key)
                 if tensor.dtype in _FLOAT_DTYPES and key.rpartition(".")[0] not in foreign_layers:
-                    keep = tensor if tensor.dtype == torch.float32 else tensor.to(torch.bfloat16)
+                    keep = tensor if (preserve_fp32 and tensor.dtype == torch.float32) else tensor.to(torch.bfloat16)
                     writer.write(key, keep)
                     del keep
                 else:
