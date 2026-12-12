@@ -396,8 +396,14 @@ def main():
             raise ValueError(f"Calibration sample {idx_s} pe has incompatible shape/type")
         mask = s["mask"]
         if mask is not None:
-            if not isinstance(mask, torch.Tensor) or mask.ndim not in (2, 3, 4) or mask.shape[-1] != seq_len:
+            if not isinstance(mask, torch.Tensor) or mask.ndim not in (2, 3, 4):
                 raise ValueError(f"Calibration sample {idx_s} mask has incompatible shape/type")
+            try:
+                bcast = torch.broadcast_shapes(tuple(mask.shape), (bsz, heads, seq_len, seq_len))
+            except RuntimeError as exc:
+                raise ValueError(f"Calibration sample {idx_s} mask shape {tuple(mask.shape)} not broadcastable to {(bsz, heads, seq_len, seq_len)}") from exc
+            if bcast != (bsz, heads, seq_len, seq_len):
+                raise ValueError(f"Calibration sample {idx_s} mask shape {tuple(mask.shape)} exceeds attention shape {(bsz, heads, seq_len, seq_len)}")
         total_tokens += bsz * seq_len
     if total_tokens <= 0:
         raise ValueError("GPTAQ calibration samples contain zero tokens")

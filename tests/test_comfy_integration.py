@@ -833,9 +833,18 @@ class CacheSafetyAndStrictLDLQ(unittest.TestCase):
         self.assertLessEqual(after, before)
 
         # M4: is_runtime_available() must return False when only an NVRTC-incompatible ptxas exists.
+        from unittest.mock import MagicMock
+
+        def _nvrtc_13_0(maj_ptr, min_ptr):
+            maj_ptr._obj.value, min_ptr._obj.value = 13, 0
+            return 0
+
+        fake_nvrtc = MagicMock()
+        fake_nvrtc.nvrtcVersion.side_effect = _nvrtc_13_0
         cuda_rt.is_runtime_available.cache_clear()
         try:
-            with patch.object(cuda_rt, "_ptxas_candidates", return_value=[Path("/fake/ptxas")]), \
+            with patch.object(cuda_rt, "_nvrtc", return_value=fake_nvrtc), \
+                 patch.object(cuda_rt, "_ptxas_candidates", return_value=[Path("/fake/ptxas")]), \
                  patch("os.access", return_value=True), \
                  patch.object(cuda_rt, "_ptxas_release", return_value=(12, 8, "release 12.8")):
                 if sys.platform == "linux":
