@@ -24,6 +24,7 @@ GPTAQ_DAMP="${GPTAQ_DAMP:-0.05}"
 MAX_REL_SHIFT="${MAX_REL_SHIFT:-0.35}"
 BEAM="${BEAM:-32}"
 MODE="${MODE:-gptaq}"
+RTN_DOWN_PROJ="${RTN_DOWN_PROJ:-0}"
 UPLOAD_HF="${UPLOAD_HF:-1}"
 CLEANUP_OUT="${CLEANUP_OUT:-1}"
 AUTO_STOP_POD="${AUTO_STOP_POD:-0}"
@@ -56,7 +57,7 @@ echo " MiniMax-H3 Qwen3-VL 32B Text Encoder FITQ GPTAQ Cloud Runner"
 echo "=================================================================="
 nvidia-smi --query-gpu=name,memory.total,compute_cap --format=csv,noheader
 echo "Work dir: ${WORK_DIR} ($(df -PTh "${WORK_DIR}" 2>/dev/null | awk 'NR==2 {print $2 ", " $5 " free"}'))"
-echo "Presets:  ${PRESETS} | mode=${MODE} alpha=${ALPHA} beam=${BEAM}"
+echo "Presets:  ${PRESETS} | mode=${MODE} alpha=${ALPHA} beam=${BEAM} rtn_down_proj=${RTN_DOWN_PROJ}"
 echo "Upload:   UPLOAD_HF=${UPLOAD_HF} CLEANUP_OUT=${CLEANUP_OUT} AUTO_STOP_POD=${AUTO_STOP_POD}"
 echo "=================================================================="
 
@@ -121,6 +122,8 @@ for PRESET in ${PRESETS}; do
     echo "------------------------------------------------------------------"
     echo " Quantizing Qwen3-VL 32B FITQ preset=${PRESET} (alpha=${ALPHA}, beam=${BEAM})"
     echo "------------------------------------------------------------------"
+    EXTRA_Q_ARGS=()
+    [[ "${RTN_DOWN_PROJ}" == "1" ]] && EXTRA_Q_ARGS+=(--rtn-down-proj)
     "${PYTHON_BIN}" "${FITQ_DIR}/scripts/quantize_qwen3vl_fitq.py" \
         --source "${SRC_PATH}" \
         --out "${OUT_FILE}" \
@@ -132,7 +135,8 @@ for PRESET in ${PRESETS}; do
         --gptaq-damp "${GPTAQ_DAMP}" \
         --max-rel-shift "${MAX_REL_SHIFT}" \
         --comfy-dir "${COMFY_DIR}" \
-        --stats-json "${STATS_FILE}"
+        --stats-json "${STATS_FILE}" \
+        "${EXTRA_Q_ARGS[@]}"
 
     if [[ "${UPLOAD_HF}" == "1" ]]; then
         echo ">>> Uploading ${OUT_FILE} to ${HF_REPO}/text_encoders/..."
