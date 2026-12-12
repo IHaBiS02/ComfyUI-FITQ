@@ -154,14 +154,15 @@ for T in ${TARGETS}; do
             OUR_REPO="${HF_USER}/MiniMax-H3-FITQ"
             VAE_PATH="${VAE_DIR}/minimax_h3_video_vae_int8_convrot.safetensors"
             AUD_VAE_PATH="${VAE_DIR}/minimax_h3_audio_vae_fp32.safetensors"
+            OFFICIAL_LIST=(
+                "ComfyOrg-W6A8|Comfy-Org/MiniMax-H3|diffusion_models/minimax_h3_fl2va_pruned_w6a8.safetensors"
+            )
             GGUF_REPO="unsloth/MiniMax-H3-GGUF"
             GGUF_LIST=(
                 "Unsloth-Q4_K|minimax_h3_fl2va_pruned-Q4_K.gguf"
                 "Unsloth-Q3_K|minimax_h3_fl2va_pruned-Q3_K.gguf"
                 "Unsloth-Q2_K|minimax_h3_fl2va_pruned-Q2_K.gguf"
             )
-            NVFP4_REPO="sfumato-ai/MiniMax-H3-NVFP4"
-            NVFP4_FILE="dit/minimax-h3-fl2va-nvfp4.safetensors"
             ;;
         ref2va)
             KIND="video"
@@ -169,14 +170,15 @@ for T in ${TARGETS}; do
             OUR_REPO="${HF_USER}/MiniMax-H3-FITQ"
             VAE_PATH="${VAE_DIR}/minimax_h3_video_vae_int8_convrot.safetensors"
             AUD_VAE_PATH="${VAE_DIR}/minimax_h3_audio_vae_fp32.safetensors"
+            OFFICIAL_LIST=(
+                "ComfyOrg-W6A8|Comfy-Org/MiniMax-H3|diffusion_models/minimax_h3_ref2va_pruned_w6a8.safetensors"
+            )
             GGUF_REPO="unsloth/MiniMax-H3-GGUF"
             GGUF_LIST=(
                 "Unsloth-Q4_K|minimax_h3_ref2va_pruned-Q4_K.gguf"
                 "Unsloth-Q3_K|minimax_h3_ref2va_pruned-Q3_K.gguf"
                 "Unsloth-Q2_K|minimax_h3_ref2va_pruned-Q2_K.gguf"
             )
-            NVFP4_REPO="sfumato-ai/MiniMax-H3-NVFP4"
-            NVFP4_FILE="dit/minimax-h3-ref2va-nvfp4.safetensors"
             ;;
         h3-image)
             KIND="image"
@@ -184,14 +186,16 @@ for T in ${TARGETS}; do
             OUR_REPO="${HF_USER}/MiniMax-H3-Image-FITQ"
             VAE_PATH="${VAE_DIR}/minimax_h3_image_vae_fp16.safetensors"
             AUD_VAE_PATH=""
+            OFFICIAL_LIST=(
+                "ComfyOrg-NVFP4|Comfy-Org/MiniMax-H3-Image|diffusion_models/minimax_h3_image_pruned_nvfp4.safetensors"
+                "ComfyOrg-W4A8|Comfy-Org/MiniMax-H3-Image|diffusion_models/minimax_h3_image_pruned_w4a8.safetensors"
+            )
             GGUF_REPO="unsloth/MiniMax-H3-Image-GGUF"
             GGUF_LIST=(
                 "Unsloth-Q4_K_M|minimax_h3_image_pruned-Q4_K_M.gguf"
                 "Unsloth-Q3_K_M|minimax_h3_image_pruned-Q3_K_M.gguf"
                 "Unsloth-Q2_K|minimax_h3_image_pruned-Q2_K.gguf"
             )
-            NVFP4_REPO="sfumato-ai/MiniMax-H3-NVFP4"
-            NVFP4_FILE="dit/minimax-h3-image-nvfp4.safetensors"
             ;;
         *)
             echo "ERROR: Unknown target '${T}' (expected: fl2va, ref2va, h3-image)" >&2
@@ -223,13 +227,16 @@ for T in ${TARGETS}; do
     fi
 
     if [[ "${INCLUDE_NVFP4}" == "1" ]]; then
-        echo ">>> Fetching NVFP4 from ${NVFP4_REPO}..."
-        if P="$(hf_get_file "${NVFP4_REPO}" "${NVFP4_FILE}" "${T_MDIR}")"; then
-            MODEL_ARGS+=(--model "NVFP4=${P}")
-            DOWNLOADED_LINKS+=("${P}")
-        else
-            echo "WARNING: Failed to fetch ${NVFP4_REPO}/${NVFP4_FILE}, skipping NVFP4." >&2
-        fi
+        for oentry in "${OFFICIAL_LIST[@]}"; do
+            IFS='|' read -r olabel orepo ofile <<< "${oentry}"
+            echo ">>> Fetching ${olabel} from ${orepo}/${ofile}..."
+            if P="$(hf_get_file "${orepo}" "${ofile}" "${T_MDIR}")"; then
+                MODEL_ARGS+=(--model "${olabel}=${P}")
+                DOWNLOADED_LINKS+=("${P}")
+            else
+                echo "WARNING: Failed to fetch ${orepo}/${ofile}, skipping ${olabel}." >&2
+            fi
+        done
     fi
 
     if [[ "${INCLUDE_GGUF}" == "1" ]]; then
@@ -289,6 +296,7 @@ for T in ${TARGETS}; do
         --cond-cache "${COND_CACHE}"
         --ref-frames "${REF_FRAMES}"
         --out-dir "${T_OUT}"
+        --continue-on-error
     )
     [[ -f "${CLIP_PATH}" ]] && CMD+=(--clip "${CLIP_PATH}")
     [[ -n "${AUD_VAE_PATH}" && -f "${AUD_VAE_PATH}" ]] && CMD+=(--audio-vae "${AUD_VAE_PATH}")

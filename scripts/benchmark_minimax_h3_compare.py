@@ -566,6 +566,8 @@ def main() -> None:
     ap.add_argument("--sampler", default=None)
     ap.add_argument("--cfg", type=float, default=0.0)
     ap.add_argument("--seed", type=int, default=20261212)
+    ap.add_argument("--continue-on-error", action="store_true",
+                    help="Skip failed candidate checkpoints instead of aborting the whole benchmark")
 
     # Internal isolated worker flags
     ap.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
@@ -650,9 +652,15 @@ def main() -> None:
         print(f"\n=== [{idx}/{len(jobs)}] Benchmarking: {label} ({path.name}) ===", flush=True)
         proc = subprocess.run(cmd)
         if proc.returncode != 0:
+            if args.continue_on_error and not save_ref:
+                print(f"WARNING: Skipping {label!r} (worker exited with code {proc.returncode})", file=sys.stderr, flush=True)
+                continue
             raise RuntimeError(f"Worker failed for {label!r} (exit={proc.returncode})")
         res = json.loads(stats_json.read_text(encoding="utf-8"))
         results.append(res)
+
+    if not results:
+        raise RuntimeError("No candidate models completed successfully.")
 
     summary_json = args.out_dir / "benchmark_results.json"
     summary_json.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
