@@ -8,7 +8,7 @@ set -euo pipefail
 
 MODEL="${MODEL:-h3-image}"           # h3-image | h3-video
 FORMAT="${FORMAT:-fitq}"             # fitq | int8_convrot
-PRESET="${PRESET:-compact}"          # compact (~16 GiB) | balanced (~18.5 GiB) | ultra (~14 GiB)
+PRESET="${PRESET:-compact}"          # quality (~22.5 GiB) | balanced (~18.5 GiB) | compact (~16 GiB) | ultra (~14 GiB)
 BEAM="${BEAM:-32}"                   # 32 (fast) or 64 (max SQNR)
 ROT_IN_MAX="${ROT_IN_MAX:-1024}"
 SHARDED="${SHARDED:-0}"              # 0 = single ComfyUI .safetensors, 1 = HF sharded dir

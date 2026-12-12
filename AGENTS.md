@@ -28,7 +28,7 @@ Its primary design goals are:
 | `fitq_comfy/quantizer/` | Offline DiT quantizer: `dit_profiles.py` (architecture detection & mixed-precision presets), `calibrate.py` (RAM-safe `HessianDir`), `ldlq.py` (FP64 reverse-Cholesky Block LDLQ), `convert.py` (streaming `.safetensors` converter). |
 | `scripts/` | CLI entry points: `quantize_model.py` (one-command all-in-one), `calibrate_dit.py`, `quantize_dit.py`, `quantize_int8_convrot_ldlq.py`, `quantize_minimax_h3.py`, `vastai_minimax_h3.sh`. |
 | `tests/` | Unit test suite (`test_spec_conformance.py`, `test_cuda_gemm.py`, `test_encoder_roundtrip.py`, `test_comfy_integration.py`) + E2E benchmark scripts (`bench_dit_e2e.py`, `bench_moss_snapref.py`). |
-| `docs/` | Benchmarks & visual comparisons (`BENCHMARKS.md`, `images/*.webp`), Vast.ai 33B guide (`VASTAI_MINIMAX_H3.md`). |
+| `docs/` | Quantization & presets guides (`QUANTIZATION.md`, `QUANTIZATION-ko.md`), benchmarks & visual comparisons (`BENCHMARKS.md`, `images/*.webp`), Vast.ai 33B guide (`VASTAI_MINIMAX_H3.md`). |
 
 ---
 

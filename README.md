@@ -56,8 +56,10 @@ Restart ComfyUI — FITQ checkpoints load directly through the standard **Load D
 
 ## Offline Quantization CLI
 
+> Full guide to presets (`quality` / `balanced` / `compact` / `ultra`), protected FP32/BF16 layers, LDLQ Hessian calibration, MiniMax-H3 / H3-Image, and all CLI flags: **[docs/QUANTIZATION.md](docs/QUANTIZATION.md)** ([한국어](docs/QUANTIZATION-ko.md)).
+
 ### One-Command All-in-One (Recommended)
-Auto-detects architecture (`anima`, `moss`, `krea2`, or generic DiT), collects/reuses Hessians, and quantizes to FITQ 1.0 or INT8-ConvRot + LDLQ:
+Auto-detects architecture (`anima`, `moss`, `krea2`, `minimax_h3`, `minimax_h3_image`, or generic DiT), collects/reuses Hessians, and quantizes to FITQ 1.0 or INT8-ConvRot + LDLQ:
 
 ```bash
 # FITQ balanced + automatic Hessian calibration & Block LDLQ
@@ -83,6 +85,13 @@ python scripts/quantize_model.py \
 ```
 
 Supported built-in architectures (auto-detected, including automatic LDLQ calibration): **`anima`**, **`moss`**, **`krea2`**, **`minimax_h3`**, **`minimax_h3_image`** (plus **`generic`** fallback for other DiTs; FP32 islands such as MiniMax-H3 `video_patch_proj` / `audio_patch_proj` / `final_layer` / `adaln_t_table` / `rope.inv_freq` and `token_refiner` are automatically preserved).
+
+- **Quality presets** (embeddings, AdaLN, norms, and output heads stay unquantized):
+  - `quality`: Attention `t6` / MLP `t5` (~5.3 bpw, highest fidelity)
+  - `balanced` *(default)*: Attention `t5` (Krea2 `t4`) / MLP `t4` (~4.3–4.5 bpw)
+  - `compact`: Attention `t4` / MLP `t3p5` (~3.65 bpw)
+  - `ultra`: Attention `t3p5` / MLP `t3` (~3.1–3.2 bpw)
+  - Single-code override: `--code t4` etc. (add `--no-ldlq` for fast RTN without Hessians)
 
 ### Step-by-Step Scripts
 

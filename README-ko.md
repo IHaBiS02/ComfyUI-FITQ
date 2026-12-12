@@ -54,8 +54,10 @@ ComfyUI를 재시작하면 별도 전용 노드 없이 기존 표준 **Load Diff
 
 ## 오프라인 양자화 CLI
 
+> 프리셋(`quality` / `balanced` / `compact` / `ultra`), 원본 정밀도(FP32/BF16) 보호 레이어, LDLQ 헤시안 캘리브레이션, MiniMax-H3 / H3-Image, 전체 CLI 옵션 상세 안내: **[docs/QUANTIZATION-ko.md](docs/QUANTIZATION-ko.md)** ([English](docs/QUANTIZATION.md)).
+
 ### 원커맨드 올인원 스크립트 (권장)
-모델 아키텍처(`anima`, `moss`, `krea2`, 일반 DiT)를 자동 감지하고, 헤시안 수집/재사용 후 FITQ 1.0 또는 INT8-ConvRot + LDLQ로 한 번에 양자화합니다.
+모델 아키텍처(`anima`, `moss`, `krea2`, `minimax_h3`, `minimax_h3_image`, 일반 DiT)를 자동 감지하고, 헤시안 수집/재사용 후 FITQ 1.0 또는 INT8-ConvRot + LDLQ로 한 번에 양자화합니다.
 
 ```bash
 # FITQ balanced 프리셋 + 자동 헤시안 캘리브레이션 & Block LDLQ
@@ -82,7 +84,8 @@ python scripts/quantize_model.py \
 
 - **기본 지원 아키텍처 (자동 감지 + 자동 LDLQ 캘리브레이션)**: **`anima`**, **`moss`**, **`krea2`**, **`minimax_h3`**, **`minimax_h3_image`** (그 외 표준 DiT는 `generic`으로 자동 폴백; MiniMax-H3/H3-Image의 `token_refiner` 및 FP32 유지 레이어 `video_patch_proj`·`audio_patch_proj`·`final_layer`·`adaln_t_table`·`rope.inv_freq` 자동 보존)
 
-- **프리셋별 비트 배정** (임베딩·AdaLN·Norm·출력 헤드는 항상 BF16 유지):
+- **프리셋별 비트 배정** (임베딩·AdaLN·Norm·출력 헤드는 항상 원본 유지):
+  - `quality`: Attention `t6` / MLP `t5` (~5.3 bpw, 최고 화질)
   - `balanced` *(기본)*: Attention `t5` (Krea2는 `t4`) / MLP `t4` (~4.3–4.5 bpw)
   - `compact`: Attention `t4` / MLP `t3p5` (~3.65 bpw)
   - `ultra`: Attention `t3p5` / MLP `t3` (~3.1–3.2 bpw)

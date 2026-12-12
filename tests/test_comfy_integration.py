@@ -48,7 +48,10 @@ class ProfilesAndCalibration(unittest.TestCase):
             self.assertEqual(detect_architecture(keys), architecture)
         self.assertEqual(detect_architecture(["blocks.0.attn.weight"]), "generic")
         self.assertEqual(select_code("blocks.0.attn.wq.weight", (64, 32), "krea2"), "t4")
+        self.assertEqual(select_code("blocks.0.attn.wq.weight", (64, 32), "krea2", preset="quality"), "t6")
         self.assertEqual(select_code("layers.0.proj.qkv.weight", (64, 32), "moss"), "t5")
+        self.assertEqual(select_code("layers.0.proj.ffn_up_gate.weight", (64, 32), "moss",
+                                     preset="quality"), "t5")
         self.assertEqual(select_code("layers.0.proj.ffn_up_gate.weight", (64, 32), "moss",
                                      preset="compact"), "t3p5")
         self.assertEqual(select_code("blocks.0.mlp.layer1.weight", (64, 32), "anima",
