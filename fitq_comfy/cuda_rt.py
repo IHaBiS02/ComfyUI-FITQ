@@ -63,7 +63,7 @@ def _dlpack(tensor: torch.Tensor):
     return tensor.__dlpack__(stream=-1)
 
 
-def cutlass_int8_dequant(a, b, x_scale, w_scale, out, *, bias=None, residual=None, res_scale=None) -> bool:
+def cutlass_int8_dequant(a, b, x_scale, w_scale, out, *, bias=None, residual=None, res_scale=None, col_offset=0) -> bool:
     """Run comfy_kitchen SM80+ CUTLASS INT8 GEMM with fused dequant, bias, and optional residual."""
     ck_c = _cutlass_c()
     if ck_c is None:
@@ -83,7 +83,8 @@ def cutlass_int8_dequant(a, b, x_scale, w_scale, out, *, bias=None, residual=Non
         bias_arg = bias if (bias.dtype == out.dtype and bias.is_contiguous()) else bias.to(out.dtype).contiguous()
     xs_2d = x_scale.reshape(m, 1)
     if residual is not None and hasattr(ck_c, "cutlass_int8_dequant_residual"):
-        if (residual.dtype == out.dtype and residual.shape == out.shape
+        if (col_offset == 0 and out.shape[1] == n
+                and residual.dtype == out.dtype and residual.shape == out.shape
                 and residual.is_contiguous() and (residual.data_ptr() & 15) == 0
                 and (out.data_ptr() & 15) == 0):
             if isinstance(res_scale, torch.Tensor):
@@ -102,10 +103,23 @@ def cutlass_int8_dequant(a, b, x_scale, w_scale, out, *, bias=None, residual=Non
             ):
                 return True
         return False
-    return bool(ck_c.cutlass_int8_dequant(
-        _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(w_scale),
-        _dlpack(bias_arg), _dlpack(out), dtype_code, stream_ptr,
-    ))
+    if col_offset == 0 and out.shape[1] == n:
+        return bool(ck_c.cutlass_int8_dequant(
+            _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(w_scale),
+            _dlpack(bias_arg), _dlpack(out), dtype_code, stream_ptr,
+        ))
+    if hasattr(ck_c, "cutlass_int8_dequant_strided"):
+        return bool(ck_c.cutlass_int8_dequant_strided(
+            _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(w_scale),
+            _dlpack(bias_arg), _dlpack(out), col_offset, dtype_code, stream_ptr,
+        ))
+    return False
+
+
+def has_cutlass_int8_strided(device) -> bool:
+    ck_c = _cutlass_c()
+    return (ck_c is not None and hasattr(ck_c, "cutlass_int8_dequant_strided")
+            and device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8)
 
 
 def has_cutlass_int8_rank1(device) -> bool:
@@ -114,8 +128,15 @@ def has_cutlass_int8_rank1(device) -> bool:
             and device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8)
 
 
-def cutlass_int8_dequant_rank1(a, b, x_scale, c_row, w_scale, out, *, bias=None, col_offset=0) -> bool:
-    """Run comfy_kitchen SM80+ CUTLASS INT8 GEMM with fused rank-1 row correction + bias."""
+def has_cutlass_int8_rank1_residual(device) -> bool:
+    ck_c = _cutlass_c()
+    return (ck_c is not None and hasattr(ck_c, "cutlass_int8_dequant_rank1_residual")
+            and device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8)
+
+
+def cutlass_int8_dequant_rank1(a, b, x_scale, c_row, w_scale, out, *, bias=None,
+                               residual=None, res_scale=None, col_offset=0) -> bool:
+    """Run comfy_kitchen SM80+ CUTLASS INT8 GEMM with fused rank-1 row correction + bias (+ optional residual)."""
     ck_c = _cutlass_c()
     if ck_c is None or not hasattr(ck_c, "cutlass_int8_dequant_rank1"):
         return False
@@ -134,6 +155,34 @@ def cutlass_int8_dequant_rank1(a, b, x_scale, c_row, w_scale, out, *, bias=None,
         bias_arg = bias if (bias.dtype == out.dtype and bias.is_contiguous()) else bias.to(out.dtype).contiguous()
     xs_2d = x_scale.reshape(m, 1)
     cr_2d = c_row.reshape(m, 1)
+    if residual is not None:
+        if (not hasattr(ck_c, "cutlass_int8_dequant_rank1_residual")
+                or residual.dtype != out.dtype or residual.shape != out.shape
+                or not residual.is_contiguous()
+                or (residual.data_ptr() & 15) != 0 or (out.data_ptr() & 15) != 0):
+            return False
+        if isinstance(res_scale, torch.Tensor):
+            if res_scale.numel() == 1:
+                rscale_arg = res_scale.to(out.dtype).reshape(1).expand(n).contiguous()
+            else:
+                rscale_arg = (res_scale if (res_scale.dtype == out.dtype and res_scale.is_contiguous())
+                              else res_scale.to(out.dtype).contiguous())
+        else:
+            rscale_arg = torch.full((n,), 1.0 if res_scale is None else float(res_scale),
+                                    device=device, dtype=out.dtype)
+        if col_offset == 0 and out.shape[1] == n:
+            return bool(ck_c.cutlass_int8_dequant_rank1_residual(
+                _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(cr_2d), _dlpack(w_scale),
+                _dlpack(bias_arg), _dlpack(rscale_arg), _dlpack(residual), _dlpack(out),
+                dtype_code, stream_ptr,
+            ))
+        if hasattr(ck_c, "cutlass_int8_dequant_rank1_residual_strided"):
+            return bool(ck_c.cutlass_int8_dequant_rank1_residual_strided(
+                _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(cr_2d), _dlpack(w_scale),
+                _dlpack(bias_arg), _dlpack(rscale_arg), _dlpack(residual), _dlpack(out),
+                col_offset, dtype_code, stream_ptr,
+            ))
+        return False
     if col_offset == 0 and out.shape[1] == n:
         return bool(ck_c.cutlass_int8_dequant_rank1(
             _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(cr_2d), _dlpack(w_scale),

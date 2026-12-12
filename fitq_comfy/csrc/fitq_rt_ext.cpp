@@ -224,8 +224,17 @@ public:
                           &m, &n, &k, &dtype, &bias_dtype, &residual_dtype, &res_scale, &res_scales, &res_scale_stride};
         bool small = m <= 64 || k % 64 != 0;
         if (!small && n >= 256 && m >= 256) {
-            unsigned tiles = grid_size(((uint64_t(n) + 127) / 128) * ((unsigned(m) + 127) / 128));
-            launch(name + "_wide", device, {tiles, 1, 1}, {256, 1, 1}, 0, params);
+            unsigned words = 32;
+            if (name.ends_with("_t2")) words = 16;
+            else if (name.ends_with("_t2p5")) words = 20;
+            else if (name.ends_with("_t3")) words = 24;
+            else if (name.ends_with("_t3p5")) words = 28;
+            else if (name.ends_with("_t4")) words = 32;
+            else if (name.ends_with("_t5")) words = 40;
+            else if (name.ends_with("_t6")) words = 48;
+            unsigned smem = 3u * (128u * 16u + 16u * 4u * words) * 4u;
+            unsigned tiles = grid_size(((uint64_t(n) + 255) / 256) * ((unsigned(m) + 127) / 128));
+            launch(name + "_wide", device, {tiles, 1, 1}, {256, 1, 1}, smem, params);
             return;
         }
         unsigned bm = small ? 64 : 128;

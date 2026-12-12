@@ -271,16 +271,22 @@ def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
         chunk_size = min(n, (((n + n_chunks - 1) // n_chunks + 63) // 64) * 64)
     out = torch.empty((m, n), device=a.device, dtype=work_dtype)
 
-    # Fused 1-kernel CUTLASS EVT rank-1 path when comfy-kitchen exposes cutlass_int8_dequant_rank1
+    # Fused 1-kernel CUTLASS EVT rank-1 path when comfy-kitchen exposes cutlass_int8_dequant_rank1(_residual)
     can_rank1_cutlass = (
-        rem_centre != 0.0 and not rotated and residual is None
-        and cuda_rt.has_cutlass_int8_rank1(a.device)
+        rem_centre != 0.0 and not rotated
+        and (
+            (residual is None and cuda_rt.has_cutlass_int8_rank1(a.device))
+            or (residual is not None and cuda_rt.has_cutlass_int8_rank1_residual(a.device)
+                and residual.dtype == out_dtype and residual.is_contiguous()
+                and (residual.data_ptr() & 15) == 0 and (out.data_ptr() & 15) == 0)
+        )
     )
     c_row = sum_a.float().mul_(-rem_centre).mul_(x_scale) if can_rank1_cutlass else None
     if can_rank1_cutlass and chunk_size == n:
         w_s8 = cuda_rt.dequant_s8_centered(spec, streams, n, k, 0, n)
         ok = cuda_rt.cutlass_int8_dequant_rank1(
             a, w_s8, x_scale, c_row, ws_full, out, bias=bias,
+            residual=residual, res_scale=res_scale,
         )
         del w_s8
         if ok:
@@ -354,8 +360,21 @@ def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
                 w_s8 = cuda_rt.dequant_s8_centered(spec, streams, n, k, start, chunk)
             in_place = (start == 0 and stop == n)
             if can_rank1_cutlass:
+                chunk_scale = res_scale
+                if isinstance(res_scale, torch.Tensor) and res_scale.numel() != 1:
+                    chunk_scale = res_scale[start:stop]
                 ok = cuda_rt.cutlass_int8_dequant_rank1(
                     a, w_s8, x_scale, c_row, ws_full[start:stop], out,
+                    bias=None if bias is None else bias[start:stop],
+                    residual=residual, res_scale=chunk_scale, col_offset=start,
+                )
+                del w_s8
+                if ok:
+                    continue
+                return None
+            if rem_centre == 0.0 and not rotated and residual is None and cuda_rt.has_cutlass_int8_strided(a.device):
+                ok = cuda_rt.cutlass_int8_dequant(
+                    a, w_s8, x_scale, ws_full[start:stop], out,
                     bias=None if bias is None else bias[start:stop], col_offset=start,
                 )
                 del w_s8
@@ -521,8 +540,9 @@ def fitq_linear(x, streams, s_row, code, unit, rot_in, rot_out, sign_in, sign_ou
                               residual=res, res_scale=res_scale, out_dtype=out_dtype,
                               sign_out=_sign_bytes(sign_out), rot_out=rot_out).reshape(shape)
     else:
+        hybrid_kw = {} if eff_scale_centered is None else {"eff_scale_centered": eff_scale_centered}
         y = _hybrid(spec, a, streams.contiguous(), x_scale, sum_a, eff_scale, bias=bias,
                     residual=res, res_scale=res_scale, out_dtype=out_dtype,
                     sign_out=_sign_bytes(sign_out), rot_out=rot_out,
-                    eff_scale_centered=eff_scale_centered).reshape(shape)
+                    **hybrid_kw).reshape(shape)
     return y if fuse_residual else _add_residual(y, residual, residual_scale)

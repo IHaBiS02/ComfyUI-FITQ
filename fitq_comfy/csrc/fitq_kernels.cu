@@ -54,8 +54,9 @@ __device__ __forceinline__ uint32_t decode_value(
         constexpr uint32_t mask = 0x0F0F0F0Fu;
         uint32_t coarse = (a & mask) + ((a >> 4) & mask);
         if constexpr (Code != 3) coarse += (state * k1) & mask;
-        if constexpr (Code <= 4) return coarse + 4u * fine;
-        return 4u * coarse + (Code == 5 ? 7u : 3u) * fine;
+        if constexpr (Code <= 4) return coarse + (fine << 2);
+        if constexpr (Code == 5) return (coarse << 2) + ((fine << 3) - fine);
+        return (coarse << 2) + ((fine << 1) + fine);
     }
 }
 
@@ -951,8 +952,18 @@ __device__ __forceinline__ void gemm(
     }
 }
 
-// Wide 128x128 SM86 fused kernel: 1 M-warp x 8 N-warps (256 threads, M_TILES=8, N_TILES=2).
-// Halves both A global-memory reads (BN=128 vs 64) and B trellis-decode ops per MMA (reused across 8 M-tiles).
+__device__ __forceinline__ void write_bf16x2(void* ptr, long long i, float v0, float v1) {
+    void* address = static_cast<uint8_t*>(ptr) + i * 2;
+    asm volatile("{ .reg .b16 b0, b1; .reg .b32 packed;\n"
+                 "  cvt.rn.bf16.f32 b0, %1; cvt.rn.bf16.f32 b1, %2;\n"
+                 "  mov.b32 packed, {b0, b1};\n"
+                 "  st.global.b32 [%0], packed; }"
+                 :: "l"(address), "f"(v0), "f"(v1) : "memory");
+}
+
+// Wide 128x256 SM86 fused kernel: 1 M-warp x 8 N-warps (256 threads, M_TILES=8, N_TILES=4, 1 CTA/SM).
+// Uses 3-stage cp.async + dynamic SMEM + hoisted A fragments + software-pipelined B decode + BF16x2 epilogue.
+// Halves global A reads vs 128x128 and reuses each A ldmatrix.x4 across 4 N-tiles & each B decode across 8 M-tiles.
 template<int Code>
 __device__ __forceinline__ void gemm_wide(
     const signed char* x, const uint32_t* weights, const float* x_scale, const int* sum_a,
@@ -960,12 +971,17 @@ __device__ __forceinline__ void gemm_wide(
     int M, int N, int K, int dtype, int bias_dtype, int residual_dtype, float res_scale,
     const float* res_scales, int res_scale_stride) {
     constexpr int W = Spec<Code>::words;
-    constexpr int STAGES = 3, BM = 128, BN = 128, BK = 64, GROUP_M = 8;
-    constexpr int K_TILES = 4, M_TILES = 8, N_TILES = 2;
+    constexpr int STAGES = 3, BM = 128, BN = 256, BK = 64, GROUP_M = 8;
+    constexpr int K_TILES = 4, M_TILES = 8, N_TILES = 4;
     constexpr int A_ROW_WORDS = 16;
     constexpr int A_STAGE_WORDS = BM * A_ROW_WORDS;
-    constexpr int B_STAGE_WORDS = 8 * K_TILES * W;
-    __shared__ __align__(16) uint32_t a[STAGES][A_STAGE_WORDS], b[STAGES][B_STAGE_WORDS];
+    constexpr int B_STAGE_WORDS = 16 * K_TILES * W;
+    constexpr int A_STAGE_BYTES = A_STAGE_WORDS * sizeof(uint32_t);
+    constexpr int B_STAGE_BYTES = B_STAGE_WORDS * sizeof(uint32_t);
+
+    extern __shared__ __align__(16) uint32_t smem_raw[];
+    uint32_t* a_base = smem_raw;
+    uint32_t* b_base_smem = smem_raw + STAGES * A_STAGE_WORDS;
 
     int thread = threadIdx.x;
     int lane = thread & 31, warp = thread >> 5;
@@ -978,7 +994,7 @@ __device__ __forceinline__ void gemm_wide(
     unsigned in_group = blockIdx.x % group_size;
     int row_base = BM * (first_m + in_group % group_m);
     int col_base = BN * (in_group / group_m);
-    int warp_col = warp * 16;
+    int warp_col = warp * 32;
     int accum[N_TILES][M_TILES][4] = {};
 
     // A copy setup: 256 threads -> 64 rows x 4 chunks (16B each), doubled for rows 64..127.
@@ -987,46 +1003,47 @@ __device__ __forceinline__ void gemm_wide(
     int row = row_base + a_row;
     int valid_a_bytes = (row < M ? 16 : 0) | (row + 64 < M ? 16 << 8 : 0);
     auto a_gmem = reinterpret_cast<unsigned long long>(x) + (long long)row * K + 16 * a_chunk;
-    uint32_t a_smem = (uint32_t)__cvta_generic_to_shared(a[0] + a_shared_word<BK>(a_row, a_chunk));
+    uint32_t a_smem = (uint32_t)__cvta_generic_to_shared(a_base + a_shared_word<BK>(a_row, a_chunk));
 
-    // B copy setup: 8 N-tiles x 4 K-tiles x (W/4) = 8*W chunks of 16B per stage.
+    // B copy setup: 16 N-tiles x 4 K-tiles x (W/4) = 16*W chunks of 16B per stage.
     constexpr int B_CHUNKS_PER_N_TILE = K_TILES * W / 4; // == W
-    constexpr int B_TOTAL_CHUNKS = 8 * B_CHUNKS_PER_N_TILE;
+    constexpr int B_TOTAL_CHUNKS = 16 * B_CHUNKS_PER_N_TILE;
     constexpr int B_ITERS = (B_TOTAL_CHUNKS + 255) / 256;
     constexpr int B_K_BYTES = K_TILES * W * sizeof(uint32_t);
-    int col_tile0 = col_base / 16 + thread / B_CHUNKS_PER_N_TILE;
-    int valid_b0 = (thread < B_TOTAL_CHUNKS && col_tile0 < N / 16) ? 16 : 0;
-    bool copy_b0 = thread < B_TOTAL_CHUNKS;
-    auto b_gmem0 = reinterpret_cast<unsigned long long>(weights +
-        (long long)(valid_b0 ? col_tile0 : 0) * (K / 16) * W + 4 * (thread % B_CHUNKS_PER_N_TILE));
-    uint32_t b_smem0 = (uint32_t)__cvta_generic_to_shared(b[0] + 4 * (copy_b0 ? thread : 0));
-
-    int t1 = thread + 256;
-    int col_tile1 = col_base / 16 + t1 / B_CHUNKS_PER_N_TILE;
-    int valid_b1 = (B_ITERS > 1 && t1 < B_TOTAL_CHUNKS && col_tile1 < N / 16) ? 16 : 0;
-    bool copy_b1 = B_ITERS > 1 && t1 < B_TOTAL_CHUNKS;
-    auto b_gmem1 = reinterpret_cast<unsigned long long>(weights +
-        (long long)(valid_b1 ? col_tile1 : 0) * (K / 16) * W + 4 * (t1 % B_CHUNKS_PER_N_TILE));
-    uint32_t b_smem1 = (uint32_t)__cvta_generic_to_shared(b[0] + 4 * (copy_b1 ? t1 : 0));
-
-    constexpr int A_STAGE_BYTES = A_STAGE_WORDS * sizeof(uint32_t);
-    constexpr int B_STAGE_BYTES = B_STAGE_WORDS * sizeof(uint32_t);
+    int valid_b[B_ITERS];
+    unsigned long long b_gmem[B_ITERS];
+    uint32_t b_smem[B_ITERS];
+    #pragma unroll
+    for (int it = 0; it < B_ITERS; ++it) {
+        int t = thread + 256 * it;
+        int col_tile = col_base / 16 + t / B_CHUNKS_PER_N_TILE;
+        bool active = (t < B_TOTAL_CHUNKS);
+        valid_b[it] = (active && col_tile < N / 16) ? 16 : 0;
+        b_gmem[it] = reinterpret_cast<unsigned long long>(weights +
+            (long long)(valid_b[it] ? col_tile : 0) * (K / 16) * W + 4 * (t % B_CHUNKS_PER_N_TILE));
+        b_smem[it] = (uint32_t)__cvta_generic_to_shared(b_base_smem + 4 * (active ? t : 0));
+    }
 
     copy_a_stage<false, BK>(a_smem, a_gmem, valid_a_bytes, K);
-    copy_async_16<true>(b_smem0, b_gmem0, valid_b0, copy_b0);
-    if constexpr (B_ITERS > 1) copy_async_16<true>(b_smem1, b_gmem1, valid_b1, copy_b1);
+    #pragma unroll
+    for (int it = 0; it < B_ITERS; ++it) {
+        int t = thread + 256 * it;
+        copy_async_16<true>(b_smem[it], b_gmem[it], valid_b[it], t < B_TOTAL_CHUNKS);
+    }
     asm volatile("cp.async.commit_group;" ::: "memory");
     if (K > BK) {
         copy_a_stage<false, BK>(a_smem + A_STAGE_BYTES, a_gmem + BK, valid_a_bytes, K);
-        copy_async_16<true>(b_smem0 + B_STAGE_BYTES, b_gmem0 + B_K_BYTES, valid_b0, copy_b0);
-        if constexpr (B_ITERS > 1)
-            copy_async_16<true>(b_smem1 + B_STAGE_BYTES, b_gmem1 + B_K_BYTES, valid_b1, copy_b1);
+        #pragma unroll
+        for (int it = 0; it < B_ITERS; ++it) {
+            int t = thread + 256 * it;
+            copy_async_16<true>(b_smem[it] + B_STAGE_BYTES, b_gmem[it] + B_K_BYTES, valid_b[it], t < B_TOTAL_CHUNKS);
+        }
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
 
-    uint32_t a_load = (uint32_t)__cvta_generic_to_shared(a[0]);
+    uint32_t a_load = (uint32_t)__cvta_generic_to_shared(a_base);
     uint32_t a_lane = 4 * a_shared_word<BK>(lane % 16, lane / 16);
-    uint32_t b_base = (uint32_t)__cvta_generic_to_shared(b[0] + warp * K_TILES * W);
+    uint32_t b_base = (uint32_t)__cvta_generic_to_shared(b_base_smem + warp * 2 * K_TILES * W);
     uint32_t k0 = decode_k0<Code>(tid), k1 = decode_k1(tid);
     TileDecode<Code> layout(lane, b_base);
     asm volatile("" : "+r"(a_lane), "+r"(k0), "+r"(layout.index), "+r"(layout.next), "+r"(layout.shift));
@@ -1038,38 +1055,56 @@ __device__ __forceinline__ void gemm_wide(
                           "+r"(layout.fine_mask), "+r"(layout.fine_next_mask));
 
     a_gmem += 2 * BK;
-    b_gmem0 += 2 * B_K_BYTES;
-    b_gmem1 += 2 * B_K_BYTES;
+    #pragma unroll
+    for (int it = 0; it < B_ITERS; ++it) b_gmem[it] += 2 * B_K_BYTES;
     uint32_t a_read = 0, b_read = 0;
     uint32_t a_write = 2 * A_STAGE_BYTES, b_write = 2 * B_STAGE_BYTES;
+
     #pragma unroll 1
     for (int k = 0; k < K; k += BK) {
         asm volatile("cp.async.wait_group 1;" ::: "memory");
         __syncthreads();
         bool prefetch = K - k > 2 * BK;
         copy_a_stage<true, BK>(a_smem + a_write, a_gmem, valid_a_bytes, K, prefetch);
-        copy_async_16<true>(b_smem0 + b_write, b_gmem0, valid_b0, prefetch && copy_b0);
-        if constexpr (B_ITERS > 1)
-            copy_async_16<true>(b_smem1 + b_write, b_gmem1, valid_b1, prefetch && copy_b1);
+        #pragma unroll
+        for (int it = 0; it < B_ITERS; ++it) {
+            int t = thread + 256 * it;
+            copy_async_16<true>(b_smem[it] + b_write, b_gmem[it], valid_b[it], prefetch && (t < B_TOTAL_CHUNKS));
+        }
         a_gmem += BK;
-        b_gmem0 += B_K_BYTES;
-        b_gmem1 += B_K_BYTES;
+        #pragma unroll
+        for (int it = 0; it < B_ITERS; ++it) b_gmem[it] += B_K_BYTES;
         asm volatile("cp.async.commit_group;" ::: "memory");
 
         #pragma unroll
         for (int k_sub = 0; k_sub < 2; ++k_sub) {
             uint32_t av = a_load + a_read + (a_lane ^ (32 * k_sub));
             uint32_t bv = b_read + 2 * W * sizeof(uint32_t) * k_sub;
-            uint32_t b0_0 = decode_tile_step<Code, 0, 0, K_TILES>(bv, layout, k0, k1);
-            uint32_t b1_0 = decode_tile_step<Code, 0, 1, K_TILES>(bv, layout, k0, k1);
-            uint32_t b0_1 = decode_tile_step<Code, 1, 0, K_TILES>(bv, layout, k0, k1);
-            uint32_t b1_1 = decode_tile_step<Code, 1, 1, K_TILES>(bv, layout, k0, k1);
+            uint32_t a_frag[M_TILES][4];
             #pragma unroll
-            for (int m = 0; m < M_TILES; ++m) {
-                uint32_t frag[4];
-                load_a(av + m * 16 * A_ROW_WORDS * sizeof(uint32_t), frag);
-                mma(accum[0][m], frag[0], frag[1], frag[2], frag[3], b0_0, b1_0);
-                mma(accum[1][m], frag[0], frag[1], frag[2], frag[3], b0_1, b1_1);
+            for (int m = 0; m < M_TILES; ++m)
+                load_a(av + m * 16 * A_ROW_WORDS * sizeof(uint32_t), a_frag[m]);
+
+            uint32_t b0_cur = decode_tile_step<Code, 0, 0, K_TILES>(bv, layout, k0, k1);
+            uint32_t b1_cur = decode_tile_step<Code, 0, 1, K_TILES>(bv, layout, k0, k1);
+            #pragma unroll
+            for (int n = 0; n < N_TILES; ++n) {
+                uint32_t b0_next = 0, b1_next = 0;
+                if (n == 0) {
+                    b0_next = decode_tile_step<Code, 1, 0, K_TILES>(bv, layout, k0, k1);
+                    b1_next = decode_tile_step<Code, 1, 1, K_TILES>(bv, layout, k0, k1);
+                } else if (n == 1) {
+                    b0_next = decode_tile_step<Code, 2, 0, K_TILES>(bv, layout, k0, k1);
+                    b1_next = decode_tile_step<Code, 2, 1, K_TILES>(bv, layout, k0, k1);
+                } else if (n == 2) {
+                    b0_next = decode_tile_step<Code, 3, 0, K_TILES>(bv, layout, k0, k1);
+                    b1_next = decode_tile_step<Code, 3, 1, K_TILES>(bv, layout, k0, k1);
+                }
+                #pragma unroll
+                for (int m = 0; m < M_TILES; ++m)
+                    mma(accum[n][m], a_frag[m][0], a_frag[m][1], a_frag[m][2], a_frag[m][3], b0_cur, b1_cur);
+                b0_cur = b0_next;
+                b1_cur = b1_next;
             }
         }
         uint32_t a_previous = a_read, b_previous = b_read;
@@ -1080,21 +1115,59 @@ __device__ __forceinline__ void gemm_wide(
         b_write = b_previous;
     }
 
+    float xs_lo[M_TILES], xs_hi[M_TILES], cs_lo[M_TILES], cs_hi[M_TILES];
+    #pragma unroll
+    for (int m = 0; m < M_TILES; ++m) {
+        int r0 = row_base + 16 * m + group;
+        int r1 = r0 + 8;
+        if (r0 < M) { xs_lo[m] = x_scale[r0]; cs_lo[m] = Spec<Code>::centre * (float)sum_a[r0]; }
+        if (r1 < M) { xs_hi[m] = x_scale[r1]; cs_hi[m] = Spec<Code>::centre * (float)sum_a[r1]; }
+    }
     #pragma unroll
     for (int n = 0; n < N_TILES; ++n) {
-        #pragma unroll
-        for (int m = 0; m < M_TILES; ++m) {
+        int c0 = col_base + warp_col + 8 * n + 2 * tid;
+        if (c0 + 1 < N) {
+            float ws0 = eff_scale[c0], ws1 = eff_scale[c0 + 1];
             #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                int r = row_base + 16 * m + group + (i / 2) * 8;
-                int c = col_base + warp_col + 8 * n + 2 * tid + (i & 1);
-                if (r < M && c < N) {
-                    float val = ((float)accum[n][m][i] - Spec<Code>::centre * (float)sum_a[r]) *
-                                x_scale[r] * eff_scale[c];
-                    long long index = (long long)r * N + c;
-                    val = epilogue(index, dtype, val, bias, bias_dtype,
-                                   c, residual, residual_dtype, res_scale, res_scales, res_scale_stride);
-                    write_float(out, index, dtype, val);
+            for (int m = 0; m < M_TILES; ++m) {
+                int r0 = row_base + 16 * m + group;
+                int r1 = r0 + 8;
+                if (r0 < M) {
+                    long long idx0 = (long long)r0 * N + c0;
+                    float v0 = epilogue(idx0, dtype, ((float)accum[n][m][0] - cs_lo[m]) * xs_lo[m] * ws0,
+                                        bias, bias_dtype, c0, residual, residual_dtype, res_scale, res_scales, res_scale_stride);
+                    float v1 = epilogue(idx0 + 1, dtype, ((float)accum[n][m][1] - cs_lo[m]) * xs_lo[m] * ws1,
+                                        bias, bias_dtype, c0 + 1, residual, residual_dtype, res_scale, res_scales, res_scale_stride);
+                    if (dtype == 2) write_bf16x2(out, idx0, v0, v1);
+                    else { write_float(out, idx0, dtype, v0); write_float(out, idx0 + 1, dtype, v1); }
+                }
+                if (r1 < M) {
+                    long long idx1 = (long long)r1 * N + c0;
+                    float v2 = epilogue(idx1, dtype, ((float)accum[n][m][2] - cs_hi[m]) * xs_hi[m] * ws0,
+                                        bias, bias_dtype, c0, residual, residual_dtype, res_scale, res_scales, res_scale_stride);
+                    float v3 = epilogue(idx1 + 1, dtype, ((float)accum[n][m][3] - cs_hi[m]) * xs_hi[m] * ws1,
+                                        bias, bias_dtype, c0 + 1, residual, residual_dtype, res_scale, res_scales, res_scale_stride);
+                    if (dtype == 2) write_bf16x2(out, idx1, v2, v3);
+                    else { write_float(out, idx1, dtype, v2); write_float(out, idx1 + 1, dtype, v3); }
+                }
+            }
+        } else if (c0 < N) {
+            float ws0 = eff_scale[c0];
+            #pragma unroll
+            for (int m = 0; m < M_TILES; ++m) {
+                int r0 = row_base + 16 * m + group;
+                int r1 = r0 + 8;
+                if (r0 < M) {
+                    long long idx0 = (long long)r0 * N + c0;
+                    float v0 = epilogue(idx0, dtype, ((float)accum[n][m][0] - cs_lo[m]) * xs_lo[m] * ws0,
+                                        bias, bias_dtype, c0, residual, residual_dtype, res_scale, res_scales, res_scale_stride);
+                    write_float(out, idx0, dtype, v0);
+                }
+                if (r1 < M) {
+                    long long idx1 = (long long)r1 * N + c0;
+                    float v2 = epilogue(idx1, dtype, ((float)accum[n][m][2] - cs_hi[m]) * xs_hi[m] * ws0,
+                                        bias, bias_dtype, c0, residual, residual_dtype, res_scale, res_scales, res_scale_stride);
+                    write_float(out, idx1, dtype, v2);
                 }
             }
         }
@@ -1112,7 +1185,7 @@ void fitq_gemm_sm86_##NAME( \
                    M, N, K, dtype, bias_dtype, residual_dtype, res_scale, res_scales, res_scale_stride); \
 }
 #define FITQ_GEMM_WIDE(NAME, CODE) \
-extern "C" __global__ __launch_bounds__(256, 2) \
+extern "C" __global__ __launch_bounds__(256, 1) \
 void fitq_gemm_sm86_##NAME##_wide( \
     const signed char* x, const uint32_t* weights, const float* x_scale, const int* sum_a, \
     const float* eff_scale, const void* bias, const void* residual, void* out, \
