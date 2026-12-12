@@ -384,7 +384,36 @@ def _run_worker(args: argparse.Namespace) -> None:
         del audio_dec
     vae_s = time.perf_counter() - tv0
 
-    # 4. Save media + keyframe
+    # 4. Reference frame save or fidelity metrics vs BF16 (compute frame alignment first so preview matches BF16 tile)
+    psnr_db = win_ssim = mae_255 = lpips_val = None
+    preview_idx = len(frames_u8) // 2
+    if args.ref_frames is not None:
+        if args.worker_save_ref:
+            args.ref_frames.parent.mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(args.ref_frames, frames=frames_u8)
+        elif args.ref_frames.is_file():
+            ref_u8 = np.load(args.ref_frames)["frames"]
+            if len(ref_u8) == len(frames_u8):
+                cmp_frames = frames_u8
+                preview_idx = len(frames_u8) // 2
+            else:
+                # eval_minimax_h3_sample.py saves up to 8 evenly spaced frames via linspace(0, T-1, len(ref_u8))
+                idx_sub = np.linspace(0, len(frames_u8) - 1, len(ref_u8)).round().astype(int)
+                cmp_frames = frames_u8[idx_sub]
+                preview_idx = int(idx_sub[len(idx_sub) // 2])
+            psnrs, ssims, maes = [], [], []
+            for i in range(len(ref_u8)):
+                p, s, m = _frame_metrics(cmp_frames[i], ref_u8[i])
+                psnrs.append(p)
+                ssims.append(s)
+                maes.append(m)
+            psnr_db = round(float(np.mean(psnrs)), 2)
+            win_ssim = round(float(np.mean(ssims)), 4)
+            mae_255 = round(float(np.mean(maes)), 2)
+            lp = _compute_lpips(cmp_frames, ref_u8)
+            lpips_val = None if lp is None else round(lp, 4)
+
+    # 5. Save media + keyframe aligned with BF16 reference tile
     args.worker_out.parent.mkdir(parents=True, exist_ok=True)
     preview_path = args.worker_preview
     if args.kind == "image":
@@ -394,31 +423,9 @@ def _run_worker(args: argparse.Namespace) -> None:
     else:
         _encode_mp4(frames_u8, args.worker_out, fps=24, audio_wav=audio_wav_path)
         if preview_path is not None:
-            mid = len(frames_u8) // 2
-            Image.fromarray(frames_u8[mid]).save(preview_path, format="WEBP", quality=92)
+            Image.fromarray(frames_u8[preview_idx]).save(preview_path, format="WEBP", quality=92)
     if tmp_audio_dir is not None:
         tmp_audio_dir.cleanup()
-
-    # 5. Reference frame save or fidelity metrics vs BF16
-    psnr_db = win_ssim = mae_255 = lpips_val = None
-    if args.ref_frames is not None:
-        if args.worker_save_ref:
-            args.ref_frames.parent.mkdir(parents=True, exist_ok=True)
-            np.savez_compressed(args.ref_frames, frames=frames_u8)
-        elif args.ref_frames.is_file():
-            ref_u8 = np.load(args.ref_frames)["frames"]
-            n_cmp = min(len(frames_u8), len(ref_u8))
-            psnrs, ssims, maes = [], [], []
-            for i in range(n_cmp):
-                p, s, m = _frame_metrics(frames_u8[i], ref_u8[i])
-                psnrs.append(p)
-                ssims.append(s)
-                maes.append(m)
-            psnr_db = round(float(np.mean(psnrs)), 2)
-            win_ssim = round(float(np.mean(ssims)), 4)
-            mae_255 = round(float(np.mean(maes)), 2)
-            lp = _compute_lpips(frames_u8[:n_cmp], ref_u8[:n_cmp])
-            lpips_val = None if lp is None else round(lp, 4)
 
     result = {
         "label": args.worker_label,
