@@ -9,6 +9,7 @@ _BLOCKS = {
     "moss": {"layers"},
     "krea2": {"blocks"},
     "minimax_h3": {"blocks", "layers", "transformer_blocks"},
+    "minimax_h3_image": {"blocks", "layers", "transformer_blocks"},
     "generic": {
         "blocks", "layers", "transformer_blocks", "single_transformer_blocks",
         "double_blocks", "single_blocks", "joint_blocks",
@@ -18,6 +19,7 @@ _KEEP = {
     "x_embedder", "video_embedder", "first", "final_layer", "final_linear_video", "last",
     "time_embedding", "time_embedder", "t_embedder", "tmlp", "tproj", "adaln_modulation",
     "adaln_proj", "shared_block_modulation", "video_head_modulation", "llm_adapter",
+    "token_refiner", "video_patch_proj", "audio_patch_proj", "condition_proj",
     "text_embedder", "txtfusion", "txtmlp", "modulation", "token_emb", "pos_emb",
     "audio_embedder", "audio_head", "video_head", "patch_embed", "proj_out",
 }
@@ -34,6 +36,12 @@ def detect_architecture(keys):
         return "moss"
     if any(key.endswith("llm_adapter.blocks.0.cross_attn.q_proj.weight") for key in keys):
         return "anima"
+    if any(key.endswith("video_patch_proj.weight") for key in keys) and any(
+        key.endswith("condition_proj.weight") for key in keys
+    ):
+        if any(key.endswith("audio_patch_proj.weight") for key in keys):
+            return "minimax_h3"
+        return "minimax_h3_image"
     if any(key.endswith("blocks.0.attn.qkv_proj.weight") for key in keys) and any(
         key.endswith("blocks.0.mlp.fc1.weight") for key in keys
     ):

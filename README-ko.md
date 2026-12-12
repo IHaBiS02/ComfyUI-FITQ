@@ -68,11 +68,19 @@ python scripts/quantize_model.py \
     ../ComfyUI/models/diffusion_models/krea2_turbo_anime_v3.0_bf16.safetensors \
     models_out/krea2-fitq-compact-ldlq.safetensors --preset compact
 
+# MiniMax-H3 / MiniMax-H3-Image (33B 영상+오디오 / 이미지; 단일 파일 또는 샤드 폴더 지원)
+python scripts/quantize_model.py \
+    /path/to/minimax_h3_image_bf16.safetensors \
+    models_out/minimax-h3-image-fitq-compact-ldlq.safetensors \
+    --preset compact --clip /path/to/qwen3vl_32b_text_encoder.safetensors
+
 # INT8-ConvRot + Regular-Hadamard LDLQ
 python scripts/quantize_model.py \
     ../ComfyUI/models/diffusion_models/anima-aesthetic-v1.1.safetensors \
     models_out/anima-int8convrot-ldlq.safetensors --format int8_convrot
 ```
+
+- **기본 지원 아키텍처 (자동 감지 + 자동 LDLQ 캘리브레이션)**: **`anima`**, **`moss`**, **`krea2`**, **`minimax_h3`**, **`minimax_h3_image`** (그 외 표준 DiT는 `generic`으로 자동 폴백; MiniMax-H3/H3-Image의 `token_refiner` 및 FP32 유지 레이어 `video_patch_proj`·`audio_patch_proj`·`final_layer`·`adaln_t_table`·`rope.inv_freq` 자동 보존)
 
 - **프리셋별 비트 배정** (임베딩·AdaLN·Norm·출력 헤드는 항상 BF16 유지):
   - `balanced` *(기본)*: Attention `t5` (Krea2는 `t4`) / MLP `t4` (~4.3–4.5 bpw)

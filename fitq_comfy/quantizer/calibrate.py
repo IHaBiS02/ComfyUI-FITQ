@@ -101,7 +101,10 @@ def collect_hessians(model, *, select=None, batch_rows=512, accum_dtype=torch.fl
             if hessian is None:
                 hessian = hessians[name] = torch.zeros((k, k), dtype=accum_dtype, device="cpu")
             flat = x.reshape(-1, k)
-            use_gpu = flat.is_cuda and k <= 8192
+            use_gpu = False
+            if flat.is_cuda:
+                free_vram, _ = torch.cuda.mem_get_info(flat.device)
+                use_gpu = (k * k * 4 + (256 << 20)) <= free_vram
             if use_gpu:
                 try:
                     # Keep temporary GPU Hessian in FP32 only for this single layer call.

@@ -43,7 +43,7 @@ _SHARED_SKIP_SUFFIXES = (
     ".attn.wk", ".attn.wv", ".attn.gate",
     ".mlp.up",
 )
-_BLOCK_RE = re.compile(r"(?:^|\.)(?:blocks|layers)\.(\d+)\.")
+_BLOCK_RE = re.compile(r"(?:^|\.)(?:blocks|layers|transformer_blocks)\.(\d+)\.")
 
 
 def _block_idx(name: str) -> int:
@@ -51,13 +51,31 @@ def _block_idx(name: str) -> int:
     return int(m.group(1)) if m else -1
 
 
+def _find_minimax_clip(models_te: str) -> str:
+    if os.path.isdir(models_te):
+        entries = sorted(os.listdir(models_te))
+        for pattern in ("qwen3vl_32b", "minimax", "p_h3"):
+            for fname in entries:
+                if fname.endswith(".safetensors") and pattern in fname.lower():
+                    return os.path.join(models_te, fname)
+    raise FileNotFoundError(
+        f"MiniMax-H3 text encoder not found in {models_te}. "
+        "Pass --clip /path/to/qwen3vl_32b_text_encoder.safetensors (or p-h3-image text encoder)."
+    )
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--arch", choices=["anima", "moss", "krea2"], required=True)
+    ap.add_argument("--arch", choices=["anima", "moss", "krea2", "minimax_h3", "minimax_h3_image"], required=True)
     ap.add_argument("--model", required=True)
     ap.add_argument("--out", required=True, help="Output directory for per-layer Hessian .pt files")
+    ap.add_argument("--clip", default=None, help="Optional explicit text encoder path")
     ap.add_argument("--steps", type=int, default=6)
     ap.add_argument("--prompts", type=int, default=2)
+    ap.add_argument("--width", type=int, default=0, help="Calibration width override (0 = arch default)")
+    ap.add_argument("--height", type=int, default=0, help="Calibration height override (0 = arch default)")
+    ap.add_argument("--cfg", type=float, default=-1.0, help="CFG override (< 0 = arch default)")
+    ap.add_argument("--frames", type=int, default=5, help="Latent video frames for minimax_h3 (default: 5)")
     ap.add_argument("--blocks-per-pass", type=int, default=0,
                     help="Max transformer blocks accumulated per pass (0 = auto safe default)")
     args = ap.parse_args()
@@ -72,20 +90,37 @@ def main():
     t0 = time.perf_counter()
     models_te = os.path.join(COMFY_DIR, "models/text_encoders")
     if args.arch == "anima":
-        clip_path = os.path.join(models_te, "qwen_3_06b_base.safetensors")
+        clip_path = args.clip or os.path.join(models_te, "qwen_3_06b_base.safetensors")
         clip_type = comfy.sd.CLIPType.STABLE_DIFFUSION
         w, h, cfg, sampler = 768, 1024, 4.0, "er_sde"
         bpp = args.blocks_per_pass or 7
     elif args.arch == "moss":
-        clip_path = os.path.join(models_te, "qwen3.5_9b_w4a8_gptq.safetensors")
+        clip_path = args.clip or os.path.join(models_te, "qwen3.5_9b_w4a8_gptq.safetensors")
         clip_type = comfy.sd.CLIPType.MOSS_IMAGE
         w, h, cfg, sampler = 768, 768, 2.5, "er_sde"
         bpp = args.blocks_per_pass or 7
-    else:
-        clip_path = os.path.join(models_te, "qwen3vl_4b_int8_convrot.safetensors")
+    elif args.arch == "krea2":
+        clip_path = args.clip or os.path.join(models_te, "qwen3vl_4b_int8_convrot.safetensors")
         clip_type = comfy.sd.CLIPType.KREA2
         w, h, cfg, sampler = 768, 768, 1.0, "euler"
         bpp = args.blocks_per_pass or 2
+    elif args.arch == "minimax_h3_image":
+        clip_path = args.clip or _find_minimax_clip(models_te)
+        clip_type = comfy.sd.CLIPType.MINIMAX
+        w, h, cfg, sampler = 512, 512, 1.0, "euler"
+        bpp = args.blocks_per_pass or 1
+    else:  # minimax_h3 (Audio + Video)
+        clip_path = args.clip or _find_minimax_clip(models_te)
+        clip_type = comfy.sd.CLIPType.MINIMAX
+        w, h, cfg, sampler = 512, 512, 1.0, "euler"
+        bpp = args.blocks_per_pass or 1
+
+    if args.width > 0:
+        w = args.width
+    if args.height > 0:
+        h = args.height
+    if args.cfg >= 0.0:
+        cfg = args.cfg
 
     clip = comfy.sd.load_clip(ckpt_paths=[clip_path], clip_type=clip_type)
     conds = []
@@ -119,6 +154,10 @@ def main():
 
     if args.arch == "moss":
         latent_img = torch.zeros([1, 128, h // 16, w // 16], device=mm.intermediate_device())
+    elif args.arch == "minimax_h3_image":
+        latent_img = torch.zeros([1, 24, 1, h // 16, w // 16], device=mm.intermediate_device())
+    elif args.arch == "minimax_h3":
+        latent_img = torch.zeros([1, 32, args.frames, h // 16, w // 16], device=mm.intermediate_device())
     else:
         latent_img = torch.zeros([1, 4, h // 8, w // 8], device=mm.intermediate_device())
     latent_img = comfy.sample.fix_empty_latent_channels(model, latent_img)

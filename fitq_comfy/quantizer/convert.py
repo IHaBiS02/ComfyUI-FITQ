@@ -16,7 +16,10 @@ from ..spec import CODE_SPECS
 from .dit_profiles import PRESETS, count_blocks, detect_architecture, select_code
 
 _FLOAT_DTYPES = {torch.float32, torch.float16, torch.bfloat16}
-_STORAGE = {torch.int32: "I32", torch.float16: "F16", torch.bfloat16: "BF16", torch.uint8: "U8"}
+_STORAGE = {
+    torch.int32: "I32", torch.int8: "I8", torch.float32: "F32",
+    torch.float16: "F16", torch.bfloat16: "BF16", torch.uint8: "U8",
+}
 
 
 def _json_tensor(conf):
@@ -153,8 +156,10 @@ def convert_checkpoint(source, destination, *, preset="balanced", code=None, rot
                     continue
                 consumed.add(key)
                 if selected is None:
-                    writer.write(key, weight.to(torch.bfloat16))
-                    del weight
+                    # Preserve FP32 islands (e.g. MiniMax-H3 patch_proj/video_out/time_embedder/adaln curves)
+                    keep = weight if weight.dtype == torch.float32 else weight.to(torch.bfloat16)
+                    writer.write(key, keep)
+                    del weight, keep
                     continue
 
                 n, k = weight.shape
@@ -185,7 +190,9 @@ def convert_checkpoint(source, destination, *, preset="balanced", code=None, rot
             for key in sorted(keys - consumed):
                 tensor = checkpoint.get_tensor(key)
                 if tensor.dtype in _FLOAT_DTYPES and key.rpartition(".")[0] not in foreign_layers:
-                    writer.write(key, tensor.to(torch.bfloat16))
+                    keep = tensor if tensor.dtype == torch.float32 else tensor.to(torch.bfloat16)
+                    writer.write(key, keep)
+                    del keep
                 else:
                     writer.write(key, tensor, checkpoint.get_slice(key).get_dtype())
                 del tensor

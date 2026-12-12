@@ -57,6 +57,102 @@ class ProfilesAndCalibration(unittest.TestCase):
                     "blocks.0.q_norm.weight", "blocks.0.mlp.layer1.bias", "final_layer.linear.weight"):
             self.assertIsNone(select_code(key, (64, 32), "anima", code="t2"))
 
+    def test_minimax_h3_and_h3_image_profiles_and_conversion(self):
+        from safetensors import safe_open
+        from safetensors.torch import save_file
+        from fitq_comfy.quantizer.convert import convert_checkpoint
+        from fitq_comfy.quantizer.dit_profiles import count_blocks
+        from scripts.quantize_int8_convrot_ldlq import convert_int8_convrot
+        from scripts.quantize_minimax_h3 import quantize_minimax_h3
+
+        common_keys = [
+            "video_patch_proj.weight",
+            "condition_proj.weight",
+            "token_refiner.blocks.0.attn.qkv_proj.weight",
+            "token_refiner.blocks.0.mlp.fc1.weight",
+            "blocks.0.attn.qkv_proj.weight",
+            "blocks.0.attn.out_proj.weight",
+            "blocks.0.attn.to_gate_compress.weight",
+            "blocks.0.mlp.fc1.weight",
+            "blocks.0.mlp.fc2.weight",
+            "blocks.0.adaln_proj.linear.weight",
+            "blocks.1.attn.qkv_proj.weight",
+            "blocks.1.mlp.fc2.weight",
+            "final_layer.video_out.weight",
+        ]
+        self.assertEqual(detect_architecture(common_keys), "minimax_h3_image")
+        self.assertEqual(detect_architecture(common_keys + ["audio_patch_proj.weight"]), "minimax_h3")
+        self.assertEqual(count_blocks(common_keys, "minimax_h3_image"), 2)
+
+        for arch in ("minimax_h3", "minimax_h3_image"):
+            self.assertEqual(select_code("blocks.0.attn.qkv_proj.weight", (96, 64), arch, preset="balanced"), "t5")
+            self.assertEqual(select_code("blocks.0.attn.to_gate_compress.weight", (64, 64), arch, preset="compact"), "t4")
+            self.assertEqual(select_code("blocks.0.mlp.fc1.weight", (128, 64), arch, preset="compact"), "t3p5")
+            self.assertEqual(select_code("blocks.0.mlp.fc2.weight", (64, 64), arch, preset="ultra"), "t3")
+            for keep in (
+                "token_refiner.blocks.0.attn.qkv_proj.weight",
+                "token_refiner.blocks.0.mlp.fc1.weight",
+                "blocks.0.adaln_proj.linear.weight",
+                "video_patch_proj.weight",
+                "audio_patch_proj.weight",
+                "condition_proj.weight",
+                "time_embedder.proj_in.weight",
+                "final_layer.video_out.weight",
+                "final_layer.audio_out.weight",
+            ):
+                self.assertIsNone(select_code(keep, (64, 64), arch, code="t4"))
+
+        # Synthetic mini MiniMax-H3-Image checkpoint: verify FITQ, INT8-ConvRot LDLQ, and FP32 island preservation.
+        state = {
+            "video_patch_proj.weight": torch.randn(256, 96, dtype=torch.float32),
+            "condition_proj.weight": torch.randn(256, 256, dtype=torch.bfloat16),
+            "rope.inv_freq": torch.linspace(0.01, 1.0, 16, dtype=torch.float32),
+            "adaln_t_table": torch.randn(32, 64, dtype=torch.float32),
+            "token_refiner.blocks.0.attn.qkv_proj.weight": torch.randn(256, 256, dtype=torch.bfloat16),
+            "blocks.0.attn.qkv_proj.weight": torch.randn(256, 256, dtype=torch.bfloat16),
+            "blocks.0.mlp.fc1.weight": torch.randn(512, 256, dtype=torch.bfloat16),
+            "blocks.0.mlp.fc2.weight": torch.randn(256, 256, dtype=torch.bfloat16),
+            "blocks.0.adaln_proj.linear.weight": torch.randn(64, 64, dtype=torch.float32),
+            "final_layer.video_out.weight": torch.randn(96, 256, dtype=torch.float32),
+        }
+        x_cal = torch.randn(32, 256, dtype=torch.float32)
+        h_mat = x_cal.T @ x_cal
+        hessians = {"blocks.0.attn.qkv_proj": h_mat, "blocks.0.mlp.fc1": h_mat, "blocks.0.mlp.fc2": h_mat}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "mini_h3_image.safetensors"
+            fitq_out = Path(tmp) / "mini_h3_image_fitq.safetensors"
+            i8_out = Path(tmp) / "mini_h3_image_i8.safetensors"
+            h3_out = Path(tmp) / "mini_h3_image_stream.safetensors"
+            save_file(state, src)
+
+            fitq_stats = convert_checkpoint(src, fitq_out, preset="compact", beam=4, rot_in_max=256, hessians=hessians)
+            self.assertEqual(fitq_stats["architecture"], "minimax_h3_image")
+            self.assertEqual(fitq_stats["quantized_layers"], 3)
+            with safe_open(fitq_out, framework="pt", device="cpu") as f:
+                self.assertIn("blocks.0.attn.qkv_proj.comfy_quant", f.keys())
+                self.assertNotIn("token_refiner.blocks.0.attn.qkv_proj.comfy_quant", f.keys())
+                self.assertEqual(f.get_slice("video_patch_proj.weight").get_dtype(), "F32")
+                self.assertEqual(f.get_slice("final_layer.video_out.weight").get_dtype(), "F32")
+                self.assertEqual(f.get_slice("blocks.0.adaln_proj.linear.weight").get_dtype(), "F32")
+                self.assertEqual(f.get_slice("rope.inv_freq").get_dtype(), "F32")
+                self.assertEqual(f.get_slice("adaln_t_table").get_dtype(), "F32")
+
+            i8_stats = convert_int8_convrot(src, i8_out, hessians=hessians, group_size=256)
+            self.assertEqual(i8_stats["architecture"], "minimax_h3_image")
+            self.assertEqual(i8_stats["quantized_layers"], 3)
+            self.assertEqual(i8_stats["ldlq_layers"], 3)
+            with safe_open(i8_out, framework="pt", device="cpu") as f:
+                self.assertEqual(f.get_slice("blocks.0.mlp.fc2.weight").get_dtype(), "I8")
+                self.assertEqual(f.get_slice("final_layer.video_out.weight").get_dtype(), "F32")
+
+            h3_stats = quantize_minimax_h3(src, h3_out, fmt="fitq", preset="compact", beam=4, rot_in_max=256,
+                                           protect_edges=False, hessians=hessians)
+            self.assertEqual(h3_stats["quantized_layers"], 3)
+            with safe_open(h3_out, framework="pt", device="cpu") as f:
+                self.assertEqual(f.get_slice("video_patch_proj.weight").get_dtype(), "F32")
+                self.assertEqual(f.get_slice("final_layer.video_out.weight").get_dtype(), "F32")
+
     def test_hessians(self):
         model = torch.nn.Sequential(torch.nn.Linear(4, 2))
         x = torch.randn(2, 3, 4)

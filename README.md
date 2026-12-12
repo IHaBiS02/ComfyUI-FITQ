@@ -70,11 +70,19 @@ python scripts/quantize_model.py \
     ../ComfyUI/models/diffusion_models/krea2_turbo_anime_v3.0_bf16.safetensors \
     models_out/krea2-fitq-compact-ldlq.safetensors --preset compact
 
+# MiniMax-H3 / MiniMax-H3-Image (33B Video+Audio or Image; single file or sharded HF dir)
+python scripts/quantize_model.py \
+    /path/to/minimax_h3_image_bf16.safetensors \
+    models_out/minimax-h3-image-fitq-compact-ldlq.safetensors \
+    --preset compact --clip /path/to/qwen3vl_32b_text_encoder.safetensors
+
 # INT8-ConvRot + Regular-Hadamard LDLQ
 python scripts/quantize_model.py \
     ../ComfyUI/models/diffusion_models/anima-aesthetic-v1.1.safetensors \
     models_out/anima-int8convrot-ldlq.safetensors --format int8_convrot
 ```
+
+Supported built-in architectures (auto-detected, including automatic LDLQ calibration): **`anima`**, **`moss`**, **`krea2`**, **`minimax_h3`**, **`minimax_h3_image`** (plus **`generic`** fallback for other DiTs; FP32 islands such as MiniMax-H3 `video_patch_proj` / `audio_patch_proj` / `final_layer` / `adaln_t_table` / `rope.inv_freq` and `token_refiner` are automatically preserved).
 
 ### Step-by-Step Scripts
 

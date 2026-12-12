@@ -29,7 +29,7 @@ from safetensors import safe_open
 from fitq_comfy.encoder import quantize_matrix
 from fitq_comfy.quantizer.calibrate import HessianDir
 from fitq_comfy.quantizer.convert import _StreamWriter, _hessian_for, _json_tensor
-from fitq_comfy.quantizer.dit_profiles import PRESETS, count_blocks, select_code
+from fitq_comfy.quantizer.dit_profiles import PRESETS, count_blocks, detect_architecture, select_code
 from fitq_comfy.spec import CODE_SPECS
 from scripts.quantize_int8_convrot_ldlq import quantize_int8_convrot_matrix
 
@@ -75,12 +75,13 @@ def _select_h3_code(
     key: str,
     shape: tuple[int, ...],
     *,
+    architecture: str = "minimax_h3",
     preset: str,
     code: str | None,
     num_blocks: int,
     protect_edges: bool,
 ) -> str | None:
-    selected = select_code(key, shape, "minimax_h3", preset=preset, code=code, num_blocks=num_blocks)
+    selected = select_code(key, shape, architecture, preset=preset, code=code, num_blocks=num_blocks)
     if selected is None:
         return None
     if protect_edges and num_blocks >= 4:
@@ -173,8 +174,10 @@ def quantize_minimax_h3(
 ) -> dict:
     shards, weight_map = _discover_shards(source)
     all_keys = sorted(weight_map.keys())
-    num_blocks = count_blocks(all_keys, "minimax_h3")
-    logging.info("Discovered %d tensors across %d shard(s), %d transformer blocks", len(all_keys), len(shards), num_blocks)
+    detected = detect_architecture(all_keys)
+    arch = detected if detected in ("minimax_h3", "minimax_h3_image") else "minimax_h3"
+    num_blocks = count_blocks(all_keys, arch)
+    logging.info("Detected %s: %d tensors across %d shard(s), %d transformer blocks", arch, len(all_keys), len(shards), num_blocks)
 
     # Dry-run plan & size estimate
     plan: dict[str, tuple[str | None, tuple[int, ...]]] = {}
@@ -187,7 +190,7 @@ def quantize_minimax_h3(
                 for d in sh:
                     numel *= d
                 sel = _select_h3_code(
-                    k, sh, preset=preset, code=code, num_blocks=num_blocks, protect_edges=protect_edges
+                    k, sh, architecture=arch, preset=preset, code=code, num_blocks=num_blocks, protect_edges=protect_edges
                 )
                 if fmt == "int8_convrot" and sel is not None and sh[1] % group_size != 0:
                     sel = None
@@ -240,7 +243,10 @@ def quantize_minimax_h3(
                     tensor = f.get_tensor(key)
                     if sel is None:
                         if tensor.dtype in _FLOAT_DTYPES:
-                            writer.write(key, tensor.to(torch.bfloat16))
+                            # Preserve FP32 islands (patch_proj, video_out, audio_out, time_embedder, adaln curves)
+                            keep = tensor if tensor.dtype == torch.float32 else tensor.to(torch.bfloat16)
+                            writer.write(key, keep)
+                            del keep
                         else:
                             writer.write(key, tensor, dtype=f.get_slice(key).get_dtype())
                         del tensor

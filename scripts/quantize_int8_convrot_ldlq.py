@@ -232,7 +232,9 @@ def convert_int8_convrot(
                 tensor = ckpt.get_tensor(key)
                 dtype_str = ckpt.get_slice(key).get_dtype()
                 if tensor.dtype in _FLOAT_DTYPES:
-                    writer.write(key, tensor.to(torch.bfloat16))
+                    keep = tensor if tensor.dtype == torch.float32 else tensor.to(torch.bfloat16)
+                    writer.write(key, keep)
+                    del keep
                 else:
                     writer.write(key, tensor, dtype_str)
                 del tensor

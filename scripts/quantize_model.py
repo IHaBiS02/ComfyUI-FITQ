@@ -40,10 +40,14 @@ from safetensors import safe_open
 from fitq_comfy.quantizer.dit_profiles import PRESETS, detect_architecture
 from fitq_comfy.spec import CODE_SPECS
 
-_CALIBRATABLE = {"anima", "moss", "krea2"}
+_CALIBRATABLE = {"anima", "moss", "krea2", "minimax_h3", "minimax_h3_image"}
 
 
 def _detect_arch(source: Path) -> str:
+    if source.is_dir():
+        from scripts.quantize_minimax_h3 import _discover_shards
+        _, weight_map = _discover_shards(source)
+        return detect_architecture(set(weight_map.keys()))
     with safe_open(source, framework="pt", device="cpu") as f:
         return detect_architecture(set(f.keys()))
 
@@ -57,8 +61,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(
         description="One-command FITQ / INT8-ConvRot quantizer with automatic Hessian calibration + LDLQ."
     )
-    ap.add_argument("source", type=Path, help="Input .safetensors checkpoint (BF16/FP16 or INT8-ConvRot)")
-    ap.add_argument("destination", type=Path, help="Output quantized .safetensors path")
+    ap.add_argument("source", type=Path, help="Input .safetensors checkpoint or sharded HF directory")
+    ap.add_argument("destination", type=Path, help="Output quantized .safetensors path (or dir with --sharded)")
     ap.add_argument("--format", choices=("fitq", "int8_convrot"), default="fitq", help="Target format (default: fitq)")
     sel = ap.add_mutually_exclusive_group()
     sel.add_argument("--preset", choices=PRESETS, default="balanced", help="FITQ quality preset (default: balanced)")
@@ -68,12 +72,15 @@ def main() -> None:
     ap.add_argument("--rot-out", type=int, default=1, help="FITQ output Hadamard block size (default: 1)")
     ap.add_argument("--hessians", type=Path, default=None, help="Hessian directory (auto-created/reused when LDLQ enabled)")
     ap.add_argument("--no-ldlq", action="store_true", help="Skip Hessian calibration and quantize with RTN only")
+    ap.add_argument("--clip", type=Path, default=None, help="Optional text encoder path for calibration")
     ap.add_argument("--calib-steps", type=int, default=4, help="Denoising steps per calibration prompt (default: 4)")
     ap.add_argument("--calib-prompts", type=int, default=2, help="Number of calibration prompts (default: 2)")
+    ap.add_argument("--blocks-per-pass", type=int, default=0, help="Calibration blocks per pass (0 = auto)")
     ap.add_argument("--calib-model", type=Path, default=None,
                     help="Optional lighter checkpoint (e.g. INT8) to run calibration passes on low-RAM hosts")
     ap.add_argument("--protect-anima-edges", action="store_true",
                     help="Keep Anima sensitive edge layers in BF16 (INT8-ConvRot mode)")
+    ap.add_argument("--sharded", action="store_true", help="Write HF sharded directory output (e.g. MiniMax-H3)")
     args = ap.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -96,10 +103,17 @@ def main() -> None:
                     sorted(_CALIBRATABLE), arch,
                 )
                 hessian_dir = None
+            elif source.is_dir() and args.calib_model is None:
+                logging.warning(
+                    "Source %s is a sharded directory; pass --calib-model /path/to/single.safetensors "
+                    "or precomputed --hessians to run LDLQ. Continuing without LDLQ.",
+                    source,
+                )
+                hessian_dir = None
             else:
                 calib_src = args.calib_model.resolve() if args.calib_model is not None else source
                 logging.info("Step 1/2: Collecting Hessians into %s (model=%s)...", hessian_dir, calib_src.name)
-                _run([
+                calib_cmd = [
                     sys.executable,
                     str(SCRIPT_DIR / "calibrate_dit.py"),
                     "--arch", arch,
@@ -107,12 +121,37 @@ def main() -> None:
                     "--out", str(hessian_dir),
                     "--steps", str(args.calib_steps),
                     "--prompts", str(args.calib_prompts),
-                ])
+                ]
+                if args.clip is not None:
+                    calib_cmd += ["--clip", str(args.clip.resolve())]
+                if args.blocks_per_pass > 0:
+                    calib_cmd += ["--blocks-per-pass", str(args.blocks_per_pass)]
+                _run(calib_cmd)
         else:
             logging.info("Step 1/2: Reusing existing Hessians in %s", hessian_dir)
 
     logging.info("Step 2/2: Quantizing %s -> %s (%s)...", source.name, dest.name, args.format)
-    if args.format == "fitq":
+    if source.is_dir() or args.sharded:
+        cmd = [
+            sys.executable,
+            str(SCRIPT_DIR / "quantize_minimax_h3.py"),
+            str(source),
+            str(dest),
+            "--format", args.format,
+            "--beam", str(args.beam),
+            "--rot-in-max", str(args.rot_in_max),
+            "--rot-out", str(args.rot_out),
+            "--no-protect-edges",
+        ]
+        if args.code:
+            cmd += ["--code", args.code]
+        else:
+            cmd += ["--preset", args.preset]
+        if hessian_dir is not None:
+            cmd += ["--hessians", str(hessian_dir)]
+        if args.sharded:
+            cmd.append("--sharded")
+    elif args.format == "fitq":
         cmd = [
             sys.executable,
             str(SCRIPT_DIR / "quantize_dit.py"),
@@ -141,7 +180,11 @@ def main() -> None:
             cmd.append("--protect-anima-edges")
 
     _run(cmd)
-    logging.info("Finished: %s (%.2f GiB)", dest, dest.stat().st_size / (1024 ** 3))
+    if dest.is_file():
+        logging.info("Finished: %s (%.2f GiB)", dest, dest.stat().st_size / (1024 ** 3))
+    else:
+        total = sum(p.stat().st_size for p in dest.rglob("*.safetensors"))
+        logging.info("Finished: %s (%.2f GiB across shards)", dest, total / (1024 ** 3))
 
 
 if __name__ == "__main__":
