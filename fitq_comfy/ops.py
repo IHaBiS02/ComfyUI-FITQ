@@ -33,7 +33,7 @@ _HALF_SCALE_CACHE: dict[
     tuple[int, "weakref.ref[torch.Tensor]", int, torch.Tensor, weakref.finalize],
 ] = {}
 _HALF_SCALE_TOKEN = 0
-_HALF_SCALE_LOCK = threading.Lock()
+_HALF_SCALE_LOCK = threading.RLock()
 _DECODE_STREAMS: dict[int, torch.cuda.Stream] = {}
 _CACHE_STATS = {
     "act_hits": 0,
@@ -261,12 +261,17 @@ def _apply_residual_fp32(res_slice: torch.Tensor, tmp: torch.Tensor, scale) -> t
 def _add_residual(y, residual, scale):
     if residual is None:
         return y
-    if not isinstance(scale, torch.Tensor):
-        val = 1.0 if scale is None else float(scale)
-        out_dt = torch.promote_types(residual.dtype, y.dtype)
-        return torch.add(residual.float(), y.float(), alpha=val).to(out_dt)
-    out_dt = torch.promote_types(torch.promote_types(residual.dtype, y.dtype), scale.dtype)
-    return torch.addcmul(residual.float(), y.float(), scale.float()).to(out_dt)
+    if scale is None:
+        scale = 1.0
+    if isinstance(scale, torch.Tensor):
+        out_dt = torch.result_type(residual, y)
+        if scale.ndim > 0:
+            out_dt = torch.promote_types(out_dt, scale.dtype)
+        calc_dt = torch.float32 if out_dt in (torch.float16, torch.bfloat16) else out_dt
+        return torch.addcmul(residual.to(calc_dt), y.to(calc_dt), scale.to(calc_dt)).to(out_dt)
+    out_dt = torch.result_type(residual, y)
+    calc_dt = torch.float32 if out_dt in (torch.float16, torch.bfloat16) else out_dt
+    return torch.add(residual.to(calc_dt), y.to(calc_dt), alpha=float(scale)).to(out_dt)
 
 
 def fitq_dequantize(streams, s_row, code, unit, rot_in, rot_out, sign_in, sign_out, out_dtype):

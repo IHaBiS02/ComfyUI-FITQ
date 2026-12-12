@@ -83,8 +83,8 @@ class FITQLayout(QuantizedLayout):
                 object.__setattr__(cloned, "eff_scale_version", None)
             return cloned
 
-        def to_device(self, device, non_blocking=False):
-            moved = super().to_device(device, non_blocking=non_blocking)
+        def to_device(self, device):
+            moved = super().to_device(device)
             if moved.eff_scale is not None:
                 recomputed = centered_eff_scale(moved.code, moved.eff_scale)
                 ver = None if moved.eff_scale.is_inference() else moved.eff_scale._version

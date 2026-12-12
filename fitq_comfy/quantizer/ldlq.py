@@ -112,7 +112,10 @@ def asymmetric_target_shift(W, H, C, *, damp=0.01, alpha=1.0, max_rel_shift=None
                 chol = torch.linalg.cholesky(h_prep)
                 del h_prep
                 break
-            except RuntimeError as exc:
+            except torch.cuda.OutOfMemoryError:
+                del h_prep
+                raise
+            except torch.linalg.LinAlgError as exc:
                 del h_prep
                 last_err = exc
                 cur_damp = max(cur_damp * 10.0, 1e-4)
@@ -129,20 +132,20 @@ def asymmetric_target_shift(W, H, C, *, damp=0.01, alpha=1.0, max_rel_shift=None
         del chol, c_mat
         if not torch.isfinite(shift_mat).all():
             raise RuntimeError("asymmetric_target_shift produced non-finite shift matrix")
-        return shift_mat
+        shift_f32 = shift_mat.to(dtype=torch.float32)
+        del shift_mat
+        return shift_f32
 
     if solve_device.type == "cuda":
         try:
-            shift_mat = solve_shift_matrix(solve_device)
+            shift_f32 = solve_shift_matrix(solve_device)
         except torch.cuda.OutOfMemoryError:
             torch.cuda.empty_cache()
             solve_device = torch.device("cpu")
-            shift_mat = solve_shift_matrix(solve_device)
+            shift_f32 = solve_shift_matrix(solve_device)
     else:
-        shift_mat = solve_shift_matrix(solve_device)
+        shift_f32 = solve_shift_matrix(solve_device)
 
-    shift_f32 = shift_mat.to(dtype=torch.float32)
-    del shift_mat
     if alpha != 1.0:
         shift_f32.mul_(alpha)
 

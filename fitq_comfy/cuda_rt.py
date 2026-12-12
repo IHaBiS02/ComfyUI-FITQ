@@ -361,7 +361,16 @@ def _ptxas(nvrtc_major: int = 0, nvrtc_minor: int = 0) -> tuple[Path, str]:
         for p, maj, min_, ver in parsed:
             if (maj, min_) >= (nvrtc_major, nvrtc_minor):
                 return p, ver
-    # Prefer highest available assembler version as fallback.
+        # Known PTX 9.0 -> 8.8 compatibility fallback for NVRTC 13.0 + Triton ptxas 12.9.
+        if (nvrtc_major, nvrtc_minor) == (13, 0):
+            for p, maj, min_, ver in parsed:
+                if (maj, min_) >= (12, 9):
+                    return p, ver
+        found_str = ", ".join(f"{p} ({maj}.{min_})" for p, maj, min_, _ in parsed)
+        raise FileNotFoundError(
+            f"No ptxas compatible with NVRTC {nvrtc_major}.{nvrtc_minor} found (checked: {found_str})"
+        )
+    # Prefer highest available assembler version when NVRTC version is unspecified.
     parsed.sort(key=lambda item: (item[1], item[2]), reverse=True)
     return parsed[0][0], parsed[0][3]
 

@@ -748,6 +748,34 @@ class CacheSafetyAndStrictLDLQ(unittest.TestCase):
         after = len(weakref.finalize._registry)
         self.assertLessEqual(after, before)
 
+        # B2: Cyclic GC triggering _evict_half_scale while _HALF_SCALE_LOCK is held must not deadlock.
+        import gc
+
+        class _Node:
+            pass
+
+        ops.clear_caches()
+        cyc_t = torch.ones(32, dtype=torch.float32)
+        ops._scaled_eff_scale(cyc_t, 0.5)
+        a_n, b_n = _Node(), _Node()
+        a_n.other, b_n.other, a_n.t = b_n, a_n, cyc_t
+        del cyc_t, a_n, b_n
+        with ops._HALF_SCALE_LOCK:
+            gc.collect()
+        self.assertEqual(len(ops._HALF_SCALE_CACHE), 0)
+
+        # B5: _add_residual preserves PyTorch 0-d scalar dtype promotion and FP64 precision.
+        y_bf16 = torch.ones(4, dtype=torch.bfloat16)
+        r_bf16 = -torch.ones(4, dtype=torch.bfloat16)
+        res_0d = ops._add_residual(y_bf16, r_bf16, torch.tensor(1.001, dtype=torch.float32))
+        self.assertEqual(res_0d.dtype, torch.bfloat16)
+        torch.testing.assert_close(res_0d, torch.full((4,), 0.001, dtype=torch.bfloat16), atol=1e-4, rtol=1e-2)
+        y_f64 = torch.ones(4, dtype=torch.float64)
+        r_f64 = -torch.ones(4, dtype=torch.float64)
+        res_f64 = ops._add_residual(y_f64, r_f64, 1.000000001)
+        self.assertEqual(res_f64.dtype, torch.float64)
+        self.assertGreater(res_f64[0].item(), 5e-10)
+
     def test_hybrid_multichunk_cancellation_and_misaligned_cuda(self):
         if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8:
             self.skipTest("Requires SM80+ CUDA GPU")
@@ -765,6 +793,12 @@ class CacheSafetyAndStrictLDLQ(unittest.TestCase):
             old_chunk = ops._CHUNK_BYTES
             try:
                 ops._CHUNK_BYTES = 16384  # forces 2 chunks for 256x128
+                # M5: Zero-centred residual-free strided multi-chunk CUTLASS case.
+                y_nores = ops.fitq_linear(x, packed, scale, code, spec.default_unit, 1, 1, None, None, bias=bias)
+                w_nores = ops.fitq_dequantize(packed, scale, code, spec.default_unit, 1, 1, None, None, torch.float32)
+                a_q0, xs_q0, _ = cuda_rt.fwht_quant_i8(x, None, 1, 0)
+                ref_nores = ((a_q0.float() * xs_q0[:, None]) @ w_nores.T + bias.float()).to(torch.bfloat16)
+                torch.testing.assert_close(y_nores.float(), ref_nores.float(), atol=5e-2, rtol=2e-2)
                 for rscale in (1.001, torch.tensor(1.001, device="cuda", dtype=torch.float32),
                                torch.linspace(0.5, 1.5, n, device="cuda", dtype=torch.bfloat16)):
                     with self.subTest(code=code, rscale=type(rscale).__name__):
@@ -797,6 +831,34 @@ class CacheSafetyAndStrictLDLQ(unittest.TestCase):
         ops.clear_caches()
         after = len(weakref.finalize._registry)
         self.assertLessEqual(after, before)
+
+        # B2: Cyclic GC triggering _evict_half_scale while _HALF_SCALE_LOCK is held must not deadlock.
+        import gc
+
+        class _Node:
+            pass
+
+        ops.clear_caches()
+        cyc_t = torch.ones(32, dtype=torch.float32)
+        ops._scaled_eff_scale(cyc_t, 0.5)
+        a_n, b_n = _Node(), _Node()
+        a_n.other, b_n.other, a_n.t = b_n, a_n, cyc_t
+        del cyc_t, a_n, b_n
+        with ops._HALF_SCALE_LOCK:
+            gc.collect()
+        self.assertEqual(len(ops._HALF_SCALE_CACHE), 0)
+
+        # B5: _add_residual preserves PyTorch 0-d scalar dtype promotion and FP64 precision.
+        y_bf16 = torch.ones(4, dtype=torch.bfloat16)
+        r_bf16 = -torch.ones(4, dtype=torch.bfloat16)
+        res_0d = ops._add_residual(y_bf16, r_bf16, torch.tensor(1.001, dtype=torch.float32))
+        self.assertEqual(res_0d.dtype, torch.bfloat16)
+        torch.testing.assert_close(res_0d, torch.full((4,), 0.001, dtype=torch.bfloat16), atol=1e-4, rtol=1e-2)
+        y_f64 = torch.ones(4, dtype=torch.float64)
+        r_f64 = -torch.ones(4, dtype=torch.float64)
+        res_f64 = ops._add_residual(y_f64, r_f64, 1.000000001)
+        self.assertEqual(res_f64.dtype, torch.float64)
+        self.assertGreater(res_f64[0].item(), 5e-10)
 
         # Autograd-tracked scale must not be retained by the cache.
         sg = torch.ones(16, requires_grad=True)
@@ -925,6 +987,14 @@ class CacheSafetyAndStrictLDLQ(unittest.TestCase):
         self.assertEqual(p_cloned.eff_scale_version, p_cloned.eff_scale._version)
         p_cloned.eff_scale.mul_(3.0)
         self.assertNotEqual(p_cloned.eff_scale_version, p_cloned.eff_scale._version)
+
+        # B1: Device migration (qt.to('meta'), empty_like, params.to_device) must work cleanly.
+        qt_mig = QuantizedTensor(_streams("t4", 64, 64), "FITQLayout", p_v1)
+        qt_meta = qt_mig.to("meta")
+        self.assertTrue(qt_meta.is_meta)
+        p_cpu = p_v1.to_device(torch.device("cpu"))
+        self.assertEqual(p_cpu.eff_scale_version, p_cpu.eff_scale._version)
+        torch.testing.assert_close(p_cpu.eff_scale_centered, p_cpu.eff_scale * 0.5)
 
         # H4: FITQLayout.linear_input_act() under inference_mode() must NOT return stale centered scale after mutation.
         captured_ws = []

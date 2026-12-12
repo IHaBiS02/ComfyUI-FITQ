@@ -173,6 +173,30 @@ class LDLQReference(unittest.TestCase):
         torch.testing.assert_close(h_acc, h_exp, atol=1e-6, rtol=1e-6)
         torch.testing.assert_close(c_acc, c_exp, atol=1e-6, rtol=1e-6)
 
+        # B3: CUDA OOM inside Cholesky must fall back to CPU instead of being swallowed by adaptive damping.
+        from fitq_comfy.quantizer import ldlq as ldlq_mod
+
+        devs = []
+        orig_prep = ldlq_mod.prepare_hessian
+        orig_chol = torch.linalg.cholesky
+
+        def _prep_track(h_in, damp, device):
+            devs.append(torch.device(device).type)
+            return orig_prep(h_in, damp, device="cpu")
+
+        def _chol_oom(mat):
+            if devs and devs[-1] == "cuda":
+                raise torch.cuda.OutOfMemoryError("injected Cholesky OOM")
+            return orig_chol(mat)
+
+        h2 = torch.eye(4, dtype=torch.float32)
+        with patch("torch.cuda.mem_get_info", return_value=(4 << 30, 4 << 30)), \
+             patch.object(ldlq_mod, "prepare_hessian", side_effect=_prep_track), \
+             patch("torch.linalg.cholesky", side_effect=_chol_oom):
+            out = ldlq_mod.asymmetric_target_shift(h2, h2, h2, damp=0.0, alpha=1.0, device="cuda")
+        self.assertEqual(devs, ["cuda", "cpu"])
+        torch.testing.assert_close(out, 2.0 * h2, atol=1e-5, rtol=1e-5)
+
 
 @unittest.skipUnless(sm86_available(), "Requires a CUDA SM86 device")
 class EncoderRoundtrip(unittest.TestCase):

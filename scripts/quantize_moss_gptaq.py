@@ -261,6 +261,16 @@ def main():
     ap.add_argument("--load-samples", default=None, help="Optional .pt cache path to load previously captured layers[0] samples")
     args = ap.parse_args()
 
+    def _paths_alias(a: Path, b: Path) -> bool:
+        if a.resolve() == b.resolve():
+            return True
+        if a.exists() and b.exists():
+            try:
+                return a.samefile(b)
+            except OSError:
+                return False
+        return False
+
     source = Path(args.source)
     dest = Path(args.out)
     if args.max_blocks < 0:
@@ -271,13 +281,23 @@ def main():
         raise ValueError(f"--rot-in-max must be >= 1, got {args.rot_in_max}")
     if not (0.0 <= args.alpha <= 1.0):
         raise ValueError(f"--alpha must be in [0, 1], got {args.alpha}")
-    if source.resolve() == dest.resolve():
-        raise ValueError("Source and destination must differ")
-    protected_paths = {source.resolve(), dest.resolve()}
+
+    read_inputs: list[tuple[str, Path]] = [("--source", source)]
     if args.calib_model:
-        protected_paths.add(Path(args.calib_model).resolve())
-    if args.save_samples and Path(args.save_samples).resolve() in protected_paths:
-        raise ValueError("--save-samples must not alias --source, --out, or --calib-model")
+        read_inputs.append(("--calib-model", Path(args.calib_model)))
+    if args.clip:
+        read_inputs.append(("--clip", Path(args.clip)))
+    if args.load_samples:
+        read_inputs.append(("--load-samples", Path(args.load_samples)))
+    write_targets: list[tuple[str, Path]] = [("--out", dest)]
+    if args.save_samples:
+        write_targets.append(("--save-samples", Path(args.save_samples)))
+    for w_flag, w_path in write_targets:
+        for r_flag, r_path in read_inputs:
+            if _paths_alias(w_path, r_path):
+                raise ValueError(f"{w_flag} ({w_path}) must not alias {r_flag} ({r_path})")
+    if args.save_samples and _paths_alias(dest, Path(args.save_samples)):
+        raise ValueError("--out and --save-samples must not alias each other")
 
     # Validate checkpoint architecture & layout BEFORE expensive calibration.
     with safe_open(source, framework="pt", device="cpu") as ckpt_check:
@@ -300,10 +320,18 @@ def main():
         logging.info("Loading cached layers[0] samples from %s...", args.load_samples)
         loaded = torch.load(args.load_samples, map_location="cpu", weights_only=True)
         if isinstance(loaded, dict) and "samples" in loaded:
-            meta_env = loaded.get("meta", {})
-            if meta_env.get("hidden_dim") not in (None, hidden_dim):
+            meta_env = loaded.get("meta")
+            if not isinstance(meta_env, dict):
+                raise ValueError("Sample cache envelope missing metadata dict")
+            if meta_env.get("version") != 1:
+                raise ValueError(f"Unsupported sample cache version: {meta_env.get('version')!r} (expected 1)")
+            if meta_env.get("source_name") != source.name:
+                raise ValueError(
+                    f"Sample cache source_name={meta_env.get('source_name')!r} != checkpoint {source.name!r}"
+                )
+            if meta_env.get("hidden_dim") != hidden_dim:
                 raise ValueError(f"Sample cache hidden_dim={meta_env.get('hidden_dim')} != model hidden_dim={hidden_dim}")
-            if meta_env.get("num_blocks") not in (None, num_blocks):
+            if meta_env.get("num_blocks") != num_blocks:
                 raise ValueError(f"Sample cache num_blocks={meta_env.get('num_blocks')} != model num_blocks={num_blocks}")
             samples = loaded["samples"]
         else:
@@ -333,10 +361,19 @@ def main():
         raise ValueError("GPTAQ requires non-empty calibration samples")
     total_tokens = 0
     for idx_s, s in enumerate(samples):
-        if not isinstance(s, dict) or "x_fp" not in s or "x_q" not in s:
-            raise ValueError(f"Invalid calibration sample at index {idx_s}")
-        if s["x_fp"].ndim != 3 or s["x_fp"].shape != s["x_q"].shape or s["x_fp"].shape[-1] != hidden_dim:
+        if not isinstance(s, dict) or not {"x_fp", "x_q", "mod", "pe", "mask"}.issubset(s):
+            raise ValueError(f"Invalid calibration sample at index {idx_s} (missing required keys)")
+        if (
+            not isinstance(s["x_fp"], torch.Tensor) or not isinstance(s["x_q"], torch.Tensor)
+            or s["x_fp"].ndim != 3 or s["x_fp"].shape != s["x_q"].shape or s["x_fp"].shape[-1] != hidden_dim
+        ):
             raise ValueError(f"Calibration sample {idx_s} shape {tuple(s['x_fp'].shape)} incompatible with hidden_dim={hidden_dim}")
+        if not isinstance(s["mod"], (tuple, list)) or len(s["mod"]) < 6 or not all(isinstance(m, torch.Tensor) for m in s["mod"][:6]):
+            raise ValueError(f"Calibration sample {idx_s} has invalid mod tuple (expected >=6 tensors)")
+        if not isinstance(s["pe"], torch.Tensor):
+            raise ValueError(f"Calibration sample {idx_s} has invalid pe tensor")
+        if s["mask"] is not None and not isinstance(s["mask"], torch.Tensor):
+            raise ValueError(f"Calibration sample {idx_s} has invalid mask")
         total_tokens += s["x_fp"].shape[0] * s["x_fp"].shape[1]
     if total_tokens <= 0:
         raise ValueError("GPTAQ calibration samples contain zero tokens")
