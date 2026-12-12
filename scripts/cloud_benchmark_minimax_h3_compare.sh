@@ -26,7 +26,26 @@
 set -euo pipefail
 
 TARGETS="${TARGETS:-fl2va}"
-WORK_DIR="${WORK_DIR:-/workspace/minimax_h3_gptaq}"
+if [[ -z "${WORK_DIR:-}" ]]; then
+    if [[ -d "/workspace/minimax_h3_gptaq/ComfyUI" ]]; then
+        WORK_DIR="/workspace/minimax_h3_gptaq"
+    else
+        # Auto-select fast local container disk (/root or /tmp) when /workspace is absent,
+        # smaller, or a slower network filesystem (nfs/fuse/mfs/ceph).
+        WS_FSTYPE="$(df -PT /workspace 2>/dev/null | awk 'NR==2 {print $2}' || echo "")"
+        WS_AVAIL_KB="$(df -Pk /workspace 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)"
+        ROOT_AVAIL_KB="$(df -Pk /root 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)"
+        if [[ -n "${WS_FSTYPE}" && ! "${WS_FSTYPE}" =~ ^(nfs|nfs4|fuse|mfs|ceph|glusterfs|cifs|smb) && "${WS_AVAIL_KB:-0}" -ge "${ROOT_AVAIL_KB:-0}" ]]; then
+            WORK_DIR="/workspace/minimax_h3_gptaq"
+        elif [[ "${ROOT_AVAIL_KB:-0}" -ge 83886080 ]]; then
+            WORK_DIR="/root/minimax_h3_bench"
+        elif [[ -d "/workspace" && "${WS_AVAIL_KB:-0}" -gt "${ROOT_AVAIL_KB:-0}" ]]; then
+            WORK_DIR="/workspace/minimax_h3_gptaq"
+        else
+            WORK_DIR="/tmp/minimax_h3_bench"
+        fi
+    fi
+fi
 INCLUDE_INT8="${INCLUDE_INT8:-1}"
 INCLUDE_FITQ="${INCLUDE_FITQ:-1}"
 INCLUDE_GGUF="${INCLUDE_GGUF:-1}"
@@ -65,6 +84,7 @@ echo "=================================================================="
 echo " MiniMax-H3 Multi-Format Comparison Benchmark Runner"
 echo "=================================================================="
 nvidia-smi --query-gpu=name,memory.total,compute_cap --format=csv,noheader
+echo "Work dir: ${WORK_DIR} ($(df -PTh "${WORK_DIR}" 2>/dev/null | awk 'NR==2 {print $2 ", " $5 " free"}'))"
 echo "Targets: ${TARGETS}"
 echo "Include: INT8=${INCLUDE_INT8} FITQ=${INCLUDE_FITQ} GGUF=${INCLUDE_GGUF} NVFP4=${INCLUDE_NVFP4} LPIPS=${INSTALL_LPIPS}"
 echo "=================================================================="
