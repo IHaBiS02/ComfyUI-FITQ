@@ -46,7 +46,7 @@ BENCH_OUT_ROOT="${WORK_DIR}/bench_compare"
 VAE_DIR="${COMFY_DIR}/models/vae"
 TE_DIR="${COMFY_DIR}/models/text_encoders"
 
-mkdir -p "${BENCH_MODELS_DIR}" "${BENCH_OUT_ROOT}"
+mkdir -p "${BENCH_MODELS_DIR}" "${BENCH_OUT_ROOT}" "${SAMPLES_DIR}" "${VAE_DIR}" "${TE_DIR}"
 
 export HF_HUB_ENABLE_HF_TRANSFER=1
 export HF_HUB_CACHE="${HF_HUB_CACHE:-${WORK_DIR}/.hf_cache/hub}"
@@ -69,9 +69,20 @@ echo "Targets: ${TARGETS}"
 echo "Include: INT8=${INCLUDE_INT8} FITQ=${INCLUDE_FITQ} GGUF=${INCLUDE_GGUF} NVFP4=${INCLUDE_NVFP4} LPIPS=${INSTALL_LPIPS}"
 echo "=================================================================="
 
-# 1. Update ComfyUI-FITQ + install ComfyUI-GGUF & deps (never reinstall torch)
-echo "=== [1/3] Updating ComfyUI-FITQ & installing benchmark deps ==="
-if [[ -d "${FITQ_DIR}/.git" ]]; then
+# 1. Bootstrap / update ComfyUI + ComfyUI-FITQ + ComfyUI-GGUF (works on a brand-new machine!)
+echo "=== [1/3] Bootstrapping ComfyUI + ComfyUI-FITQ & installing benchmark deps ==="
+"${PYTHON_BIN}" -m pip install -q --upgrade "huggingface_hub[hf_transfer]" safetensors numpy imageio-ffmpeg pillow
+
+if [[ ! -d "${COMFY_DIR}/.git" ]]; then
+    git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git "${COMFY_DIR}"
+    grep -viE '^(torch|torchvision|torchaudio)([<>=!~ ]|$)' "${COMFY_DIR}/requirements.txt" > /tmp/comfy_bench_reqs.txt
+    "${PYTHON_BIN}" -m pip install -q -r /tmp/comfy_bench_reqs.txt
+fi
+mkdir -p "${COMFY_DIR}/custom_nodes" "${VAE_DIR}" "${TE_DIR}"
+
+if [[ ! -d "${FITQ_DIR}/.git" ]]; then
+    git clone --depth 1 https://github.com/IHaBiS02/ComfyUI-FITQ.git "${FITQ_DIR}"
+else
     git -C "${FITQ_DIR}" pull --ff-only || true
 fi
 
@@ -243,9 +254,32 @@ for T in ${TARGETS}; do
         done
     fi
 
+    # Ensure required VAEs exist (auto-download on a fresh machine)
+    if [[ "${KIND}" == "video" ]]; then
+        [[ -f "${VAE_PATH}" ]] || hf_get_file "Comfy-Org/MiniMax-H3" "vae/minimax_h3_video_vae_int8_convrot.safetensors" "${VAE_DIR}" >/dev/null
+        [[ -f "${AUD_VAE_PATH}" ]] || hf_get_file "Comfy-Org/MiniMax-H3" "vae/minimax_h3_audio_vae_fp32.safetensors" "${VAE_DIR}" >/dev/null
+    else
+        [[ -f "${VAE_PATH}" ]] || hf_get_file "Comfy-Org/MiniMax-H3-Image" "vae/minimax_h3_image_vae_fp16.safetensors" "${VAE_DIR}" >/dev/null
+    fi
+
     COND_CACHE="${SAMPLES_DIR}/${STEM}_eval_cond.pt"
     REF_FRAMES="${SAMPLES_DIR}/${STEM}_bf16_ref_frames.npz"
+    # Try fetching cached cond/ref_frames from our HF repo if running on a brand-new machine
+    if [[ ! -f "${COND_CACHE}" ]]; then
+        hf_get_file "${OUR_REPO}" "benchmarks/cache/${STEM}_eval_cond.pt" "${SAMPLES_DIR}" >/dev/null 2>&1 || true
+    fi
+    if [[ ! -f "${REF_FRAMES}" ]]; then
+        hf_get_file "${OUR_REPO}" "benchmarks/cache/${STEM}_bf16_ref_frames.npz" "${SAMPLES_DIR}" >/dev/null 2>&1 || true
+    fi
+
     CLIP_PATH="${TE_DIR}/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+    if [[ ! -f "${COND_CACHE}" && ! -f "${CLIP_PATH}" ]]; then
+        CLIP_PATH="${TE_DIR}/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+        if [[ ! -f "${CLIP_PATH}" ]]; then
+            echo ">>> No cached prompt conditioning found; downloading 14.6 GiB NVFP4 text encoder..."
+            hf_get_file "Comfy-Org/MiniMax-H3" "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors" "${TE_DIR}" >/dev/null
+        fi
+    fi
 
     CMD=(
         "${PYTHON_BIN}" "${FITQ_DIR}/scripts/benchmark_minimax_h3_compare.py"
