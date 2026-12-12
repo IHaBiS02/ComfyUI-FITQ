@@ -89,7 +89,7 @@ else
     git -C "${FITQ_DIR}" pull --ff-only || true
 fi
 # Warm up FITQ CUDA JIT extension before timing so one-time compile never inflates KSampler step 0
-"${PYTHON_BIN}" -c "import sys; sys.path.insert(0, '${FITQ_DIR}'); import fitq_comfy.cuda_rt as rt; print('FITQ CUDA JIT warmed:', rt.available())" || true
+"${PYTHON_BIN}" -c "import sys; sys.path.insert(0, '${FITQ_DIR}'); import fitq_comfy.cuda_rt as rt; print('FITQ CUDA JIT warmed:', rt.is_runtime_available())" || true
 
 if [[ "${INCLUDE_GGUF}" == "1" ]]; then
     if [[ ! -d "${GGUF_DIR}/.git" ]]; then
