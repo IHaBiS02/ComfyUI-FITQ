@@ -297,8 +297,10 @@ for T in ${TARGETS}; do
     "${CMD[@]}"
 
     if [[ "${UPLOAD_REPORT}" == "1" ]]; then
-        echo ">>> Uploading benchmark report & comparison grid to ${OUR_REPO}/benchmarks/${T}..."
-        "${PYTHON_BIN}" - "${OUR_REPO}" "${T_OUT}" "${T}" <<'PY'
+        GPU_SLUG="$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n 1 | tr '[:upper:]' '[:lower:]' | sed -E 's/nvidia //g; s/geforce //g; s/[^a-z0-9]+/-/g; s/^-+|-+$//g')"
+        GPU_SLUG="${GPU_SLUG:-gpu}"
+        echo ">>> Uploading benchmark report & comparison grid to ${OUR_REPO}/benchmarks/${T}_${GPU_SLUG}..."
+        "${PYTHON_BIN}" - "${OUR_REPO}" "${T_OUT}" "${T}_${GPU_SLUG}" <<'PY'
 import sys
 from pathlib import Path
 from huggingface_hub import HfApi, CommitOperationAdd
