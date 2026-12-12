@@ -1,6 +1,8 @@
 # comfyui-fitq
 
-Standalone ComfyUI custom node, SM80/SM86+ CUDA inference kernels, GPU tail-biting trellis encoder, and Block LDLQ offline quantizer implementing the **FITQ 1.0** (Fewest-Instruction Trellis Quantization) format for Diffusion Transformers (DiTs) — with full **SnapRef** compatibility and zero edits to ComfyUI core.
+English | [한국어](README-ko.md)
+
+Standalone ComfyUI custom node, SM80/SM86+ CUDA inference kernels, GPU tail-biting trellis encoder, and Block LDLQ offline quantizer implementing the **FITQ 1.0** (Fewest-Instruction Trellis Quantization) format for Diffusion Transformers (DiTs) — with full **SnapRef** & LoRA compatibility and zero edits to ComfyUI core.
 
 ## Highlights
 
