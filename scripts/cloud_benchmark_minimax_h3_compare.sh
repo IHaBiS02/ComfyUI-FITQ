@@ -143,9 +143,12 @@ for T in ${TARGETS}; do
             OUR_REPO="${HF_USER}/MiniMax-H3-FITQ"
             VAE_PATH="${VAE_DIR}/minimax_h3_video_vae_int8_convrot.safetensors"
             AUD_VAE_PATH="${VAE_DIR}/minimax_h3_audio_vae_fp32.safetensors"
-            GGUF_REPO="Abiray/MiniMax-H3-Pruned-GGUF"
-            GGUF_Q4="MiniMax-H3-FL2VA-Pruned-Q4_K_M.gguf"
-            GGUF_Q3="MiniMax-H3-FL2VA-Pruned-Q3_K_M.gguf"
+            GGUF_REPO="unsloth/MiniMax-H3-GGUF"
+            GGUF_LIST=(
+                "Unsloth-Q4_K|minimax_h3_fl2va_pruned-Q4_K.gguf"
+                "Unsloth-Q3_K|minimax_h3_fl2va_pruned-Q3_K.gguf"
+                "Unsloth-Q2_K|minimax_h3_fl2va_pruned-Q2_K.gguf"
+            )
             NVFP4_REPO="sfumato-ai/MiniMax-H3-NVFP4"
             NVFP4_FILE="dit/minimax-h3-fl2va-nvfp4.safetensors"
             ;;
@@ -155,9 +158,12 @@ for T in ${TARGETS}; do
             OUR_REPO="${HF_USER}/MiniMax-H3-FITQ"
             VAE_PATH="${VAE_DIR}/minimax_h3_video_vae_int8_convrot.safetensors"
             AUD_VAE_PATH="${VAE_DIR}/minimax_h3_audio_vae_fp32.safetensors"
-            GGUF_REPO="Abiray/MiniMax-H3-Pruned-GGUF"
-            GGUF_Q4="MiniMax-H3-Ref2VA-Pruned-Q4_K_M.gguf"
-            GGUF_Q3="MiniMax-H3-Ref2VA-Pruned-Q3_K_M.gguf"
+            GGUF_REPO="unsloth/MiniMax-H3-GGUF"
+            GGUF_LIST=(
+                "Unsloth-Q4_K|minimax_h3_ref2va_pruned-Q4_K.gguf"
+                "Unsloth-Q3_K|minimax_h3_ref2va_pruned-Q3_K.gguf"
+                "Unsloth-Q2_K|minimax_h3_ref2va_pruned-Q2_K.gguf"
+            )
             NVFP4_REPO="sfumato-ai/MiniMax-H3-NVFP4"
             NVFP4_FILE="dit/minimax-h3-ref2va-nvfp4.safetensors"
             ;;
@@ -168,8 +174,11 @@ for T in ${TARGETS}; do
             VAE_PATH="${VAE_DIR}/minimax_h3_image_vae_fp16.safetensors"
             AUD_VAE_PATH=""
             GGUF_REPO="unsloth/MiniMax-H3-Image-GGUF"
-            GGUF_Q4="minimax_h3_image_pruned-Q4_K_M.gguf"
-            GGUF_Q3="minimax_h3_image_pruned-Q3_K_M.gguf"
+            GGUF_LIST=(
+                "Unsloth-Q4_K_M|minimax_h3_image_pruned-Q4_K_M.gguf"
+                "Unsloth-Q3_K_M|minimax_h3_image_pruned-Q3_K_M.gguf"
+                "Unsloth-Q2_K|minimax_h3_image_pruned-Q2_K.gguf"
+            )
             NVFP4_REPO="sfumato-ai/MiniMax-H3-NVFP4"
             NVFP4_FILE="dit/minimax-h3-image-nvfp4.safetensors"
             ;;
@@ -202,18 +211,6 @@ for T in ${TARGETS}; do
         DOWNLOADED_LINKS+=("${P}")
     fi
 
-    if [[ "${INCLUDE_GGUF}" == "1" ]]; then
-        echo ">>> Fetching GGUF Q4_K_M from ${GGUF_REPO}..."
-        P="$(hf_get_file "${GGUF_REPO}" "${GGUF_Q4}" "${T_MDIR}")"
-        MODEL_ARGS+=(--model "GGUF-Q4_K_M=${P}")
-        DOWNLOADED_LINKS+=("${P}")
-
-        echo ">>> Fetching GGUF Q3_K_M from ${GGUF_REPO}..."
-        P="$(hf_get_file "${GGUF_REPO}" "${GGUF_Q3}" "${T_MDIR}")"
-        MODEL_ARGS+=(--model "GGUF-Q3_K_M=${P}")
-        DOWNLOADED_LINKS+=("${P}")
-    fi
-
     if [[ "${INCLUDE_NVFP4}" == "1" ]]; then
         echo ">>> Fetching NVFP4 from ${NVFP4_REPO}..."
         if P="$(hf_get_file "${NVFP4_REPO}" "${NVFP4_FILE}" "${T_MDIR}")"; then
@@ -222,6 +219,16 @@ for T in ${TARGETS}; do
         else
             echo "WARNING: Failed to fetch ${NVFP4_REPO}/${NVFP4_FILE}, skipping NVFP4." >&2
         fi
+    fi
+
+    if [[ "${INCLUDE_GGUF}" == "1" ]]; then
+        for gentry in "${GGUF_LIST[@]}"; do
+            IFS='|' read -r glabel gfile <<< "${gentry}"
+            echo ">>> Fetching ${glabel} from ${GGUF_REPO}/${gfile}..."
+            P="$(hf_get_file "${GGUF_REPO}" "${gfile}" "${T_MDIR}")"
+            MODEL_ARGS+=(--model "${glabel}=${P}")
+            DOWNLOADED_LINKS+=("${P}")
+        done
     fi
 
     if [[ -n "${EXTRA_HF_MODELS}" ]]; then
