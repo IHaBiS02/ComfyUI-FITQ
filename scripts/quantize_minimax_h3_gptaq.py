@@ -739,6 +739,7 @@ def quantize_minimax_h3_gptaq(
                 sqnr_db=qm.sqnr_db,
                 rel_err=qm.rel_err,
             )
+            sqnr_values.append(float(qm.sqnr_db))
             return qm_dev, qm.sqnr_db
         q_i8, scale, sqnr = quantize_int8_convrot_matrix(
             w_cpu,
@@ -759,9 +760,12 @@ def quantize_minimax_h3_gptaq(
             "convrot_groupsize": group_size,
         }))
         w_deq = dequantize_int8_convrot(q_i8, scale, group_size=group_size, dtype=torch.bfloat16, device=dev)
+        sqnr_values.append(float(sqnr))
         return w_deq, sqnr
 
     quantized_layers = 0
+    sqnr_values: list[float] = []
+    last_mean_drift: float | None = None
     try:
         # 1. Copy all non-block tensors (patch embeddings, condition_proj, token_refiner, time_embedder, final_layer, etc.)
         for k in non_block_keys:
@@ -999,6 +1003,7 @@ def quantize_minimax_h3_gptaq(
                 del xm_fp, xm_q, af, aq, mlp_fp, mlp_q, yf, yq
             xs_fp, xs_q = new_fp, new_q
             mean_drift = sum(rel_drifts) / max(1, len(rel_drifts))
+            last_mean_drift = mean_drift
             logging.info(
                 "Block %02d/%02d done in %.1fs | mean trajectory rel-L2 drift=%.4f",
                 b, num_blocks - 1, time.perf_counter() - tb0, mean_drift,
@@ -1031,17 +1036,28 @@ def quantize_minimax_h3_gptaq(
         raise
 
     elapsed = time.perf_counter() - t0
+    mean_sqnr = sum(sqnr_values) / max(1, len(sqnr_values))
+    source_bytes = sum(sp.stat().st_size for sp in info["shards"])
     logging.info(
-        "DONE (%s %s GPTAQ alpha=%.2f): %d quantized layers -> %s (%.2f GiB, %.1fs)",
-        arch, fmt, alpha, quantized_layers, destination, total_bytes / 2**30, elapsed,
+        "DONE (%s %s GPTAQ alpha=%.2f): %d quantized layers | mean SQNR=%.2f dB -> %s (%.2f GiB, %.1fs)",
+        arch, fmt, alpha, quantized_layers, mean_sqnr, destination, total_bytes / 2**30, elapsed,
     )
     return {
         "arch": arch,
         "format": fmt,
         "preset": preset,
+        "beam": beam if fmt == "fitq" else None,
+        "alpha": alpha,
+        "damp": damp,
+        "gptaq_damp": gptaq_damp,
+        "max_rel_shift": max_rel_shift,
+        "protect_edges": protect_edges,
         "quantized_layers": quantized_layers,
-        "total_gib": total_bytes / 2**30,
-        "elapsed_s": elapsed,
+        "mean_sqnr_db": round(mean_sqnr, 2),
+        "final_mean_drift": None if last_mean_drift is None else round(last_mean_drift, 4),
+        "source_gib": round(source_bytes / 2**30, 3),
+        "total_gib": round(total_bytes / 2**30, 3),
+        "elapsed_s": round(elapsed, 1),
     }
 
 
@@ -1081,6 +1097,7 @@ def main() -> None:
     ap.add_argument("--load-samples", type=Path, default=None, help="Load cached blocks.0 samples (skips capture)")
     ap.add_argument("--allow-legacy-samples", action="store_true", help="Allow loading raw unversioned sample list")
     ap.add_argument("--capture-only", action="store_true", help="Only capture and save samples, then exit")
+    ap.add_argument("--stats-json", type=Path, default=None, help="Optional JSON path to write conversion summary stats")
     args = ap.parse_args()
 
     if args.capture_only:
@@ -1170,7 +1187,7 @@ def main() -> None:
         return
 
     max_rel = None if args.max_rel_shift is not None and args.max_rel_shift <= 0 else args.max_rel_shift
-    quantize_minimax_h3_gptaq(
+    res = quantize_minimax_h3_gptaq(
         args.source,
         args.out,
         samples,
@@ -1189,6 +1206,9 @@ def main() -> None:
         sharded=args.sharded,
         max_shard_gb=args.max_shard_gb,
     )
+    if args.stats_json is not None:
+        args.stats_json.parent.mkdir(parents=True, exist_ok=True)
+        args.stats_json.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

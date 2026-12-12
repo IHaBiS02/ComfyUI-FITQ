@@ -65,7 +65,9 @@ COMFY_DIR="${WORK_DIR}/ComfyUI"
 FITQ_DIR="${COMFY_DIR}/custom_nodes/ComfyUI-FITQ"
 SAMPLES_DIR="${WORK_DIR}/samples"
 OUT_DIR="${WORK_DIR}/models_out"
-mkdir -p "${WORK_DIR}" "${SAMPLES_DIR}" "${OUT_DIR}"
+STATS_DIR="${WORK_DIR}/stats"
+mkdir -p "${WORK_DIR}" "${SAMPLES_DIR}" "${OUT_DIR}" "${STATS_DIR}"
+GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n 1)"
 
 echo "=================================================================="
 echo " MiniMax-H3 / H3-Image Asymmetric Block LDLQ (GPTAQ) Cloud Runner"
@@ -148,72 +150,26 @@ else
     echo "Using existing text encoder: ${CLIP_LOCAL}"
 fi
 
-ensure_hf_repo_readme() {
+update_hf_readme() {
     local repo_id="$1"
     local kind="$2"
-    if [[ "${UPLOAD_HF}" != "1" ]]; then
-        return 0
+    local add_file="${3:-}"
+    local add_stats="${4:-}"
+    local model_stem="${5:-}"
+    local manifest="${STATS_DIR}/manifest_${kind}.json"
+    local extra=()
+    if [[ -n "${add_file}" && -n "${add_stats}" && -f "${add_stats}" ]]; then
+        extra+=(--add-file "${add_file}" --add-stats "${add_stats}" --model-stem "${model_stem}")
     fi
-    "${PYTHON_BIN}" - "${repo_id}" "${kind}" <<'PY'
-import sys
-from huggingface_hub import HfApi
-
-repo_id, kind = sys.argv[1], sys.argv[2]
-api = HfApi()
-api.create_repo(repo_id=repo_id, repo_type="model", exist_ok=True)
-if api.file_exists(repo_id=repo_id, filename="README.md", repo_type="model"):
-    sys.exit(0)
-
-if kind == "image":
-    base_model = "MiniMaxAI/MiniMax-H3-Image"
-    source_repo = "Comfy-Org/MiniMax-H3-Image"
-    lic_name = "minimax-h3-image-community-license-agreement"
-    lic_link = "https://huggingface.co/MiniMaxAI/MiniMax-H3-Image/blob/main/LICENSE"
-    title = "MiniMax-H3-Image FITQ & INT8-ConvRot (Asymmetric Block LDLQ / GPTAQ)"
-else:
-    base_model = "MiniMaxAI/MiniMax-H3"
-    source_repo = "Comfy-Org/MiniMax-H3"
-    lic_name = "minimax-h3-community-license-agreement"
-    lic_link = "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE"
-    title = "MiniMax-H3 FITQ & INT8-ConvRot (Asymmetric Block LDLQ / GPTAQ)"
-
-readme = f"""---
-license: other
-license_name: {lic_name}
-license_link: {lic_link}
-base_model:
-  - {base_model}
-tags:
-  - comfyui
-  - quantization
-  - fitq
-  - int8-convrot
-  - ldlq
-  - gptaq
----
-
-# {title}
-
-Quantized ComfyUI single-file checkpoints derived from [{source_repo}](https://huggingface.co/{source_repo}) (base model: [{base_model}](https://huggingface.co/{base_model})) using [ComfyUI-FITQ](https://github.com/IHaBiS02/ComfyUI-FITQ) sequential Asymmetric Block LDLQ (GPTAQ).
-
-## Available Formats & Presets
-- `*-int8convrot-gptaq.safetensors`: INT8-ConvRot (group=256) with Asymmetric Block LDLQ (native ComfyUI / `comfy-kitchen`)
-- `*-fitq-quality-gptaq.safetensors`: FITQ `quality` (Attention `t6`, MLP `t5`, edge blocks BF16)
-- `*-fitq-balanced-gptaq.safetensors`: FITQ `balanced` (Attention `t5`, MLP `t4`, edge blocks BF16)
-- `*-fitq-compact-gptaq.safetensors`: FITQ `compact` (Attention `t4`, MLP `t3p5`, edge blocks BF16)
-- `*-fitq-ultra-gptaq.safetensors`: FITQ `ultra` (Attention `t3p5`, MLP `t3`, edge blocks BF16)
-
-FITQ checkpoints require [ComfyUI-FITQ](https://github.com/IHaBiS02/ComfyUI-FITQ) installed in `ComfyUI/custom_nodes/`.
-"""
-api.upload_file(
-    path_or_fileobj=readme.encode("utf-8"),
-    path_in_repo="README.md",
-    repo_id=repo_id,
-    repo_type="model",
-    commit_message="Initialize model card",
-)
-print("Initialized HF README for:", repo_id)
-PY
+    if [[ "${UPLOAD_HF}" == "1" ]]; then
+        extra+=(--upload)
+    fi
+    "${PYTHON_BIN}" "${FITQ_DIR}/scripts/update_minimax_h3_hf_readme.py" \
+        --repo-id "${repo_id}" \
+        --kind "${kind}" \
+        --manifest "${manifest}" \
+        --gpu-name "${GPU_NAME}" \
+        "${extra[@]}"
 }
 
 remote_file_exists() {
@@ -296,7 +252,7 @@ for M in ${MODELS}; do
             ;;
     esac
 
-    ensure_hf_repo_readme "${TARGET_HF_REPO}" "${HF_KIND}"
+    update_hf_readme "${TARGET_HF_REPO}" "${HF_KIND}"
 
     SRC_LOCAL="${DM_DIR}/$(basename "${SRC_FILE}")"
     SAMPLE_FILE="${SAMPLES_DIR}/${OUT_STEM}_p${PROMPTS}_s${STEPS}_samples.pt"
@@ -342,6 +298,7 @@ PY
     if [[ "${RUN_INT8}" == "1" ]]; then
         INT8_NAME="${OUT_STEM}-int8convrot-gptaq.safetensors"
         OUT_INT8="${OUT_DIR}/${INT8_NAME}"
+        STATS_INT8="${STATS_DIR}/${INT8_NAME}.json"
         if remote_file_exists "${TARGET_HF_REPO}" "${INT8_NAME}"; then
             echo ">>> [${M}] Already on HF (${TARGET_HF_REPO}/${INT8_NAME}), skipping."
         else
@@ -351,6 +308,7 @@ PY
                     --comfy-dir "${COMFY_DIR}" \
                     --source "${SRC_LOCAL}" \
                     --out "${OUT_INT8}" \
+                    --stats-json "${STATS_INT8}" \
                     --format int8_convrot \
                     --load-samples "${SAMPLE_FILE}" \
                     --alpha "${ALPHA}" \
@@ -361,6 +319,7 @@ PY
                 echo ">>> [${M}] Found local file, uploading: ${OUT_INT8}"
             fi
             upload_and_maybe_cleanup "${OUT_INT8}" "${TARGET_HF_REPO}"
+            update_hf_readme "${TARGET_HF_REPO}" "${HF_KIND}" "${INT8_NAME}" "${STATS_INT8}" "${OUT_STEM}"
         fi
     fi
 
@@ -368,6 +327,7 @@ PY
         for PRESET in ${PRESETS}; do
             FITQ_NAME="${OUT_STEM}-fitq-${PRESET}-gptaq.safetensors"
             OUT_FITQ="${OUT_DIR}/${FITQ_NAME}"
+            STATS_FITQ="${STATS_DIR}/${FITQ_NAME}.json"
             if remote_file_exists "${TARGET_HF_REPO}" "${FITQ_NAME}"; then
                 echo ">>> [${M}/${PRESET}] Already on HF (${TARGET_HF_REPO}/${FITQ_NAME}), skipping."
                 continue
@@ -378,6 +338,7 @@ PY
                     --comfy-dir "${COMFY_DIR}" \
                     --source "${SRC_LOCAL}" \
                     --out "${OUT_FITQ}" \
+                    --stats-json "${STATS_FITQ}" \
                     --format fitq \
                     --preset "${PRESET}" \
                     --beam "${BEAM}" \
@@ -390,6 +351,7 @@ PY
                 echo ">>> [${M}/${PRESET}] Found local file, uploading: ${OUT_FITQ}"
             fi
             upload_and_maybe_cleanup "${OUT_FITQ}" "${TARGET_HF_REPO}"
+            update_hf_readme "${TARGET_HF_REPO}" "${HF_KIND}" "${FITQ_NAME}" "${STATS_FITQ}" "${OUT_STEM}"
         done
     fi
 
