@@ -223,7 +223,7 @@ public:
         void* params[] = {&x, &words, &xscale, &sum, &effscale, &bias, &residual, &out,
                           &m, &n, &k, &dtype, &bias_dtype, &residual_dtype, &res_scale, &res_scales, &res_scale_stride};
         bool small = m <= 64 || k % 64 != 0;
-        if (!small && n >= 256 && m >= 256) {
+        if (!small && n >= 256 && m >= 256 && (dtype != 2 || (out & 3u) == 0u)) {
             unsigned words = 32;
             if (name.ends_with("_t2")) words = 16;
             else if (name.ends_with("_t2p5")) words = 20;

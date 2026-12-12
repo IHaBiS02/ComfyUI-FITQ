@@ -34,12 +34,15 @@ class FITQLayout(QuantizedLayout):
         transposed: bool = False
         sign_in_key: bytes | None = None
         eff_scale_centered: torch.Tensor | None = None
+        eff_scale_version: int | None = None
 
         def _tensor_fields(self):
             return [f.name for f in fields(self) if isinstance(getattr(self, f.name), torch.Tensor)]
 
         def copy_from(self, src, non_blocking=False):
             for field in fields(self):
+                if field.name in ("eff_scale_centered", "eff_scale_version"):
+                    continue
                 value = getattr(src, field.name)
                 current = getattr(self, field.name)
                 if isinstance(value, torch.Tensor):
@@ -48,6 +51,25 @@ class FITQLayout(QuantizedLayout):
                         continue
                     value = value.to(device=self.scale.device, non_blocking=non_blocking, copy=True)
                 object.__setattr__(self, field.name, value)
+            # Re-derive centered scale from authoritative scale/eff_scale so derived buffers never drift.
+            if self.eff_scale is not None:
+                recomputed = centered_eff_scale(self.code, self.eff_scale)
+                if recomputed is None:
+                    object.__setattr__(self, "eff_scale_centered", None)
+                elif (
+                    self.eff_scale_centered is not None
+                    and self.eff_scale_centered.shape == recomputed.shape
+                    and self.eff_scale_centered.dtype == recomputed.dtype
+                    and self.eff_scale_centered.device == recomputed.device
+                ):
+                    self.eff_scale_centered.copy_(recomputed, non_blocking=non_blocking)
+                else:
+                    object.__setattr__(self, "eff_scale_centered", recomputed)
+                ver = None if self.eff_scale.is_inference() else self.eff_scale._version
+                object.__setattr__(self, "eff_scale_version", ver)
+            else:
+                object.__setattr__(self, "eff_scale_centered", None)
+                object.__setattr__(self, "eff_scale_version", None)
 
     @classmethod
     def quantize(cls, tensor, *, code="t4", unit=None, rot_in=None, rot_out=1,
@@ -60,9 +82,10 @@ class FITQLayout(QuantizedLayout):
         sign_out_t = None if q.sign_out is None else q.sign_out.view(torch.int32)
         eff_scale = q.s_row.float().mul_(q.unit)
         eff_scale_c = centered_eff_scale(q.code, eff_scale)
+        eff_ver = None if eff_scale.is_inference() else eff_scale._version
         params = cls.Params(q.s_row, tensor.dtype, tuple(tensor.shape), q.code, q.unit,
                             q.rot_in, q.rot_out, sign_in_t, sign_out_t, eff_scale,
-                            False, _sign_fingerprint(sign_in_t), eff_scale_c)
+                            False, _sign_fingerprint(sign_in_t), eff_scale_c, eff_ver)
         return q.streams, params
 
     @classmethod
@@ -102,7 +125,9 @@ class FITQLayout(QuantizedLayout):
                            p.sign_in, p.sign_out, bias=bias, input_act=input_act,
                            residual=residual, residual_scale=residual_scale,
                            eff_scale=p.eff_scale, sign_in_key=p.sign_in_key,
-                           eff_scale_centered=p.eff_scale_centered)
+                           eff_scale_centered=p.eff_scale_centered,
+                           eff_scale_version=p.eff_scale_version,
+                           eff_scale_immutable=True)
 
 
 def _is_fitq(weight):

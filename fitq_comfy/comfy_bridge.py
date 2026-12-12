@@ -1,6 +1,7 @@
 """Register FITQ with ComfyUI without editing the host installation."""
 from functools import wraps
 import json
+import logging
 import math
 
 import torch
@@ -70,10 +71,11 @@ def install_comfy_fitq():
                 sign_out = pop("weight_sign_out", torch.int32, ((n + 31) // 32,), rot_out > 1)
                 state_dict.pop(meta_key)
                 eff_scale = scale.float().mul_(unit)
+                eff_ver = None if eff_scale.is_inference() else eff_scale._version
                 params = FITQLayout.Params(scale, module.factory_kwargs["dtype"], (n, k),
                                            code.name, unit, rot_in, rot_out, sign_in, sign_out,
                                            eff_scale, False, _sign_fingerprint(sign_in),
-                                           centered_eff_scale(code.name, eff_scale))
+                                           centered_eff_scale(code.name, eff_scale), eff_ver)
                 module.quant_format = "fitq"
                 module.layout_type = "FITQLayout"
                 module._full_precision_mm_config = conf.get("full_precision_matrix_mult", False)
@@ -174,20 +176,27 @@ def install_comfy_fitq():
 
     try:
         from comfy import model_patcher
-        for method_name in ("unpatch_model", "partially_unload", "patch_model"):
-            orig_method = getattr(model_patcher.ModelPatcher, method_name, None)
-            if orig_method is not None and not getattr(orig_method, "_fitq_cache_wrapped", False):
-                @wraps(orig_method)
-                def _wrapped_mp(self, *args, _orig=orig_method, **kwargs):
-                    clear_caches()
-                    try:
-                        return _orig(self, *args, **kwargs)
-                    finally:
+        patcher_classes = [model_patcher.ModelPatcher]
+        dyn_cls = getattr(model_patcher, "ModelPatcherDynamic", None)
+        if dyn_cls is not None and dyn_cls not in patcher_classes:
+            patcher_classes.append(dyn_cls)
+        for cls in patcher_classes:
+            for method_name in ("unpatch_model", "partially_unload", "patch_model"):
+                if method_name not in cls.__dict__:
+                    continue
+                orig_method = cls.__dict__[method_name]
+                if callable(orig_method) and not getattr(orig_method, "_fitq_cache_wrapped", False):
+                    @wraps(orig_method)
+                    def _wrapped_mp(self, *args, _orig=orig_method, **kwargs):
                         clear_caches()
-                _wrapped_mp._fitq_cache_wrapped = True
-                setattr(model_patcher.ModelPatcher, method_name, _wrapped_mp)
-    except Exception:
-        pass
+                        try:
+                            return _orig(self, *args, **kwargs)
+                        finally:
+                            clear_caches()
+                    _wrapped_mp._fitq_cache_wrapped = True
+                    setattr(cls, method_name, _wrapped_mp)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("FITQ failed to install ModelPatcher cache hooks: %s", exc)
 
     quant_ops.register_layout_class("FITQLayout", FITQLayout)
     quant_ops.QUANT_ALGOS["fitq"] = {

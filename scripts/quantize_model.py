@@ -71,9 +71,10 @@ def main() -> None:
     ap.add_argument("--rot-in-max", type=int, default=1024, help="Max FITQ input Hadamard block size (default: 1024)")
     ap.add_argument("--rot-out", type=int, default=1, help="FITQ output Hadamard block size (default: 1)")
     ap.add_argument("--hessians", type=Path, default=None, help="Hessian directory (auto-created/reused when LDLQ enabled)")
-    ap.add_argument("--no-ldlq", action="store_true", help="Skip Hessian calibration and quantize with RTN only")
-    ap.add_argument("--strict-ldlq", action="store_true",
-                    help="Fail if any quantized FITQ layer is missing a matching Hessian")
+    ldlq_grp = ap.add_mutually_exclusive_group()
+    ldlq_grp.add_argument("--no-ldlq", action="store_true", help="Skip Hessian calibration and quantize with RTN only")
+    ldlq_grp.add_argument("--strict-ldlq", action="store_true",
+                          help="Fail if any quantized layer is missing a matching Hessian")
     ap.add_argument("--clip", type=Path, default=None, help="Optional text encoder path for calibration")
     ap.add_argument("--calib-steps", type=int, default=4, help="Denoising steps per calibration prompt (default: 4)")
     ap.add_argument("--calib-prompts", type=int, default=2, help="Number of calibration prompts (default: 2)")
@@ -132,6 +133,9 @@ def main() -> None:
         else:
             logging.info("Step 1/2: Reusing existing Hessians in %s", hessian_dir)
 
+    if args.strict_ldlq and hessian_dir is None:
+        ap.error("--strict-ldlq requires Hessians, but none were provided and auto-calibration is unavailable for this input.")
+
     logging.info("Step 2/2: Quantizing %s -> %s (%s)...", source.name, dest.name, args.format)
     if source.is_dir() or args.sharded:
         cmd = [
@@ -151,6 +155,8 @@ def main() -> None:
             cmd += ["--preset", args.preset]
         if hessian_dir is not None:
             cmd += ["--hessians", str(hessian_dir)]
+        if args.strict_ldlq:
+            cmd.append("--strict-ldlq")
         if args.sharded:
             cmd.append("--sharded")
     elif args.format == "fitq":
@@ -180,6 +186,8 @@ def main() -> None:
         ]
         if hessian_dir is not None:
             cmd += ["--hessians", str(hessian_dir)]
+        if args.strict_ldlq:
+            cmd.append("--strict-ldlq")
         if args.protect_anima_edges:
             cmd.append("--protect-anima-edges")
 

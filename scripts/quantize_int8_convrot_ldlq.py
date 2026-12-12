@@ -155,10 +155,13 @@ def convert_int8_convrot(
     group_size: int = 256,
     protect_anima_edges: bool = False,
     damp: float = 0.01,
+    strict_ldlq: bool = False,
 ) -> dict:
     source, destination = Path(source), Path(destination)
     if source.resolve() == destination.resolve():
         raise ValueError("Source and destination must differ")
+    if strict_ldlq and not hessians:
+        raise ValueError("strict_ldlq=True requires a non-empty hessians mapping/HessianDir")
     destination.parent.mkdir(parents=True, exist_ok=True)
     hessians = {} if hessians is None else hessians
     t0 = time.perf_counter()
@@ -209,6 +212,8 @@ def convert_int8_convrot(
                 consumed.add(key)
 
                 h = _hessian_for(hessians, key, expected_k=shape[1])
+                if h is None and strict_ldlq:
+                    raise KeyError(f"Missing Hessian for quantized layer {key!r} (strict_ldlq=True)")
                 q, scale, sqnr = quantize_int8_convrot_matrix(
                     weight, hessian=h, group_size=group_size, damp=damp
                 )
@@ -243,16 +248,20 @@ def convert_int8_convrot(
         os.replace(out_tmp, destination)
 
     elapsed = time.perf_counter() - t0
+    rtn_fallback = quantized - ldlq_used
+    coverage = 100.0 * ldlq_used / max(1, quantized)
     stats = {
         "architecture": arch,
         "quantized_layers": quantized,
         "ldlq_layers": ldlq_used,
+        "rtn_fallback": rtn_fallback,
+        "hessian_coverage": round(coverage, 2),
         "file_size_mib": round(destination.stat().st_size / 2**20, 2),
         "elapsed_seconds": round(elapsed, 1),
     }
     logging.info(
-        "Done: %d int8_convrot layers (%d LDLQ), %.2f MiB, %.1fs",
-        quantized, ldlq_used, stats["file_size_mib"], elapsed,
+        "Done: %d int8_convrot layers (%d LDLQ, %d RTN fallback, %.2f%% coverage), %.2f MiB, %.1fs",
+        quantized, ldlq_used, rtn_fallback, coverage, stats["file_size_mib"], elapsed,
     )
     return stats
 
@@ -263,6 +272,8 @@ def main():
     ap.add_argument("source", type=Path)
     ap.add_argument("destination", type=Path)
     ap.add_argument("--hessians", type=Path, default=None, help="Hessian directory (HessianDir) or .pt dict")
+    ap.add_argument("--strict-ldlq", action="store_true",
+                    help="Fail if any quantized layer is missing a matching Hessian")
     ap.add_argument("--group-size", type=int, default=256)
     ap.add_argument("--damp", type=float, default=0.01)
     ap.add_argument("--protect-anima-edges", action="store_true",
@@ -278,6 +289,7 @@ def main():
         args.source, args.destination,
         hessians=hessians, group_size=args.group_size,
         protect_anima_edges=args.protect_anima_edges, damp=args.damp,
+        strict_ldlq=args.strict_ldlq,
     )
 
 

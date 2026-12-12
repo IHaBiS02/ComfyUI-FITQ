@@ -129,6 +129,12 @@ class _ShardedWriter:
             self._open_new_shard()
         self._writer.write(key, tensor, dtype=dtype)
 
+    def abort(self) -> None:
+        if self._payload is not None:
+            self._payload.close()
+            self._payload = None
+        shutil.rmtree(self._tmp_dir, ignore_errors=True)
+
     def finish(self) -> int:
         self._flush_shard()
         total = len(self.shard_files)
@@ -168,6 +174,7 @@ def quantize_minimax_h3(
     group_size: int = 256,
     protect_edges: bool = True,
     hessians=None,
+    strict_ldlq: bool = False,
     sharded: bool = False,
     max_shard_gb: float = 4.5,
     dry_run: bool = False,
@@ -220,8 +227,12 @@ def quantize_minimax_h3(
 
     t0 = time.perf_counter()
     rot_cap = 1 << (rot_in_max.bit_length() - 1)
+    if strict_ldlq and not hessians:
+        raise ValueError("strict_ldlq=True requires a non-empty hessians mapping/HessianDir")
     hessians = {} if hessians is None else hessians
     quantized = 0
+    ldlq_layers = 0
+    rtn_fallback = 0
 
     meta = {"quantizer": "comfyui-fitq", "format": fmt, "preset": preset}
     if sharded:
@@ -256,6 +267,12 @@ def quantize_minimax_h3(
                     meta_key = f"{layer}.comfy_quant"
                     n, k = sh
                     h = _hessian_for(hessians, key, expected_k=k)
+                    if h is None and strict_ldlq:
+                        raise KeyError(f"Missing Hessian for quantized layer {key!r} (strict_ldlq=True)")
+                    if h is not None:
+                        ldlq_layers += 1
+                    else:
+                        rtn_fallback += 1
                     if fmt == "fitq":
                         q = quantize_matrix(
                             tensor, sel, H=h, rot_in=min(k & -k, rot_cap),
@@ -308,17 +325,27 @@ def quantize_minimax_h3(
             total_bytes = destination.stat().st_size
             shutil.rmtree(tmp_dir, ignore_errors=True)
     except Exception:
-        if single_ctx is not None:
+        if sharded:
+            writer.abort()
+        elif single_ctx is not None:
             single_ctx[1].close()
             shutil.rmtree(single_ctx[0], ignore_errors=True)
         raise
 
     elapsed = time.perf_counter() - t0
+    coverage = 100.0 * ldlq_layers / max(1, quantized)
     logging.info(
-        "DONE: %d quantized layers -> %s (%.2f GiB, %.1fs)",
-        quantized, destination, total_bytes / 2**30, elapsed,
+        "DONE: %d quantized layers (%d LDLQ, %d RTN fallback, %.2f%% Hessian coverage) -> %s (%.2f GiB, %.1fs)",
+        quantized, ldlq_layers, rtn_fallback, coverage, destination, total_bytes / 2**30, elapsed,
     )
-    return {"quantized_layers": quantized, "total_gib": total_bytes / 2**30, "elapsed_s": elapsed}
+    return {
+        "quantized_layers": quantized,
+        "ldlq_layers": ldlq_layers,
+        "rtn_fallback": rtn_fallback,
+        "hessian_coverage_pct": round(coverage, 2),
+        "total_gib": total_bytes / 2**30,
+        "elapsed_s": elapsed,
+    }
 
 
 def main():
@@ -335,6 +362,8 @@ def main():
     ap.add_argument("--group-size", type=int, default=256, help="ConvRot group size for int8_convrot")
     ap.add_argument("--no-protect-edges", action="store_true", help="Also quantize first & last transformer blocks")
     ap.add_argument("--hessians", type=Path, default=None, help="Optional HessianDir or .pt dict for LDLQ")
+    ap.add_argument("--strict-ldlq", action="store_true",
+                    help="Fail if any quantized layer is missing a matching Hessian")
     ap.add_argument("--sharded", action="store_true", help="Write HF sharded directory instead of single .safetensors")
     ap.add_argument("--max-shard-gb", type=float, default=4.5)
     ap.add_argument("--dry-run", action="store_true", help="Inspect layers and print exact size estimate without quantizing")
@@ -350,8 +379,8 @@ def main():
         fmt=args.format, preset=args.preset, code=args.code,
         rot_in_max=args.rot_in_max, rot_out=args.rot_out, beam=args.beam,
         group_size=args.group_size, protect_edges=not args.no_protect_edges,
-        hessians=hessians, sharded=args.sharded, max_shard_gb=args.max_shard_gb,
-        dry_run=args.dry_run,
+        hessians=hessians, strict_ldlq=args.strict_ldlq, sharded=args.sharded,
+        max_shard_gb=args.max_shard_gb, dry_run=args.dry_run,
     )
 
 

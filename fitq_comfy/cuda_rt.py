@@ -63,7 +63,27 @@ def _dlpack(tensor: torch.Tensor):
     return tensor.__dlpack__(stream=-1)
 
 
-def cutlass_int8_dequant(a, b, x_scale, w_scale, out, *, bias=None, residual=None, res_scale=None, col_offset=0) -> bool:
+def _aligned16_contiguous(tensor: torch.Tensor, dtype: torch.dtype | None = None) -> torch.Tensor:
+    if dtype is not None and tensor.dtype != dtype:
+        tensor = tensor.to(dtype)
+    if not tensor.is_contiguous():
+        tensor = tensor.contiguous()
+    return tensor if (tensor.data_ptr() & 15) == 0 else tensor.clone()
+
+
+def _scale_exact_for_dtype(res_scale, out_dtype: torch.dtype, orig_dtype: torch.dtype | None = None) -> bool:
+    """Return True if converting res_scale to out_dtype introduces zero rounding loss."""
+    if res_scale is None or out_dtype == torch.float32:
+        return True
+    if isinstance(res_scale, torch.Tensor):
+        src_dtype = res_scale.dtype if orig_dtype is None else orig_dtype
+        return src_dtype == out_dtype
+    val = float(res_scale)
+    return float(torch.tensor(val, dtype=out_dtype).item()) == val
+
+
+def cutlass_int8_dequant(a, b, x_scale, w_scale, out, *, bias=None, residual=None,
+                         res_scale=None, res_scale_orig_dtype=None, col_offset=0) -> bool:
     """Run comfy_kitchen SM80+ CUTLASS INT8 GEMM with fused dequant, bias, and optional residual."""
     ck_c = _cutlass_c()
     if ck_c is None:
@@ -80,37 +100,40 @@ def cutlass_int8_dequant(a, b, x_scale, w_scale, out, *, bias=None, residual=Non
     if bias is None:
         bias_arg = _empty_cuda(device, out.dtype)
     else:
-        bias_arg = bias if (bias.dtype == out.dtype and bias.is_contiguous()) else bias.to(out.dtype).contiguous()
-    xs_2d = x_scale.reshape(m, 1)
-    if residual is not None and hasattr(ck_c, "cutlass_int8_dequant_residual"):
-        if (col_offset == 0 and out.shape[1] == n
-                and residual.dtype == out.dtype and residual.shape == out.shape
-                and residual.is_contiguous() and (residual.data_ptr() & 15) == 0
-                and (out.data_ptr() & 15) == 0):
-            if isinstance(res_scale, torch.Tensor):
-                if res_scale.numel() == 1:
-                    rscale_arg = res_scale.to(out.dtype).reshape(1).expand(n).contiguous()
-                else:
-                    rscale_arg = (res_scale if (res_scale.dtype == out.dtype and res_scale.is_contiguous())
-                                  else res_scale.to(out.dtype).contiguous())
+        bias_arg = _aligned16_contiguous(bias, out.dtype)
+    ws_arg = _aligned16_contiguous(w_scale, torch.float32)
+    xs_2d = _aligned16_contiguous(x_scale, torch.float32).reshape(m, 1)
+    if residual is not None:
+        if (not hasattr(ck_c, "cutlass_int8_dequant_residual")
+                or not _scale_exact_for_dtype(res_scale, out.dtype, res_scale_orig_dtype)
+                or col_offset != 0 or out.shape[1] != n
+                or residual.dtype != out.dtype or residual.shape != out.shape
+                or not residual.is_contiguous()
+                or (residual.data_ptr() & 15) != 0 or (out.data_ptr() & 15) != 0):
+            return False
+        if isinstance(res_scale, torch.Tensor):
+            if res_scale.numel() == 1:
+                rscale_arg = _aligned16_contiguous(res_scale.to(out.dtype).reshape(1).expand(n))
             else:
-                rscale_arg = torch.full((n,), 1.0 if res_scale is None else float(res_scale),
-                                        device=device, dtype=out.dtype)
-            if ck_c.cutlass_int8_dequant_residual(
-                _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(w_scale),
-                _dlpack(bias_arg), _dlpack(rscale_arg), _dlpack(residual), _dlpack(out),
-                dtype_code, stream_ptr,
-            ):
-                return True
-        return False
+                rscale_arg = _aligned16_contiguous(res_scale, out.dtype)
+        else:
+            rscale_arg = torch.full((n,), 1.0 if res_scale is None else float(res_scale),
+                                    device=device, dtype=out.dtype)
+        return bool(ck_c.cutlass_int8_dequant_residual(
+            _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(ws_arg),
+            _dlpack(bias_arg), _dlpack(rscale_arg), _dlpack(residual), _dlpack(out),
+            dtype_code, stream_ptr,
+        ))
     if col_offset == 0 and out.shape[1] == n:
         return bool(ck_c.cutlass_int8_dequant(
-            _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(w_scale),
+            _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(ws_arg),
             _dlpack(bias_arg), _dlpack(out), dtype_code, stream_ptr,
         ))
-    if hasattr(ck_c, "cutlass_int8_dequant_strided"):
+    if (hasattr(ck_c, "cutlass_int8_dequant_strided")
+            and out.is_contiguous() and (out.data_ptr() & 15) == 0
+            and (col_offset * out.element_size()) % 16 == 0):
         return bool(ck_c.cutlass_int8_dequant_strided(
-            _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(w_scale),
+            _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(ws_arg),
             _dlpack(bias_arg), _dlpack(out), col_offset, dtype_code, stream_ptr,
         ))
     return False
@@ -135,7 +158,8 @@ def has_cutlass_int8_rank1_residual(device) -> bool:
 
 
 def cutlass_int8_dequant_rank1(a, b, x_scale, c_row, w_scale, out, *, bias=None,
-                               residual=None, res_scale=None, col_offset=0) -> bool:
+                               residual=None, res_scale=None, res_scale_orig_dtype=None,
+                               col_offset=0) -> bool:
     """Run comfy_kitchen SM80+ CUTLASS INT8 GEMM with fused rank-1 row correction + bias (+ optional residual)."""
     ck_c = _cutlass_c()
     if ck_c is None or not hasattr(ck_c, "cutlass_int8_dequant_rank1"):
@@ -152,45 +176,49 @@ def cutlass_int8_dequant_rank1(a, b, x_scale, c_row, w_scale, out, *, bias=None,
     if bias is None:
         bias_arg = _empty_cuda(device, out.dtype)
     else:
-        bias_arg = bias if (bias.dtype == out.dtype and bias.is_contiguous()) else bias.to(out.dtype).contiguous()
-    xs_2d = x_scale.reshape(m, 1)
-    cr_2d = c_row.reshape(m, 1)
+        bias_arg = _aligned16_contiguous(bias, out.dtype)
+    ws_arg = _aligned16_contiguous(w_scale, torch.float32)
+    xs_2d = _aligned16_contiguous(x_scale, torch.float32).reshape(m, 1)
+    cr_2d = _aligned16_contiguous(c_row, torch.float32).reshape(m, 1)
     if residual is not None:
         if (not hasattr(ck_c, "cutlass_int8_dequant_rank1_residual")
+                or not _scale_exact_for_dtype(res_scale, out.dtype, res_scale_orig_dtype)
                 or residual.dtype != out.dtype or residual.shape != out.shape
                 or not residual.is_contiguous()
                 or (residual.data_ptr() & 15) != 0 or (out.data_ptr() & 15) != 0):
             return False
         if isinstance(res_scale, torch.Tensor):
             if res_scale.numel() == 1:
-                rscale_arg = res_scale.to(out.dtype).reshape(1).expand(n).contiguous()
+                rscale_arg = _aligned16_contiguous(res_scale.to(out.dtype).reshape(1).expand(n))
             else:
-                rscale_arg = (res_scale if (res_scale.dtype == out.dtype and res_scale.is_contiguous())
-                              else res_scale.to(out.dtype).contiguous())
+                rscale_arg = _aligned16_contiguous(res_scale, out.dtype)
         else:
             rscale_arg = torch.full((n,), 1.0 if res_scale is None else float(res_scale),
                                     device=device, dtype=out.dtype)
         if col_offset == 0 and out.shape[1] == n:
             return bool(ck_c.cutlass_int8_dequant_rank1_residual(
-                _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(cr_2d), _dlpack(w_scale),
+                _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(cr_2d), _dlpack(ws_arg),
                 _dlpack(bias_arg), _dlpack(rscale_arg), _dlpack(residual), _dlpack(out),
                 dtype_code, stream_ptr,
             ))
-        if hasattr(ck_c, "cutlass_int8_dequant_rank1_residual_strided"):
+        if (hasattr(ck_c, "cutlass_int8_dequant_rank1_residual_strided")
+                and (col_offset * out.element_size()) % 16 == 0):
             return bool(ck_c.cutlass_int8_dequant_rank1_residual_strided(
-                _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(cr_2d), _dlpack(w_scale),
+                _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(cr_2d), _dlpack(ws_arg),
                 _dlpack(bias_arg), _dlpack(rscale_arg), _dlpack(residual), _dlpack(out),
                 col_offset, dtype_code, stream_ptr,
             ))
         return False
     if col_offset == 0 and out.shape[1] == n:
         return bool(ck_c.cutlass_int8_dequant_rank1(
-            _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(cr_2d), _dlpack(w_scale),
+            _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(cr_2d), _dlpack(ws_arg),
             _dlpack(bias_arg), _dlpack(out), dtype_code, stream_ptr,
         ))
-    if hasattr(ck_c, "cutlass_int8_dequant_rank1_strided"):
+    if (hasattr(ck_c, "cutlass_int8_dequant_rank1_strided")
+            and out.is_contiguous() and (out.data_ptr() & 15) == 0
+            and (col_offset * out.element_size()) % 16 == 0):
         return bool(ck_c.cutlass_int8_dequant_rank1_strided(
-            _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(cr_2d), _dlpack(w_scale),
+            _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(cr_2d), _dlpack(ws_arg),
             _dlpack(bias_arg), _dlpack(out), col_offset, dtype_code, stream_ptr,
         ))
     return False
@@ -202,13 +230,21 @@ def _cache():
     return directory
 
 
+def _preferred_cuda_major() -> int:
+    ver = getattr(torch.version, "cuda", None)
+    if ver:
+        try:
+            return int(ver.split(".")[0])
+        except (ValueError, IndexError):
+            pass
+    return 13
+
+
 def _cuda_lib_dirs() -> list[Path]:
     site = Path(torch.__file__).resolve().parent.parent
-    candidates = [
-        site / "nvidia" / "cu13" / "lib",
-        site / "nvidia" / "cuda_runtime" / "lib",
-        site / "nvidia" / "cuda_nvrtc" / "lib",
-    ]
+    cu13 = [site / "nvidia" / "cu13" / "lib"]
+    cu12 = [site / "nvidia" / "cuda_runtime" / "lib", site / "nvidia" / "cuda_nvrtc" / "lib"]
+    candidates = (cu12 + cu13) if _preferred_cuda_major() == 12 else (cu13 + cu12)
     for env_var in ("CUDA_HOME", "CUDA_PATH"):
         val = os.environ.get(env_var)
         if val:
@@ -226,11 +262,9 @@ def _cuda_lib_dirs() -> list[Path]:
 
 def _cuda_include_dirs() -> list[Path]:
     site = Path(torch.__file__).resolve().parent.parent
-    candidates = [
-        site / "nvidia" / "cu13" / "include",
-        site / "nvidia" / "cuda_runtime" / "include",
-        site / "nvidia" / "cuda_nvrtc" / "include",
-    ]
+    cu13 = [site / "nvidia" / "cu13" / "include"]
+    cu12 = [site / "nvidia" / "cuda_runtime" / "include", site / "nvidia" / "cuda_nvrtc" / "include"]
+    candidates = (cu12 + cu13) if _preferred_cuda_major() == 12 else (cu13 + cu12)
     triton = importlib.util.find_spec("triton")
     if triton is not None and triton.origin:
         candidates.append(Path(triton.origin).parent / "backends" / "nvidia" / "include")
@@ -248,6 +282,12 @@ def _cuda_include_dirs() -> list[Path]:
     return out
 
 
+def _cuda_sonames(base: str) -> tuple[str, ...]:
+    if _preferred_cuda_major() == 12:
+        return (f"{base}.so.12", f"{base}.so.13", f"{base}.so")
+    return (f"{base}.so.13", f"{base}.so.12", f"{base}.so")
+
+
 def _find_cuda_lib(sonames: tuple[str, ...]) -> Path:
     for d in _cuda_lib_dirs():
         for name in sonames:
@@ -260,24 +300,72 @@ def _find_cuda_lib(sonames: tuple[str, ...]) -> Path:
     )
 
 
-def _ptxas() -> Path:
-    triton = importlib.util.find_spec("triton")
-    if triton is not None and triton.origin:
-        p = Path(triton.origin).parent / "backends" / "nvidia" / "bin" / "ptxas"
-        if p.is_file():
-            return p
+def _ptxas_candidates() -> list[Path]:
+    candidates: list[Path] = []
     for env_var in ("CUDA_HOME", "CUDA_PATH"):
         val = os.environ.get(env_var)
         if val:
             p = Path(val) / "bin" / "ptxas"
             if p.is_file():
-                return p
+                candidates.append(p)
+    default_sys = Path("/usr/local/cuda/bin/ptxas")
+    if default_sys.is_file():
+        candidates.append(default_sys)
     found = shutil.which("ptxas")
     if found:
-        return Path(found)
-    raise FileNotFoundError(
-        "Could not locate ptxas (checked Triton bundled binary, CUDA_HOME/bin, and PATH)."
-    )
+        candidates.append(Path(found))
+    triton = importlib.util.find_spec("triton")
+    if triton is not None and triton.origin:
+        p = Path(triton.origin).parent / "backends" / "nvidia" / "bin" / "ptxas"
+        if p.is_file():
+            candidates.append(p)
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for p in candidates:
+        rp = p.resolve()
+        if rp not in seen:
+            seen.add(rp)
+            out.append(p)
+    return out
+
+
+def _ptxas_release(assembler: Path) -> tuple[int, int, str]:
+    version = subprocess.check_output([str(assembler), "--version"], text=True)
+    m = re.search(r"release\s+(\d+)\.(\d+)", version)
+    if m:
+        return int(m.group(1)), int(m.group(2)), version
+    return 0, 0, version
+
+
+def _ptxas(nvrtc_major: int = 0, nvrtc_minor: int = 0) -> tuple[Path, str]:
+    cands = _ptxas_candidates()
+    if not cands:
+        raise FileNotFoundError(
+            "Could not locate ptxas (checked CUDA_HOME/bin, /usr/local/cuda/bin, PATH, and Triton)."
+        )
+    parsed = [(p, *_ptxas_release(p)) for p in cands]
+    if nvrtc_major > 0:
+        for p, maj, min_, ver in parsed:
+            if (maj, min_) >= (nvrtc_major, nvrtc_minor):
+                return p, ver
+    # Prefer highest available assembler version as fallback.
+    parsed.sort(key=lambda item: (item[1], item[2]), reverse=True)
+    return parsed[0][0], parsed[0][3]
+
+
+@lru_cache(maxsize=1)
+def is_runtime_available() -> bool:
+    """Return True when the Linux NVRTC/ptxas/g++ JIT toolchain is available."""
+    if sys.platform != "linux" or shutil.which("g++") is None:
+        return False
+    try:
+        _find_cuda_lib(_cuda_sonames("libcudart"))
+        _find_cuda_lib(_cuda_sonames("libnvrtc"))
+        if not _ptxas_candidates():
+            return False
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _key(source, *settings):
@@ -310,7 +398,7 @@ def _extension():
         raise FileNotFoundError("g++ not found on PATH; install g++ to compile the FITQ CUDA runtime wrapper.")
     source = _SOURCE / "fitq_rt_ext.cpp"
     torch_home = Path(torch.__file__).resolve().parent
-    cudart = _find_cuda_lib(("libcudart.so.13", "libcudart.so.12", "libcudart.so"))
+    cudart = _find_cuda_lib(_cuda_sonames("libcudart"))
     inc_flags = [f"-I{d}" for d in _cuda_include_dirs()]
     flags = [
         "-std=c++20", "-O3", "-shared", "-fPIC", "-fvisibility=hidden",
@@ -332,7 +420,7 @@ def _extension():
 
 
 def _nvrtc():
-    nvrtc_path = _find_cuda_lib(("libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.so"))
+    nvrtc_path = _find_cuda_lib(_cuda_sonames("libnvrtc"))
     lib = ct.CDLL(str(nvrtc_path))
     ptr, string, size = ct.c_void_p, ct.c_char_p, ct.c_size_t
     signatures = {
@@ -386,20 +474,19 @@ def build_cubin(source_name="fitq_kernels.cu", *, arch=86) -> Path:
     source = source_path.read_bytes()
     options = (f"--gpu-architecture=compute_{arch}".encode(), b"--std=c++17", b"--fmad=false",
                b"--prec-div=true", b"--ftz=false")
-    assembler = _ptxas()
-    assembler_version = subprocess.check_output([str(assembler), "--version"], text=True)
-    # The bundled CUDA 12.9 assembler accepts PTX 8.8. The SM86 source
-    # uses only instructions available by PTX 8.8, including on NVRTC 13.
-    ptx_version = b"8.8" if "release 12.9," in assembler_version else None
     nvrtc = _nvrtc()
     major, minor = ct.c_int(), ct.c_int()
     _check_nvrtc(nvrtc, nvrtc.nvrtcVersion(ct.byref(major), ct.byref(minor)))
+    assembler, assembler_version = _ptxas(major.value, minor.value)
+    # When falling back to CUDA 12.9's bundled ptxas with NVRTC 13, clamp PTX 9.x
+    # header to 8.8 (our SM86 kernels only emit instructions present by PTX 8.8).
+    ptx_version = b"8.8" if "release 12.9," in assembler_version else None
     key = _key(source, major.value, minor.value, assembler_version, *options, ptx_version)
     target = _cache() / f"{source_path.stem}-sm{arch}-{key}.cubin"
     if not target.is_file():
         ptx = _nvrtc_ptx(nvrtc, source, options, source_path.name)
         if ptx_version:
-            ptx = re.sub(rb"(?m)^\.version 9\.0$", b".version " + ptx_version, ptx)
+            ptx = re.sub(rb"(?m)^\.version 9\.\d+$", b".version " + ptx_version, ptx)
         _build_cached(target, [str(assembler), f"-arch=sm_{arch}", "kernels.ptx"],
                       {"kernels.ptx": ptx})
     return target

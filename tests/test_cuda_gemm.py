@@ -161,3 +161,42 @@ class CudaGemm(unittest.TestCase):
                     if residual is not None:
                         ref = (residual.double() + ref.double() * res_scale).float().to(dtype)
                     torch.testing.assert_close(actual.cpu(), ref, atol=0, rtol=0)
+
+    def test_gemm_wide_tails_and_pipeline(self):
+        gen = torch.Generator().manual_seed(911)
+        rng = np.random.default_rng(912)
+        cases = (
+            (257, 272, 64, torch.bfloat16),    # wide M/N tails + 1-stage K
+            (256, 256, 128, torch.bfloat16),   # 2-stage K
+            (256, 256, 192, torch.bfloat16),   # 3-stage K
+            (256, 256, 256, torch.bfloat16),   # 4-stage K
+            (256, 256, 320, torch.bfloat16),   # 5-stage K
+            (1153, 528, 128, torch.bfloat16),  # partial final M group
+        )
+        for code in ("t4", "t5", "t6"):
+            spec = CODE_SPECS[code]
+            for m, n, k, dtype in cases:
+                with self.subTest(code=code, m=m, n=n, k=k):
+                    words = rng.integers(0, 2**32, (n // 16, k // 16, spec.W), dtype=np.uint32)
+                    q = np.empty((n, k), dtype=np.uint8)
+                    for i in range(n // 16):
+                        for j in range(k // 16):
+                            q[16*i:16*(i+1), 16*j:16*(j+1)] = decode_tile(code, words[i, j])
+                    bias = torch.randn(n, generator=gen).to(dtype)
+                    residual = torch.randn(m, n, generator=gen).to(dtype)
+                    eff = torch.rand(n, generator=gen).half().float() * spec.default_unit
+                    x = torch.randn(m, k, generator=gen).to(dtype)
+                    gpu_words = torch.from_numpy(words.reshape(n // 16, -1)).cuda()
+                    a, scales, sums = fwht_quant_i8(x.cuda(), None, 1, 0)
+                    actual = gemm_sm86(
+                        code, a, gpu_words, scales, sums, eff.cuda(),
+                        out_dtype=dtype, bias=bias.cuda(), residual=residual.cuda(),
+                        res_scale=0.375, sign_out=None, rot_out=1,
+                    )
+                    a_cpu = a.cpu()
+                    sums_cpu = a_cpu.sum(dim=1, dtype=torch.int32)
+                    acc = (a_cpu.double() @ torch.from_numpy(q).double().T).float()
+                    ref = (acc - spec.centre * sums_cpu.float()[:, None]) * scales.cpu()[:, None] * eff
+                    ref = (ref + bias.float()).to(dtype)
+                    ref = (residual.double() + ref.double() * 0.375).float().to(dtype)
+                    torch.testing.assert_close(actual.cpu(), ref, atol=0, rtol=0)
