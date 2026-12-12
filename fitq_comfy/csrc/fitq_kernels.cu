@@ -135,8 +135,9 @@ extern "C" __global__ void fitq_dequant_tiles_u8(
 
 template<int Code, bool Centered = false>
 __device__ void dequant_s8_c4(const uint32_t* streams, uint32_t* output, int cols) {
-    // 256 threads decode 4 adjacent K-tiles (64 cols x 16 rows), then emit 64B coalesced row stores.
-    __shared__ uint32_t smem[16][17];
+    // 256 threads decode 4 adjacent K-tiles (64 cols x 16 rows = 1024B), then 64 threads emit
+    // 16-byte uint4 coalesced global stores (4x fewer store instructions, 0 SMEM bank conflicts).
+    __shared__ __align__(16) uint32_t smem[16][20];
     int tiles_per_row = cols / 16;
     int group = blockIdx.x;
     int tr = group / (tiles_per_row / 4);
@@ -149,11 +150,14 @@ __device__ void dequant_s8_c4(const uint32_t* streams, uint32_t* output, int col
     word = Centered ? center_s8<Code>(word) : (word ^ 0x80808080u);
     smem[step >> 2][(t_local << 2) + (step & 3)] = word;
     __syncthreads();
-    int r_local = tid >> 4;
-    int c4_local = tid & 15;
-    int row = tr * 16 + r_local;
-    int col4 = tc_base * 4 + c4_local;
-    output[(long long)row * (cols / 4) + col4] = smem[r_local][c4_local];
+    if (tid < 64) {
+        int r_local = tid >> 2;
+        int v4_local = tid & 3;
+        int row = tr * 16 + r_local;
+        int col16 = tc_base + v4_local;
+        reinterpret_cast<uint4*>(output)[(long long)row * (cols / 16) + col16] =
+            reinterpret_cast<const uint4*>(&smem[r_local][v4_local * 4])[0];
+    }
 }
 
 // The launcher advances streams to the first packed tile row of the slice.
@@ -594,6 +598,85 @@ extern "C" __global__ void fitq_bf16_rank1_epilogue_v4(
     out4.x = pack_bf16x2(v0, v1);
     out4.y = pack_bf16x2(v2, v3);
     reinterpret_cast<uint2*>(static_cast<uint16_t*>(out) + (long long)row * N + col_offset)[col4] = out4;
+}
+
+// 16-byte vectorized 8xBF16 post-CUTLASS epilogue (halves load/store txns and CTA count vs v4).
+extern "C" __global__ void fitq_bf16_rank1_epilogue_v8(
+    const void* src, const float* x_scale, const int* sum_a, const float* eff_scale,
+    const void* bias, const void* residual, void* out, int N, int chunk,
+    int col_offset, long long residual_stride, float neg_rem_centre,
+    float res_scale, const float* res_scales, int res_scale_stride) {
+    int row = blockIdx.x;
+    int col8 = blockIdx.y * blockDim.x + threadIdx.x;
+    int col = col8 * 8;
+    if (col >= chunk) return;
+
+    uint4 s8 = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(src) + (long long)row * chunk)[col8];
+    float v[8] = {
+        bf16_bits_to_f32(s8.x & 0xFFFFu), bf16_bits_to_f32(s8.x >> 16),
+        bf16_bits_to_f32(s8.y & 0xFFFFu), bf16_bits_to_f32(s8.y >> 16),
+        bf16_bits_to_f32(s8.z & 0xFFFFu), bf16_bits_to_f32(s8.z >> 16),
+        bf16_bits_to_f32(s8.w & 0xFFFFu), bf16_bits_to_f32(s8.w >> 16),
+    };
+
+    if (neg_rem_centre != 0.0f) {
+        float corr = neg_rem_centre * (float)sum_a[row] * x_scale[row];
+        float4 e0 = reinterpret_cast<const float4*>(eff_scale)[col8 * 2];
+        float4 e1 = reinterpret_cast<const float4*>(eff_scale)[col8 * 2 + 1];
+        v[0] += corr * e0.x; v[1] += corr * e0.y; v[2] += corr * e0.z; v[3] += corr * e0.w;
+        v[4] += corr * e1.x; v[5] += corr * e1.y; v[6] += corr * e1.z; v[7] += corr * e1.w;
+    }
+
+    if (bias) {
+        uint4 b8 = reinterpret_cast<const uint4*>(bias)[col8];
+        v[0] += bf16_bits_to_f32(b8.x & 0xFFFFu); v[1] += bf16_bits_to_f32(b8.x >> 16);
+        v[2] += bf16_bits_to_f32(b8.y & 0xFFFFu); v[3] += bf16_bits_to_f32(b8.y >> 16);
+        v[4] += bf16_bits_to_f32(b8.z & 0xFFFFu); v[5] += bf16_bits_to_f32(b8.z >> 16);
+        v[6] += bf16_bits_to_f32(b8.w & 0xFFFFu); v[7] += bf16_bits_to_f32(b8.w >> 16);
+    }
+
+    if (residual) {
+        uint32_t q0 = pack_bf16x2(v[0], v[1]), q1 = pack_bf16x2(v[2], v[3]);
+        uint32_t q2 = pack_bf16x2(v[4], v[5]), q3 = pack_bf16x2(v[6], v[7]);
+        v[0] = bf16_bits_to_f32(q0 & 0xFFFFu); v[1] = bf16_bits_to_f32(q0 >> 16);
+        v[2] = bf16_bits_to_f32(q1 & 0xFFFFu); v[3] = bf16_bits_to_f32(q1 >> 16);
+        v[4] = bf16_bits_to_f32(q2 & 0xFFFFu); v[5] = bf16_bits_to_f32(q2 >> 16);
+        v[6] = bf16_bits_to_f32(q3 & 0xFFFFu); v[7] = bf16_bits_to_f32(q3 >> 16);
+
+        uint4 r8 = reinterpret_cast<const uint4*>(
+            static_cast<const uint16_t*>(residual) + (long long)row * residual_stride)[col8];
+        float rs[8];
+        if (res_scales) {
+            if (res_scale_stride) {
+                float4 sc0 = reinterpret_cast<const float4*>(res_scales)[col8 * 2];
+                float4 sc1 = reinterpret_cast<const float4*>(res_scales)[col8 * 2 + 1];
+                rs[0] = sc0.x; rs[1] = sc0.y; rs[2] = sc0.z; rs[3] = sc0.w;
+                rs[4] = sc1.x; rs[5] = sc1.y; rs[6] = sc1.z; rs[7] = sc1.w;
+            } else {
+                float sc = res_scales[0];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) rs[i] = sc;
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) rs[i] = res_scale;
+        }
+        v[0] = fmaf(rs[0], v[0], bf16_bits_to_f32(r8.x & 0xFFFFu));
+        v[1] = fmaf(rs[1], v[1], bf16_bits_to_f32(r8.x >> 16));
+        v[2] = fmaf(rs[2], v[2], bf16_bits_to_f32(r8.y & 0xFFFFu));
+        v[3] = fmaf(rs[3], v[3], bf16_bits_to_f32(r8.y >> 16));
+        v[4] = fmaf(rs[4], v[4], bf16_bits_to_f32(r8.z & 0xFFFFu));
+        v[5] = fmaf(rs[5], v[5], bf16_bits_to_f32(r8.z >> 16));
+        v[6] = fmaf(rs[6], v[6], bf16_bits_to_f32(r8.w & 0xFFFFu));
+        v[7] = fmaf(rs[7], v[7], bf16_bits_to_f32(r8.w >> 16));
+    }
+
+    uint4 out8;
+    out8.x = pack_bf16x2(v[0], v[1]);
+    out8.y = pack_bf16x2(v[2], v[3]);
+    out8.z = pack_bf16x2(v[4], v[5]);
+    out8.w = pack_bf16x2(v[6], v[7]);
+    reinterpret_cast<uint4*>(static_cast<uint16_t*>(out) + (long long)row * N + col_offset)[col8] = out8;
 }
 
 template<bool Predicated>

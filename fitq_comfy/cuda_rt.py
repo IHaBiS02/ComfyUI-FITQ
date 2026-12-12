@@ -107,6 +107,45 @@ def cutlass_int8_dequant(a, b, x_scale, w_scale, out, *, bias=None, residual=Non
     ))
 
 
+def has_cutlass_int8_rank1(device) -> bool:
+    ck_c = _cutlass_c()
+    return (ck_c is not None and hasattr(ck_c, "cutlass_int8_dequant_rank1")
+            and device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8)
+
+
+def cutlass_int8_dequant_rank1(a, b, x_scale, c_row, w_scale, out, *, bias=None, col_offset=0) -> bool:
+    """Run comfy_kitchen SM80+ CUTLASS INT8 GEMM with fused rank-1 row correction + bias."""
+    ck_c = _cutlass_c()
+    if ck_c is None or not hasattr(ck_c, "cutlass_int8_dequant_rank1"):
+        return False
+    m, k = a.shape
+    n = b.shape[0]
+    if k % 16 or n % 16:
+        return False
+    dtype_code = _DTYPE.get(out.dtype)
+    if dtype_code is None:
+        return False
+    device = a.device
+    stream_ptr = torch.cuda.current_stream(device).cuda_stream
+    if bias is None:
+        bias_arg = _empty_cuda(device, out.dtype)
+    else:
+        bias_arg = bias if (bias.dtype == out.dtype and bias.is_contiguous()) else bias.to(out.dtype).contiguous()
+    xs_2d = x_scale.reshape(m, 1)
+    cr_2d = c_row.reshape(m, 1)
+    if col_offset == 0 and out.shape[1] == n:
+        return bool(ck_c.cutlass_int8_dequant_rank1(
+            _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(cr_2d), _dlpack(w_scale),
+            _dlpack(bias_arg), _dlpack(out), dtype_code, stream_ptr,
+        ))
+    if hasattr(ck_c, "cutlass_int8_dequant_rank1_strided"):
+        return bool(ck_c.cutlass_int8_dequant_rank1_strided(
+            _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(cr_2d), _dlpack(w_scale),
+            _dlpack(bias_arg), _dlpack(out), col_offset, dtype_code, stream_ptr,
+        ))
+    return False
+
+
 def _cache():
     directory = Path(os.environ.get("FITQ_CACHE_DIR", _CHECKOUT / ".cache" / "comfyui-fitq")).expanduser().resolve()
     directory.mkdir(parents=True, exist_ok=True)

@@ -25,6 +25,32 @@ _CENTERED_SPEC = {
 }
 _ACT_CACHE = None
 _ACT_CACHE_TOKEN = 0
+_HALF_SCALE_CACHE: "weakref.WeakKeyDictionary[torch.Tensor, tuple[int, torch.Tensor]]" = weakref.WeakKeyDictionary()
+_DECODE_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def _scaled_eff_scale(eff_scale: torch.Tensor, scale_mult: float) -> torch.Tensor:
+    if scale_mult == 1.0:
+        return eff_scale
+    ver = eff_scale._version
+    cached = _HALF_SCALE_CACHE.get(eff_scale)
+    if cached is not None and cached[0] == ver and cached[1].device == eff_scale.device:
+        return cached[1]
+    scaled = eff_scale * scale_mult
+    try:
+        _HALF_SCALE_CACHE[eff_scale] = (ver, scaled)
+    except TypeError:
+        pass
+    return scaled
+
+
+def _decode_stream(device: torch.device) -> torch.cuda.Stream:
+    idx = device.index
+    stream = _DECODE_STREAMS.get(idx)
+    if stream is None:
+        stream = torch.cuda.Stream(device=device)
+        _DECODE_STREAMS[idx] = stream
+    return stream
 
 
 def _clear_act_cache():
@@ -140,7 +166,7 @@ def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
             return None
         if residual is not None and (residual.dtype != torch.bfloat16 or residual.stride(0) % 4 or (residual.data_ptr() & 7)):
             return None
-    ws_full = eff_scale * scale_mult if scale_mult != 1.0 else eff_scale
+    ws_full = _scaled_eff_scale(eff_scale, scale_mult)
     w_cap = _CUTLASS_W_BYTES if _CHUNK_BYTES == _DEFAULT_CHUNK_BYTES else _CHUNK_BYTES
     # When K >= 16384 and weights exceed a single chunk, cuBLASLt split-K beats multi-chunk CUTLASS+copy.
     if k >= 16384 and n * k > w_cap:
@@ -153,6 +179,21 @@ def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
         n_chunks = (n + max_chunk - 1) // max_chunk
         chunk_size = min(n, (((n + n_chunks - 1) // n_chunks + 63) // 64) * 64)
     out = torch.empty((m, n), device=a.device, dtype=work_dtype)
+
+    # Fused 1-kernel CUTLASS EVT rank-1 path when comfy-kitchen exposes cutlass_int8_dequant_rank1
+    can_rank1_cutlass = (
+        rem_centre != 0.0 and not rotated and residual is None
+        and cuda_rt.has_cutlass_int8_rank1(a.device)
+    )
+    c_row = sum_a.float().mul_(-rem_centre).mul_(x_scale) if can_rank1_cutlass else None
+    if can_rank1_cutlass and chunk_size == n:
+        w_s8 = cuda_rt.dequant_s8_centered(spec, streams, n, k, 0, n)
+        ok = cuda_rt.cutlass_int8_dequant_rank1(
+            a, w_s8, x_scale, c_row, ws_full, out, bias=bias,
+        )
+        del w_s8
+        if ok:
+            return out
 
     if rem_centre == 0.0 and chunk_size == n and not rotated:
         w_s8 = cuda_rt.dequant_s8_centered(spec, streams, n, k, 0, n)
@@ -180,44 +221,91 @@ def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
         del w_s8
         return out if ok else None
 
-    for start in range(0, n, chunk_size):
-        stop = min(start + chunk_size, n)
-        chunk = stop - start
-        w_s8 = cuda_rt.dequant_s8_centered(spec, streams, n, k, start, chunk)
-        in_place = (start == 0 and stop == n)
-        tmp = out if in_place else torch.empty((m, chunk), device=a.device, dtype=work_dtype)
-        # For rem_centre == 0, fuse bias directly in CUTLASS; for rem_centre != 0, bf16_rank1_epilogue fuses it.
-        cutlass_bias = None if (rotated or rem_centre != 0.0 or bias is None) else bias[start:stop]
-        ok = cuda_rt.cutlass_int8_dequant(a, w_s8, x_scale, ws_full[start:stop], tmp, bias=cutlass_bias)
-        del w_s8
-        if not ok:
+    ranges = [(s, min(s + chunk_size, n)) for s in range(0, n, chunk_size)]
+    use_async_decode = len(ranges) > 1 and not torch.cuda.is_current_stream_capturing()
+    if use_async_decode:
+        compute_stream = torch.cuda.current_stream(a.device)
+        dec_stream = _decode_stream(a.device)
+        ev_input = torch.cuda.Event()
+        ev_input.record(compute_stream)
+        dec_stream.wait_event(ev_input)
+
+        def _launch_decode(start_i, stop_i):
+            with torch.cuda.stream(dec_stream):
+                buf = cuda_rt.dequant_s8_centered(spec, streams, n, k, start_i, stop_i - start_i)
+                ev = torch.cuda.Event()
+                ev.record(dec_stream)
+            return buf, ev
+
+        next_buf, next_ev = _launch_decode(*ranges[0])
+    else:
+        next_buf = next_ev = None
+
+    def _drain_pending():
+        nonlocal next_buf, next_ev
+        if use_async_decode and next_ev is not None:
+            compute_stream.wait_event(next_ev)
+            next_buf.record_stream(compute_stream)
+            next_buf = None
+            next_ev = None
+
+    try:
+        for idx, (start, stop) in enumerate(ranges):
+            chunk = stop - start
+            if use_async_decode:
+                w_s8, w_ev = next_buf, next_ev
+                next_buf = next_ev = None
+                compute_stream.wait_event(w_ev)
+                w_s8.record_stream(compute_stream)
+                if idx + 1 < len(ranges):
+                    next_buf, next_ev = _launch_decode(*ranges[idx + 1])
+            else:
+                w_s8 = cuda_rt.dequant_s8_centered(spec, streams, n, k, start, chunk)
+            in_place = (start == 0 and stop == n)
+            if can_rank1_cutlass:
+                ok = cuda_rt.cutlass_int8_dequant_rank1(
+                    a, w_s8, x_scale, c_row, ws_full[start:stop], out,
+                    bias=None if bias is None else bias[start:stop], col_offset=start,
+                )
+                del w_s8
+                if ok:
+                    continue
+                return None
+            tmp = out if in_place else torch.empty((m, chunk), device=a.device, dtype=work_dtype)
+            # For rem_centre == 0, fuse bias directly in CUTLASS; for rem_centre != 0, bf16_rank1_epilogue fuses it.
+            cutlass_bias = None if (rotated or rem_centre != 0.0 or bias is None) else bias[start:stop]
+            ok = cuda_rt.cutlass_int8_dequant(a, w_s8, x_scale, ws_full[start:stop], tmp, bias=cutlass_bias)
+            del w_s8
+            if not ok:
+                if not in_place:
+                    del tmp
+                return None
+            chunk_scale = res_scale
+            if not rotated and isinstance(res_scale, torch.Tensor) and res_scale.numel() != 1:
+                chunk_scale = res_scale[start:stop]
+            if rem_centre != 0.0:
+                cuda_rt.bf16_rank1_epilogue(
+                    tmp, x_scale, sum_a, ws_full[start:stop], rem_centre, out,
+                    col_offset=start, bias=None if bias is None else bias[start:stop],
+                    residual=residual, res_scale=chunk_scale,
+                )
+            elif not rotated and residual is not None:
+                if out_dtype == torch.bfloat16 and (residual.stride(0) % 4 == 0) and ((residual.data_ptr() & 7) == 0):
+                    cuda_rt.bf16_rank1_epilogue(
+                        tmp, x_scale, sum_a, ws_full[start:stop], 0.0, out,
+                        col_offset=start, bias=None, residual=residual, res_scale=chunk_scale,
+                    )
+                else:
+                    scale_t = chunk_scale
+                    if not isinstance(scale_t, torch.Tensor):
+                        scale_t = tmp.new_tensor(scale_t, dtype=torch.float32)
+                    out[:, start:stop] = torch.addcmul(residual[:, start:stop], tmp, scale_t)
+            elif not in_place:
+                out[:, start:stop].copy_(tmp)
             if not in_place:
                 del tmp
-            return None
-        chunk_scale = res_scale
-        if not rotated and isinstance(res_scale, torch.Tensor) and res_scale.numel() != 1:
-            chunk_scale = res_scale[start:stop]
-        if rem_centre != 0.0:
-            cuda_rt.bf16_rank1_epilogue(
-                tmp, x_scale, sum_a, ws_full[start:stop], rem_centre, out,
-                col_offset=start, bias=None if bias is None else bias[start:stop],
-                residual=residual, res_scale=chunk_scale,
-            )
-        elif not rotated and residual is not None:
-            if out_dtype == torch.bfloat16 and (residual.stride(0) % 4 == 0) and ((residual.data_ptr() & 7) == 0):
-                cuda_rt.bf16_rank1_epilogue(
-                    tmp, x_scale, sum_a, ws_full[start:stop], 0.0, out,
-                    col_offset=start, bias=None, residual=residual, res_scale=chunk_scale,
-                )
-            else:
-                scale_t = chunk_scale
-                if not isinstance(scale_t, torch.Tensor):
-                    scale_t = tmp.new_tensor(scale_t, dtype=torch.float32)
-                out[:, start:stop] = torch.addcmul(residual[:, start:stop], tmp, scale_t)
-        elif not in_place:
-            out[:, start:stop].copy_(tmp)
-        if not in_place:
-            del tmp
+    finally:
+        _drain_pending()
 
     if rotated:
         return cuda_rt.inv_hadamard(out, sign_out, rot_out, out_dtype=out_dtype,

@@ -166,6 +166,16 @@ public:
         void* params[] = {&src, &xscale, &sum, &effscale, &bias, &residual, &out,
                           &n, &chunk, &offset, &residual_stride, &neg_rem_centre,
                           &res_scale, &res_scales, &res_scale_stride};
+        bool vec8 = (chunk % 8 == 0 && offset % 8 == 0 && n % 8 == 0
+                     && (src % 16 == 0) && (out % 16 == 0) && (effscale % 16 == 0)
+                     && (bias == 0 || bias % 16 == 0)
+                     && (residual == 0 || (residual % 16 == 0 && residual_stride % 8 == 0))
+                     && (res_scales == 0 || res_scale_stride == 0 || res_scales % 16 == 0));
+        if (vec8) {
+            unsigned col_blocks = (unsigned(chunk / 8) + 255) / 256;
+            launch("fitq_bf16_rank1_epilogue_v8", device, {unsigned(m), col_blocks, 1}, {256, 1, 1}, 0, params);
+            return;
+        }
         unsigned col_blocks = (unsigned(chunk / 4) + 255) / 256;
         launch("fitq_bf16_rank1_epilogue_v4", device, {unsigned(m), col_blocks, 1}, {256, 1, 1}, 0, params);
     }
