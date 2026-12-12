@@ -118,9 +118,58 @@ def _find_libx264_ffmpeg() -> str:
     raise RuntimeError("Neither system ffmpeg nor imageio-ffmpeg is available for MP4 export")
 
 
+def _encode_mp4_pyav(frames_u8: np.ndarray, out_mp4: Path, *, fps: int = 24, audio_wav: Path | None = None) -> None:
+    """Fallback H.264 (+ optional AAC) MP4 muxer via PyAV (ships with ComfyUI)."""
+    import av
+
+    t, h, w, _ = frames_u8.shape
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    ain = av.open(str(audio_wav), mode="r") if (audio_wav is not None and audio_wav.is_file()) else None
+    try:
+        with av.open(str(out_mp4), mode="w") as container:
+            vstream = container.add_stream("libx264", rate=fps)
+            vstream.width = w
+            vstream.height = h
+            vstream.pix_fmt = "yuv420p"
+            vstream.options = {"crf": "18", "preset": "medium"}
+
+            astream = None
+            in_a = None
+            resampler = None
+            if ain is not None and len(ain.streams.audio) > 0:
+                in_a = ain.streams.audio[0]
+                layout_name = "mono" if in_a.channels == 1 else "stereo"
+                astream = container.add_stream("aac", rate=in_a.rate, layout=layout_name)
+                astream.bit_rate = 192000
+                resampler = av.AudioResampler(format="fltp", layout=layout_name, rate=in_a.rate)
+
+            for i in range(t):
+                vf = av.VideoFrame.from_ndarray(frames_u8[i], format="rgb24")
+                for pkt in vstream.encode(vf):
+                    container.mux(pkt)
+            for pkt in vstream.encode():
+                container.mux(pkt)
+
+            if astream is not None and in_a is not None and resampler is not None:
+                for frame in ain.decode(in_a):
+                    for rf in resampler.resample(frame):
+                        rf.pts = None
+                        for pkt in astream.encode(rf):
+                            container.mux(pkt)
+                for pkt in astream.encode():
+                    container.mux(pkt)
+    finally:
+        if ain is not None:
+            ain.close()
+
+
 def _encode_mp4(frames_u8: np.ndarray, out_mp4: Path, *, fps: int = 24, audio_wav: Path | None = None) -> None:
     """Encode [T, H, W, 3] uint8 frames (+ optional WAV audio) to H.264 MP4."""
-    ffmpeg = _find_libx264_ffmpeg()
+    try:
+        ffmpeg = _find_libx264_ffmpeg()
+    except RuntimeError:
+        _encode_mp4_pyav(frames_u8, out_mp4, fps=fps, audio_wav=audio_wav)
+        return
 
     t, h, w, c = frames_u8.shape
     assert c == 3, f"Expected RGB frames, got {frames_u8.shape}"
