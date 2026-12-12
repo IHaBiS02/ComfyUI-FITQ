@@ -38,8 +38,9 @@
 #   EVAL_VID_W=768                          # Sample video width for H3-Video eval
 #   EVAL_VID_H=512                          # Sample video height for H3-Video eval
 #   EVAL_VID_FRAMES=73                      # Sample video frames (17k+5 grid at 24fps; 73 ~= 3.0s)
-#   EVAL_VID_STEPS=20                       # Sample steps for H3-Video base model eval
-#   EVAL_VID_CFG=4.0                        # Sample CFG for H3-Video base model eval
+#   EVAL_VID_STEPS=20                       # Official MiniMax-H3 base video steps
+#   EVAL_VID_CFG=1.0                        # Official MiniMax-H3 BasicGuider (no-CFG)
+#   EVAL_VID_SAMPLER=res_multistep          # Official MiniMax-H3 video sampler
 #   HF_REPO_VIDEO=""                        # Default: "<hf_user>/MiniMax-H3-FITQ"
 #   HF_REPO_IMAGE=""                        # Default: "<hf_user>/MiniMax-H3-Image-FITQ"
 #   CLEANUP_SRC=0                           # 1 = delete 40GB BF16 source after each model finishes
@@ -74,7 +75,8 @@ EVAL_VID_W="${EVAL_VID_W:-768}"
 EVAL_VID_H="${EVAL_VID_H:-512}"
 EVAL_VID_FRAMES="${EVAL_VID_FRAMES:-73}"
 EVAL_VID_STEPS="${EVAL_VID_STEPS:-20}"
-EVAL_VID_CFG="${EVAL_VID_CFG:-4.0}"
+EVAL_VID_CFG="${EVAL_VID_CFG:-1.0}"
+EVAL_VID_SAMPLER="${EVAL_VID_SAMPLER:-res_multistep}"
 HF_REPO_VIDEO="${HF_REPO_VIDEO:-}"
 HF_REPO_IMAGE="${HF_REPO_IMAGE:-}"
 CLEANUP_SRC="${CLEANUP_SRC:-0}"
@@ -143,10 +145,23 @@ else
     git -C "${FITQ_DIR}" pull --ff-only || true
 fi
 
-"${PYTHON_BIN}" -m pip install -q -r "${COMFY_DIR}/requirements.txt"
+# Install ComfyUI requirements without overwriting the container's preinstalled CUDA PyTorch wheel.
+grep -Ev '^(torch|torchvision|torchaudio)([[:space:]=<>!~]|$)' "${COMFY_DIR}/requirements.txt" > "${WORK_DIR}/comfy_reqs_notorch.txt"
+"${PYTHON_BIN}" -m pip install -q -r "${WORK_DIR}/comfy_reqs_notorch.txt"
 if [[ -f "${FITQ_DIR}/requirements.txt" ]]; then
-    "${PYTHON_BIN}" -m pip install -q -r "${FITQ_DIR}/requirements.txt"
+    grep -Ev '^(torch|torchvision|torchaudio)([[:space:]=<>!~]|$)' "${FITQ_DIR}/requirements.txt" > "${WORK_DIR}/fitq_reqs_notorch.txt"
+    "${PYTHON_BIN}" -m pip install -q -r "${WORK_DIR}/fitq_reqs_notorch.txt"
 fi
+
+if ! command -v g++ >/dev/null 2>&1; then
+    echo "WARNING: g++ not found on PATH; FITQ CUDA JIT requires g++." >&2
+fi
+"${PYTHON_BIN}" - "${FITQ_DIR}" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from fitq_comfy import cuda_rt
+print("FITQ CUDA JIT runtime available:", cuda_rt.is_runtime_available())
+PY
 
 echo "=== [3/5] Downloading shared MiniMax-H3 Qwen3-VL 32B text encoder ==="
 TE_DIR="${COMFY_DIR}/models/text_encoders"
@@ -265,9 +280,9 @@ run_sample_eval() {
     fi
     local extra=()
     if [[ "${kind}" == "image" ]]; then
-        extra+=(--vae "${IMG_VAE_LOCAL}" --width "${EVAL_IMG_RES}" --height "${EVAL_IMG_RES}" --steps "${EVAL_IMG_STEPS}" --cfg "${EVAL_IMG_CFG}")
+        extra+=(--vae "${IMG_VAE_LOCAL}" --width "${EVAL_IMG_RES}" --height "${EVAL_IMG_RES}" --steps "${EVAL_IMG_STEPS}" --cfg "${EVAL_IMG_CFG}" --sampler euler)
     else
-        extra+=(--vae "${VID_VAE_LOCAL}" --audio-vae "${AUD_VAE_LOCAL}" --width "${EVAL_VID_W}" --height "${EVAL_VID_H}" --frames "${EVAL_VID_FRAMES}" --steps "${EVAL_VID_STEPS}" --cfg "${EVAL_VID_CFG}")
+        extra+=(--vae "${VID_VAE_LOCAL}" --audio-vae "${AUD_VAE_LOCAL}" --width "${EVAL_VID_W}" --height "${EVAL_VID_H}" --frames "${EVAL_VID_FRAMES}" --steps "${EVAL_VID_STEPS}" --cfg "${EVAL_VID_CFG}" --sampler "${EVAL_VID_SAMPLER}")
     fi
     if [[ "${is_ref}" == "1" ]]; then
         extra+=(--save-ref-frames)
@@ -311,19 +326,28 @@ upload_and_maybe_cleanup() {
     fname="$(basename "${local_file}")"
     echo ">>> Uploading ${fname} -> https://huggingface.co/${repo_id}"
     "${PYTHON_BIN}" - "${local_file}" "${repo_id}" "${fname}" <<'PY'
-import sys
+import sys, time
 from huggingface_hub import HfApi
 local_file, repo_id, fname = sys.argv[1], sys.argv[2], sys.argv[3]
 api = HfApi()
 api.create_repo(repo_id=repo_id, repo_type="model", exist_ok=True)
-api.upload_file(
-    path_or_fileobj=local_file,
-    path_in_repo=fname,
-    repo_id=repo_id,
-    repo_type="model",
-    commit_message=f"Upload {fname}",
-)
-print("Uploaded:", f"{repo_id}/{fname}")
+for attempt in range(1, 4):
+    try:
+        api.upload_file(
+            path_or_fileobj=local_file,
+            path_in_repo=fname,
+            repo_id=repo_id,
+            repo_type="model",
+            commit_message=f"Upload {fname}",
+        )
+        print("Uploaded:", f"{repo_id}/{fname}")
+        break
+    except Exception as exc:
+        if attempt == 3:
+            raise
+        wait_s = 10 * attempt
+        print(f"Upload attempt {attempt} failed ({exc}); retrying in {wait_s}s...", flush=True)
+        time.sleep(wait_s)
 PY
     if [[ "${CLEANUP_OUT}" == "1" ]]; then
         echo ">>> CLEANUP_OUT=1: removing uploaded local file ${local_file}"
@@ -334,6 +358,14 @@ PY
 UPLOAD_PID=""
 UPLOAD_LABEL=""
 UPLOAD_LOG="${WORK_DIR}/upload_bg.log"
+
+cleanup_on_exit() {
+    if [[ -n "${UPLOAD_PID}" ]] && kill -0 "${UPLOAD_PID}" 2>/dev/null; then
+        echo ">>> Cleaning up in-flight background upload pid=${UPLOAD_PID}..." >&2
+        kill "${UPLOAD_PID}" 2>/dev/null || true
+    fi
+}
+trap cleanup_on_exit INT TERM
 
 wait_pending_upload() {
     if [[ -n "${UPLOAD_PID}" ]]; then
@@ -535,12 +567,17 @@ for M in ${MODELS}; do
     fi
 
     if [[ "${CLEANUP_SRC}" == "1" ]]; then
-        echo ">>> [${M}] Cleaning up BF16 source symlink & HF cache blob to reclaim disk space..."
+        echo ">>> [${M}] Cleaning up BF16 source symlink, snapshot link, blob & Xet cache..."
+        SNAP_LINK="$(readlink "${SRC_LOCAL}" || true)"
         REAL_SRC="$(readlink -f "${SRC_LOCAL}" || true)"
         rm -f "${SRC_LOCAL}"
+        if [[ -n "${SNAP_LINK}" && -L "${SNAP_LINK}" ]]; then
+            rm -f "${SNAP_LINK}"
+        fi
         if [[ -n "${REAL_SRC}" && -f "${REAL_SRC}" ]]; then
             rm -f "${REAL_SRC}"
         fi
+        rm -rf "${HF_XET_CACHE:?}/"* 2>/dev/null || true
     fi
 done
 

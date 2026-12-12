@@ -314,11 +314,18 @@ def _ptxas_candidates() -> list[Path]:
     found = shutil.which("ptxas")
     if found:
         candidates.append(Path(found))
-    triton = importlib.util.find_spec("triton")
-    if triton is not None and triton.origin:
-        p = Path(triton.origin).parent / "backends" / "nvidia" / "bin" / "ptxas"
+    site = Path(torch.__file__).resolve().parent.parent
+    for rel in ("nvidia/cu13/bin/ptxas", "nvidia/cuda_nvcc/bin/ptxas"):
+        p = site / rel
         if p.is_file():
             candidates.append(p)
+    triton = importlib.util.find_spec("triton")
+    if triton is not None and triton.origin:
+        triton_bin = Path(triton.origin).parent / "backends" / "nvidia" / "bin"
+        for name in ("ptxas-blackwell", "ptxas"):
+            p = triton_bin / name
+            if p.is_file():
+                candidates.append(p)
     seen: set[Path] = set()
     out: list[Path] = []
     for p in candidates:
@@ -361,11 +368,13 @@ def _ptxas(nvrtc_major: int = 0, nvrtc_minor: int = 0) -> tuple[Path, str]:
         for p, maj, min_, ver in parsed:
             if (maj, min_) >= (nvrtc_major, nvrtc_minor):
                 return p, ver
-        # Known PTX 9.0 -> 8.8 compatibility fallback for NVRTC 13.0 + Triton ptxas 12.9.
-        if (nvrtc_major, nvrtc_minor) == (13, 0):
-            for p, maj, min_, ver in parsed:
-                if (maj, min_) >= (12, 9):
-                    return p, ver
+        # Known PTX 9.x -> 8.8/9.0/9.1 compatibility fallback for NVRTC 13.x + ptxas >= 12.9
+        # (our kernels only emit SM80/SM86 instructions present since PTX 8.8; 12.8 remains rejected).
+        if nvrtc_major == 13:
+            compat = [item for item in parsed if (item[1], item[2]) >= (12, 9)]
+            if compat:
+                compat.sort(key=lambda item: (item[1], item[2]), reverse=True)
+                return compat[0][0], compat[0][3]
         found_str = ", ".join(f"{p} ({maj}.{min_})" for p, maj, min_, _ in parsed)
         raise FileNotFoundError(
             f"No ptxas compatible with NVRTC {nvrtc_major}.{nvrtc_minor} found (checked: {found_str})"
@@ -503,9 +512,14 @@ def build_cubin(source_name="fitq_kernels.cu", *, arch=86) -> Path:
     major, minor = ct.c_int(), ct.c_int()
     _check_nvrtc(nvrtc, nvrtc.nvrtcVersion(ct.byref(major), ct.byref(minor)))
     assembler, assembler_version = _ptxas(major.value, minor.value)
-    # When falling back to CUDA 12.9's bundled ptxas with NVRTC 13, clamp PTX 9.x
-    # header to 8.8 (our SM86 kernels only emit instructions present by PTX 8.8).
-    ptx_version = b"8.8" if "release 12.9," in assembler_version else None
+    # When falling back to a slightly older ptxas (>= 12.9) with NVRTC 13.x, clamp PTX 9.x
+    # header to the highest PTX ISA that ptxas release accepts (kernels only use PTX <= 8.8 ops).
+    ptx_version = None
+    m_rel = re.search(r"release\s+(\d+)\.(\d+)", assembler_version)
+    if m_rel and major.value == 13:
+        asm_ver = (int(m_rel.group(1)), int(m_rel.group(2)))
+        if asm_ver < (major.value, minor.value):
+            ptx_version = {(12, 9): b"8.8", (13, 0): b"9.0", (13, 1): b"9.1"}.get(asm_ver)
     key = _key(source, major.value, minor.value, assembler_version, *options, ptx_version)
     target = _cache() / f"{source_path.stem}-sm{arch}-{key}.cubin"
     if not target.is_file():

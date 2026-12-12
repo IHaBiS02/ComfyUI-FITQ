@@ -83,6 +83,8 @@ def _write_wav(path: Path, audio_t: torch.Tensor, sample_rate: int = 32000) -> N
         wav = wav[0]
     if wav.ndim == 1:
         wav = wav.unsqueeze(0)
+    if wav.ndim != 2 or wav.shape[0] not in (1, 2):
+        raise ValueError(f"Expected audio shape [C, S] with C in (1, 2), got {tuple(wav.shape)}")
     # [C, S] -> [S, C]
     pcm = (wav.clamp(-1.0, 1.0).numpy().T * 32767.0).round().astype(np.int16)
     with wave.open(str(path), "wb") as wf:
@@ -92,15 +94,33 @@ def _write_wav(path: Path, audio_t: torch.Tensor, sample_rate: int = 32000) -> N
         wf.writeframes(pcm.tobytes())
 
 
+def _find_libx264_ffmpeg() -> str:
+    candidates: list[str] = []
+    sys_ff = shutil.which("ffmpeg")
+    if sys_ff:
+        candidates.append(sys_ff)
+    try:
+        import imageio_ffmpeg
+        ff = imageio_ffmpeg.get_ffmpeg_exe()
+        if ff and ff not in candidates:
+            candidates.append(ff)
+    except Exception:
+        pass
+    for exe in candidates:
+        try:
+            out = subprocess.check_output([exe, "-hide_banner", "-encoders"], text=True, stderr=subprocess.DEVNULL)
+            if "libx264" in out:
+                return exe
+        except Exception:
+            continue
+    if candidates:
+        return candidates[0]
+    raise RuntimeError("Neither system ffmpeg nor imageio-ffmpeg is available for MP4 export")
+
+
 def _encode_mp4(frames_u8: np.ndarray, out_mp4: Path, *, fps: int = 24, audio_wav: Path | None = None) -> None:
     """Encode [T, H, W, 3] uint8 frames (+ optional WAV audio) to H.264 MP4."""
-    ffmpeg = shutil.which("ffmpeg")
-    if ffmpeg is None:
-        try:
-            import imageio_ffmpeg
-            ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
-        except Exception as exc:
-            raise RuntimeError("Neither system ffmpeg nor imageio-ffmpeg is available for MP4 export") from exc
+    ffmpeg = _find_libx264_ffmpeg()
 
     t, h, w, c = frames_u8.shape
     assert c == 3, f"Expected RGB frames, got {frames_u8.shape}"
@@ -124,7 +144,8 @@ def _encode_mp4(frames_u8: np.ndarray, out_mp4: Path, *, fps: int = 24, audio_wa
 
 
 def _load_comfy_and_fitq(comfy_dir: Path) -> None:
-    sys.argv = ["main.py", "--use-ck-attention"]
+    # Keep default PyTorch SDPA (avoid --use-ck-attention so BF16 ref eval stays pure BF16).
+    sys.argv = ["main.py"]
     if str(comfy_dir) not in sys.path:
         sys.path.insert(0, str(comfy_dir))
     import comfy.options
@@ -158,7 +179,8 @@ def main() -> None:
     ap.add_argument("--height", type=int, default=0)
     ap.add_argument("--frames", type=int, default=73, help="Video frames (17k+5 grid at 24fps; 73 ~= 3s)")
     ap.add_argument("--steps", type=int, default=0)
-    ap.add_argument("--cfg", type=float, default=0.0, help="CFG scale (0 = arch default: 1.0 image, 4.0 video)")
+    ap.add_argument("--sampler", default=None, help="Sampler name (default: euler for image, res_multistep for video)")
+    ap.add_argument("--cfg", type=float, default=0.0, help="CFG scale (0 = arch default: 1.0 image, 1.0 video BasicGuider)")
     ap.add_argument("--seed", type=int, default=20261212)
     args = ap.parse_args()
 
@@ -174,13 +196,17 @@ def main() -> None:
     width = args.width or (768 if args.kind == "video" else 2048)
     height = args.height or (512 if args.kind == "video" else 2048)
     steps = args.steps or (20 if args.kind == "video" else 6)
-    cfg = args.cfg if args.cfg > 0 else (4.0 if args.kind == "video" else 1.0)
+    sampler = args.sampler or ("res_multistep" if args.kind == "video" else "euler")
+    cfg = args.cfg if args.cfg > 0 else 1.0
 
-    # 1. Encode or load cached conditioning
+    # 1. Encode or load cached conditioning (verify prompt matches cache)
+    cond_loaded = False
     if args.cond_cache is not None and args.cond_cache.is_file():
         cond_obj = torch.load(args.cond_cache, map_location="cpu", weights_only=False)
-        positive, negative = cond_obj["positive"], cond_obj["negative"]
-    else:
+        if cond_obj.get("prompt") == prompt:
+            positive, negative = cond_obj["positive"], cond_obj["negative"]
+            cond_loaded = True
+    if not cond_loaded:
         clip = comfy.sd.load_clip(ckpt_paths=[str(args.clip)], clip_type=comfy.sd.CLIPType.MINIMAX)
         with torch.inference_mode():
             positive = clip.encode_from_tokens_scheduled(clip.tokenize(prompt))
@@ -190,12 +216,14 @@ def main() -> None:
         mm.soft_empty_cache()
         if args.cond_cache is not None:
             args.cond_cache.parent.mkdir(parents=True, exist_ok=True)
-            torch.save({"positive": positive, "negative": negative}, args.cond_cache)
+            tmp_c = args.cond_cache.parent / f".{args.cond_cache.name}.tmp"
+            torch.save({"prompt": prompt, "positive": positive, "negative": negative}, tmp_c)
+            os.replace(tmp_c, args.cond_cache)
 
-    # 2. Load diffusion model & sample in torch.inference_mode()
+    # 2. Load diffusion model OUTSIDE torch.inference_mode() so weight scales stay normal tensors,
+    #    then run KSampler inside torch.inference_mode() (matching real ComfyUI).
     t_ml0 = time.perf_counter()
-    with torch.inference_mode():
-        model = comfy.sd.load_diffusion_model(str(args.model))
+    model = comfy.sd.load_diffusion_model(str(args.model))
     model_load_s = time.perf_counter() - t_ml0
 
     if args.kind == "image":
@@ -206,32 +234,39 @@ def main() -> None:
         latent_img = EmptyMiniMaxH3LatentAV.execute(width, height, args.frames).result[0]["samples"]
 
     noise = comfy.sample.prepare_noise(latent_img, args.seed, None)
-    torch.cuda.reset_peak_memory_stats()
-    torch.cuda.synchronize()
+    use_cuda = torch.cuda.is_available()
+    if use_cuda:
+        torch.cuda.reset_peak_memory_stats()
+        torch.cuda.synchronize()
     ts0 = time.perf_counter()
     with torch.inference_mode():
         samples = comfy.sample.sample(
-            model, noise, steps, cfg, "euler", "simple",
+            model, noise, steps, cfg, sampler, "simple",
             positive, negative, latent_img,
             denoise=1.0, disable_noise=False, disable_pbar=True, seed=args.seed,
         )
-    torch.cuda.synchronize()
+    if use_cuda:
+        torch.cuda.synchronize()
     ksampler_s = time.perf_counter() - ts0
-    peak_vram_gib = torch.cuda.max_memory_allocated() / (1024 ** 3)
+    peak_vram_gib = (torch.cuda.max_memory_allocated() / (1024 ** 3)) if use_cuda else 0.0
 
     del model
     mm.unload_all_models()
     mm.soft_empty_cache()
 
+    def _load_vae(path: Path):
+        sd, meta = comfy.utils.load_torch_file(str(path), return_metadata=True)
+        return comfy.sd.VAE(sd=sd, metadata=meta)
+
     # 3. Decode VAE (video+audio or image)
     t_vae0 = time.perf_counter()
     if args.kind == "video":
-        if hasattr(samples, "unbind"):
+        if getattr(samples, "is_nested", False):
             video_lat, audio_lat = samples.unbind()
         else:
             video_lat, audio_lat = samples, None
 
-        vae_vid = comfy.sd.VAE(sd=comfy.utils.load_torch_file(str(args.vae)))
+        vae_vid = _load_vae(args.vae)
         with torch.inference_mode():
             vid_dec = vae_vid.decode(video_lat)
         del vae_vid
@@ -246,9 +281,10 @@ def main() -> None:
         with tempfile.TemporaryDirectory() as td:
             wav_path = None
             if audio_lat is not None and args.audio_vae is not None and args.audio_vae.is_file():
-                vae_aud = comfy.sd.VAE(sd=comfy.utils.load_torch_file(str(args.audio_vae)))
+                vae_aud = _load_vae(args.audio_vae)
                 with torch.inference_mode():
-                    aud_dec = vae_aud.decode(audio_lat)
+                    # comfy.sd.VAE.decode returns [B, L, C]; move channels back to [B, C, L] (matches nodes_audio.py:107)
+                    aud_dec = vae_aud.decode(audio_lat).movedim(-1, 1)
                 sr = int(getattr(vae_aud, "audio_sample_rate", 32000))
                 del vae_aud
                 mm.unload_all_models()
@@ -262,7 +298,7 @@ def main() -> None:
             mid = frames_u8[len(frames_u8) // 2]
             Image.fromarray(mid).save(args.preview_out, quality=90)
     else:
-        vae_img = comfy.sd.VAE(sd=comfy.utils.load_torch_file(str(args.vae)))
+        vae_img = _load_vae(args.vae)
         with torch.inference_mode():
             img_dec = vae_img.decode(samples)
         del vae_img
@@ -309,6 +345,8 @@ def main() -> None:
         "height": int(frames_u8.shape[1]),
         "num_frames": int(frames_u8.shape[0]),
         "steps": steps,
+        "sampler": sampler,
+        "cfg": cfg,
         "seed": args.seed,
         "model_load_s": round(model_load_s, 2),
         "ksampler_s": round(ksampler_s, 2),

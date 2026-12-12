@@ -432,10 +432,11 @@ def capture_blocks0_samples(
     cfg: float = 1.0,
 ) -> list[dict]:
     """Run ComfyUI forward passes to capture exact blocks.0 input trajectories."""
-    sys.argv = ["main.py", "--use-ck-attention"]
+    sys.argv = ["main.py"]
     import comfy.options
     comfy.options.enable_args_parsing()
     import comfy.model_management as mm
+    import comfy.model_prefetch
     import comfy.sample
     import comfy.sd
 
@@ -462,16 +463,17 @@ def capture_blocks0_samples(
 
     def _pre_hook(_module, args, kwargs):
         # DiTBlock.forward(self, x, t_emb, mod_segments, rope_freqs, ...)
-        x = args[0] if len(args) > 0 else kwargs["x"]
-        t_emb = args[1] if len(args) > 1 else kwargs["t_emb"]
-        mod_segments = args[2] if len(args) > 2 else kwargs["mod_segments"]
-        rope_freqs = args[3] if len(args) > 3 else kwargs.get("rope_freqs")
-        samples.append({
-            "h": x.detach().to(device="cpu", dtype=torch.bfloat16).clone(),
-            "t_emb": t_emb.detach().cpu().clone(),
-            "mod_segments": _clone_mod_segments(mod_segments),
-            "rope_freqs": None if rope_freqs is None else rope_freqs.detach().to(device="cpu", dtype=torch.bfloat16).clone(),
-        })
+        with comfy.model_prefetch.pause_malloc_graph():
+            x = args[0] if len(args) > 0 else kwargs["x"]
+            t_emb = args[1] if len(args) > 1 else kwargs["t_emb"]
+            mod_segments = args[2] if len(args) > 2 else kwargs["mod_segments"]
+            rope_freqs = args[3] if len(args) > 3 else kwargs.get("rope_freqs")
+            samples.append({
+                "h": x.detach().to(device="cpu", dtype=torch.bfloat16).clone(),
+                "t_emb": t_emb.detach().cpu().clone(),
+                "mod_segments": _clone_mod_segments(mod_segments),
+                "rope_freqs": None if rope_freqs is None else rope_freqs.detach().to(device="cpu", dtype=torch.bfloat16).clone(),
+            })
 
     handle = dm.blocks[0].register_forward_pre_hook(_pre_hook, with_kwargs=True)
     try:
@@ -658,7 +660,7 @@ def quantize_minimax_h3_gptaq(
     meta.update({
         "quantizer": "comfyui-fitq-gptaq",
         "format": fmt,
-        "preset": preset,
+        "preset": preset if fmt == "fitq" else "int8_convrot",
         "gptaq_alpha": str(alpha),
         "gptaq_damp": str(gptaq_damp),
     })
@@ -974,6 +976,8 @@ def quantize_minimax_h3_gptaq(
                 act_fps.append(act_fp.to("cpu"))
                 act_qs.append(act_q.to("cpu"))
                 del h2_fp, h2_q, act_fp, act_q
+                if "fc1_q_out" in locals():
+                    del fc1_q_out
             del h2_fps, h2_qs, q_fc1
 
             q_fc2 = None
@@ -1048,7 +1052,7 @@ def quantize_minimax_h3_gptaq(
     return {
         "arch": arch,
         "format": fmt,
-        "preset": preset,
+        "preset": preset if fmt == "fitq" else None,
         "beam": beam if fmt == "fitq" else None,
         "alpha": alpha,
         "damp": damp,

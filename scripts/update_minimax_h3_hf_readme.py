@@ -11,7 +11,7 @@ import argparse
 import json
 from pathlib import Path
 
-from huggingface_hub import HfApi, hf_hub_download
+from huggingface_hub import CommitOperationAdd, HfApi, hf_hub_download
 
 _PRESET_DESC = {
     "bf16": ("BF16 (`pruned` ref)", "Original BF16 (`adaln_t_table`)"),
@@ -133,10 +133,12 @@ def render_readme(kind: str, manifest: dict[str, dict]) -> str:
         )
         if not eval_meta_note:
             w, h, nf, stp, sd = ev.get("width"), ev.get("height"), ev.get("num_frames"), ev.get("steps"), ev.get("seed")
+            ev_cfg = ev.get("cfg", 1.0)
+            ev_samp = ev.get("sampler", "res_multistep" if kind == "video" else "euler")
             if kind == "video":
-                eval_meta_note = f"Benchmarked at `{w}×{h}`, `{nf}` frames (24 fps + 32 kHz stereo audio), `{stp}` steps, CFG `1.0`, seed `{sd}`."
+                eval_meta_note = f"Benchmarked at `{w}×{h}`, `{nf}` frames (24 fps + 32 kHz stereo audio), `{stp}` steps, `{ev_samp}`/`simple`, CFG `{ev_cfg}`, seed `{sd}`."
             else:
-                eval_meta_note = f"Benchmarked at `{w}×{h}`, `{stp}` steps, CFG `1.0`, seed `{sd}`."
+                eval_meta_note = f"Benchmarked at `{w}×{h}`, `{stp}` steps, `{ev_samp}`/`simple`, CFG `{ev_cfg}`, seed `{sd}`."
         if sfile:
             if kind == "video" and sfile.endswith(".mp4"):
                 media_blocks.append(
@@ -168,13 +170,20 @@ def render_readme(kind: str, manifest: dict[str, dict]) -> str:
         )
 
     q_entries = [st for fn, st in manifest.items() if _infer_key_id(fn, st) != "bf16"]
-    sample_entry = q_entries[0] if q_entries else next(iter(manifest.values()), {})
+    fitq_entries = [st for st in q_entries if st.get("format") == "fitq" and st.get("beam")]
+    sample_entry = fitq_entries[0] if fitq_entries else (q_entries[0] if q_entries else next(iter(manifest.values()), {}))
     alpha = sample_entry.get("alpha", 0.50)
     damp = sample_entry.get("damp", 0.01)
     gdamp = sample_entry.get("gptaq_damp", 0.05)
     mshift = sample_entry.get("max_rel_shift", 0.35)
-    beam = sample_entry.get("beam") or 64
+    beam_val = fitq_entries[0]["beam"] if fitq_entries else None
+    beam_str = f", FITQ `beam={beam_val}`" if beam_val is not None else ""
     gpu_name = sample_entry.get("gpu_name", "Cloud GPU")
+    fp32_islands = (
+        "`video_patch_proj`, `final_layer.video_out`, `adaln_t_table`, `rope.inv_freq`"
+        if kind == "image"
+        else "`video_patch_proj`, `audio_patch_proj`, `final_layer.*`, `adaln_t_table`, `rope.inv_freq`"
+    )
 
     return f"""---
 license: other
@@ -198,7 +207,7 @@ High-fidelity single-file ComfyUI quantized checkpoints derived from [{source_re
 
 ## Highlights
 - **Asymmetric Block LDLQ (GPTAQ)**: Propagates paired BF16 reference (`X`) and quantized (`X_hat`) activation trajectories sequentially across all 50 transformer blocks, shifting target weights via $W^* = W + \\alpha W C (\\hat{{H}} + \\lambda I)^{{-1}}$ before rotated-basis LDLQ / Trellis Viterbi encoding to cancel accumulated upstream quantization error.
-- **Pruned AdaLN Curve Base**: Built from Comfy-Org's `pruned` (`adaln_t_table`) BF16 checkpoints, preserving original FP32 islands (`video_patch_proj`, `audio_patch_proj`, `final_layer.*`, `adaln_t_table`, `rope.inv_freq`) and PDD header metadata (`config` / `pdd_steps`).
+- **Pruned AdaLN Curve Base**: Built from Comfy-Org's `pruned` (`adaln_t_table`) BF16 checkpoints, preserving original FP32 islands ({fp32_islands}) and PDD header metadata (`config` / `pdd_steps`).
 - **Edge Block Protection**: First (`blocks.0`) and last (`blocks.49`) transformer blocks stay in exact BF16 for both FITQ and INT8-ConvRot checkpoints.
 - **Fast Ampere+ INT8 Tensor Core Inference**: FITQ decodes 16×16 Trellis tiles to INT8 chunks and executes via `comfy-kitchen`'s tuned CUTLASS INT8 Tensor Core GEMM; INT8-ConvRot runs natively in ComfyUI / `comfy-kitchen`.
 
@@ -208,7 +217,7 @@ High-fidelity single-file ComfyUI quantized checkpoints derived from [{source_re
 |---|---|---|---:|---:|---:|---:|---:|
 {ckpt_table}
 
-> **Quantization parameters**: `alpha={alpha}`, `damp={damp}`, `gptaq_damp={gdamp}`, `max_rel_shift={mshift}`, FITQ `beam={beam}`, `protect_edges=True`, quantized on `{gpu_name}`.
+> **Quantization parameters**: `alpha={alpha}`, `damp={damp}`, `gptaq_damp={gdamp}`, `max_rel_shift={mshift}`{beam_str}, `protect_edges=True`, quantized on `{gpu_name}`.
 
 ## Usage in ComfyUI
 
@@ -247,18 +256,33 @@ def main() -> None:
     api = HfApi()
     manifest: dict[str, dict] = {}
 
+    def _deep_merge_manifest(base: dict[str, dict], incoming: dict[str, dict]) -> None:
+        for k, v in incoming.items():
+            if not isinstance(v, dict):
+                continue
+            cur = dict(base.get(k, {}))
+            for fk, fv in v.items():
+                if fk == "eval" and isinstance(fv, dict) and isinstance(cur.get("eval"), dict):
+                    merged_ev = dict(cur["eval"])
+                    merged_ev.update(fv)
+                    cur["eval"] = merged_ev
+                elif fv is not None or fk not in cur:
+                    cur[fk] = fv
+            base[k] = cur
+
+    # Load local first, then overlay fresher remote manifest so concurrent runs never wipe remote evals.
+    if args.manifest.is_file():
+        try:
+            _deep_merge_manifest(manifest, json.loads(args.manifest.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+
     if args.upload:
         api.create_repo(repo_id=args.repo_id, repo_type="model", exist_ok=True)
         try:
             if api.file_exists(repo_id=args.repo_id, filename="quant_stats.json", repo_type="model"):
                 remote_path = hf_hub_download(repo_id=args.repo_id, filename="quant_stats.json", repo_type="model")
-                manifest.update(json.loads(Path(remote_path).read_text(encoding="utf-8")))
-        except Exception:
-            pass
-
-    if args.manifest.is_file():
-        try:
-            manifest.update(json.loads(args.manifest.read_text(encoding="utf-8")))
+                _deep_merge_manifest(manifest, json.loads(Path(remote_path).read_text(encoding="utf-8")))
         except Exception:
             pass
 
@@ -282,19 +306,14 @@ def main() -> None:
     readme_path.write_text(readme_text, encoding="utf-8")
 
     if args.upload:
-        api.upload_file(
-            path_or_fileobj=args.manifest,
-            path_in_repo="quant_stats.json",
+        api.create_commit(
             repo_id=args.repo_id,
             repo_type="model",
-            commit_message=f"Update quant_stats.json ({args.add_file or 'init'})",
-        )
-        api.upload_file(
-            path_or_fileobj=readme_text.encode("utf-8"),
-            path_in_repo="README.md",
-            repo_id=args.repo_id,
-            repo_type="model",
-            commit_message=f"Update README.md ({args.add_file or 'init'})",
+            operations=[
+                CommitOperationAdd(path_in_repo="quant_stats.json", path_or_fileobj=str(args.manifest)),
+                CommitOperationAdd(path_in_repo="README.md", path_or_fileobj=readme_text.encode("utf-8")),
+            ],
+            commit_message=f"Update README.md & quant_stats.json ({args.add_file or 'init'})",
         )
         print(f"Updated HF README.md & quant_stats.json on {args.repo_id} ({len(manifest)} entries)")
 
