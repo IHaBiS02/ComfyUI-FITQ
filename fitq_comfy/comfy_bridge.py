@@ -1,0 +1,182 @@
+"""Register FITQ with ComfyUI without editing the host installation."""
+from functools import wraps
+import json
+import math
+
+import torch
+
+from .cuda_rt import _rotation
+from .ops import _add_residual
+from .spec import _spec
+
+
+def install_comfy_fitq():
+    from comfy import model_detection, ops, quant_ops
+    from .layout import FITQLayout, _sign_fingerprint
+
+    load_original = ops._load_quantized_module
+    if getattr(load_original, "_fitq_installed", False):
+        return
+    save_original = ops._quantized_weight_state_dict
+    detect_original = model_detection.detect_unet_config
+    input_act_original = ops.linear_input_act
+    resolve_vbar_original = getattr(ops, "resolve_cast_module_with_vbar", None)
+
+    def _fitq_set_weight(module, weight, inplace_update=False, seed=None, return_weight=False, **kwargs):
+        if isinstance(weight, quant_ops.QuantizedTensor):
+            if return_weight:
+                return weight
+            assert inplace_update is False
+            module.weight = torch.nn.Parameter(weight, requires_grad=False)
+            return
+        weight = weight.to(module.weight.dtype)
+        if return_weight:
+            return weight
+        assert inplace_update is False
+        module.weight = torch.nn.Parameter(weight, requires_grad=False)
+
+    @wraps(load_original)
+    def load(module, super_load, state_dict, prefix, local_metadata, strict,
+             missing_keys, unexpected_keys, error_msgs, load_extra_params=False):
+        meta_key = prefix + "comfy_quant"
+        metadata = state_dict.get(meta_key)
+        if metadata is not None:
+            conf = json.loads(metadata.cpu().numpy().tobytes())
+            if conf.get("format") == "fitq" and prefix + "weight" in state_dict:
+                device = module.factory_kwargs["device"]
+                n, k = module._orig_shape
+                code = _spec(conf["code"])
+                unit = float(conf["unit"])
+                rot_in, rot_out = int(conf["rot_in"]), int(conf["rot_out"])
+                _rotation(rot_in, k, 4096)
+                _rotation(rot_out, n, 128)
+                if not math.isfinite(unit) or unit <= 0:
+                    raise ValueError(f"{prefix}FITQ unit must be finite and positive")
+
+                def pop(name, dtype, shape, required=True):
+                    key = prefix + name
+                    value = state_dict.pop(key, None)
+                    if value is None and not required:
+                        return None
+                    if value is None or value.dtype != dtype or value.shape != shape:
+                        raise ValueError(f"{key} must be {dtype} with shape {shape}")
+                    return value.to(device=device).contiguous()
+
+                if n % 16 or k % 16:
+                    raise ValueError(f"{prefix}FITQ dimensions must be multiples of 16")
+                weight = pop("weight", torch.int32, (n // 16, k // 16 * code.W))
+                scale = pop("weight_scale", torch.float16, (n,))
+                sign_in = pop("weight_sign_in", torch.int32, ((k + 31) // 32,), rot_in > 1)
+                sign_out = pop("weight_sign_out", torch.int32, ((n + 31) // 32,), rot_out > 1)
+                state_dict.pop(meta_key)
+                params = FITQLayout.Params(scale, module.factory_kwargs["dtype"], (n, k),
+                                           code.name, unit, rot_in, rot_out, sign_in, sign_out,
+                                           scale.float().mul_(unit), False, _sign_fingerprint(sign_in))
+                module.quant_format = "fitq"
+                module.layout_type = "FITQLayout"
+                module._full_precision_mm_config = conf.get("full_precision_matrix_mult", False)
+                module._full_precision_mm = (module._full_precision_mm or module._full_precision_mm_config
+                                             or "fitq" in module._disabled_formats)
+                module.weight = torch.nn.Parameter(
+                    quant_ops.QuantizedTensor(weight, "FITQLayout", params), requires_grad=False)
+                if hasattr(module, "set_weight"):
+                    module.set_weight = _fitq_set_weight.__get__(module, type(module))
+                super_load(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
+                if prefix + "weight" in missing_keys:
+                    missing_keys.remove(prefix + "weight")
+                return
+        return load_original(module, super_load, state_dict, prefix, local_metadata, strict,
+                             missing_keys, unexpected_keys, error_msgs, load_extra_params)
+
+    @wraps(save_original)
+    def save(module, sd, prefix, extra_quant_conf=None, extra_quant_params=()):
+        weight = getattr(module, "weight", None)
+        if getattr(module, "quant_format", None) != "fitq" or not isinstance(
+            weight, quant_ops.QuantizedTensor
+        ):
+            return save_original(module, sd, prefix, extra_quant_conf, extra_quant_params)
+        # FITQ state tensors already include the full "weight" names.
+        sd.update(weight.state_dict(prefix))
+        bias = getattr(module, "bias", None)
+        if bias is not None:
+            sd[prefix + "bias"] = bias
+        p = weight.params
+        conf = dict(extra_quant_conf or {}, format="fitq", code=p.code, unit=p.unit,
+                    rot_in=p.rot_in, rot_out=p.rot_out)
+        if module._full_precision_mm_config:
+            conf["full_precision_matrix_mult"] = True
+        sd[prefix + "comfy_quant"] = torch.tensor(list(json.dumps(conf).encode()), dtype=torch.uint8)
+        for name in extra_quant_params:
+            value = getattr(module, name, None)
+            if value is not None:
+                sd[prefix + name] = value
+        return sd
+
+    @wraps(detect_original)
+    def detect(state_dict, key_prefix, metadata=None):
+        # MOSS reads the FFN width and Krea2 reads Q/K projection widths
+        # before MixedPrecisionOps has constructed the logical weights.
+        logical = None
+        for key in state_dict:
+            if not key.startswith(key_prefix) or not key.endswith(".comfy_quant"):
+                continue
+            weight_key = key.removesuffix("comfy_quant") + "weight"
+            packed = state_dict.get(weight_key)
+            if packed is None or packed.dtype != torch.int32 or packed.ndim != 2:
+                continue
+            conf = json.loads(state_dict[key].cpu().numpy().tobytes())
+            if conf.get("format") == "fitq":
+                if logical is None:
+                    logical = dict(state_dict)
+                logical[weight_key] = torch.empty(
+                    (packed.shape[0] * 16, packed.shape[1] // _spec(conf["code"]).W * 16),
+                    device="meta", dtype=torch.bfloat16,
+                )
+        return detect_original(state_dict if logical is None else logical, key_prefix, metadata)
+
+    @wraps(input_act_original)
+    def input_act(linear, x, input_act, act_weight=None, act_eps=0.0,
+                  residual=None, residual_scale=None):
+        if getattr(linear, "quant_format", None) == "fitq" and not getattr(linear, "comfy_force_forward", False):
+            has_hooks = bool(
+                getattr(linear, "_forward_hooks", None)
+                or getattr(linear, "_forward_pre_hooks", None)
+                or torch.nn.modules.module._global_forward_hooks
+                or torch.nn.modules.module._global_forward_pre_hooks
+            )
+            if has_hooks:
+                # The fused helper bypasses Module.__call__, where PyTorch runs hooks.
+                x = ops._eager_input_act(x, input_act, act_weight, act_eps)
+                return _add_residual(linear(x), residual, residual_scale)
+        return input_act_original(linear, x, input_act, act_weight, act_eps, residual, residual_scale)
+
+    if resolve_vbar_original is not None:
+        @wraps(resolve_vbar_original)
+        def resolve_vbar(s, dtype, device, bias_dtype, compute_dtype, want_requant=False):
+            prefetch = getattr(s, "_prefetch", None)
+            if (
+                getattr(s, "quant_format", None) == "fitq"
+                and getattr(s, "weight_lowvram_function", None) is not None
+                and isinstance(prefetch, dict)
+                and not prefetch.get("resident", False)
+            ):
+                saved_sig = prefetch.get("signature")
+                prefetch["signature"] = None
+                try:
+                    return resolve_vbar_original(s, dtype, device, bias_dtype, compute_dtype, want_requant=False)
+                finally:
+                    prefetch["signature"] = saved_sig
+            return resolve_vbar_original(s, dtype, device, bias_dtype, compute_dtype, want_requant=want_requant)
+
+        ops.resolve_cast_module_with_vbar = resolve_vbar
+
+    quant_ops.register_layout_class("FITQLayout", FITQLayout)
+    quant_ops.QUANT_ALGOS["fitq"] = {
+        "storage_t": torch.int32, "parameters": {"weight_scale"},
+        "comfy_tensor_layout": "FITQLayout", "quantize_input": False,
+    }
+    load._fitq_installed = True
+    ops._load_quantized_module = load
+    ops._quantized_weight_state_dict = save
+    model_detection.detect_unet_config = detect
+    ops.linear_input_act = input_act

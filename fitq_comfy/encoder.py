@@ -1,0 +1,213 @@
+"""NVRTC FITQ tile encoding and matrix quantization."""
+
+from dataclasses import dataclass
+import math
+import operator
+import struct
+
+import numpy as np
+import torch
+
+from . import cuda_rt
+from .hadamard import rotate_weight
+from .quantizer.ldlq import block_ldlq, reverse_cholesky
+from .spec import _spec, pack_sign_bits, unpack_sign_bits
+
+
+@dataclass(frozen=True, slots=True)
+class FitqQuantizedMatrix:
+    streams: torch.Tensor
+    s_row: torch.Tensor
+    sign_in: torch.Tensor | None
+    sign_out: torch.Tensor | None
+    code: str
+    unit: float
+    rot_in: int
+    rot_out: int
+    sqnr_db: float
+    rel_err: float
+
+
+def _settings(code, unit, beam):
+    spec = _spec(code)
+    unit = spec.default_unit if unit is None else float(unit)
+    if not 0 < unit <= torch.finfo(torch.float32).max:
+        raise ValueError("unit must be a positive finite fp32 value")
+    unit = struct.unpack("=f", struct.pack("=f", unit))[0]
+    if unit == 0:
+        raise ValueError("unit rounds to zero in fp32")
+    if beam is None:
+        beam = 128 if spec.name == "t6" else 64
+    beam = operator.index(beam)
+    if not 1 <= beam <= 128:
+        raise ValueError("beam must be between 1 and 128")
+    return spec, unit, beam
+
+
+@torch.no_grad()
+def encode_tiles(code, tiles_f32, unit=None, beam=None):
+    """Encode contiguous CUDA fp32 targets [B,256], returning streams and winning q.
+
+    The default beam is 64, with 128 for t6.
+    """
+    spec, unit, beam = _settings(code, unit, beam)
+    if tiles_f32.ndim != 2 or tiles_f32.shape[1] != 256:
+        raise ValueError("tiles_f32 must have shape [B, 256]")
+    cuda_rt._check(tiles_f32, "tiles_f32", tiles_f32.device, (torch.float32,))
+    streams = torch.empty((len(tiles_f32), spec.W), device=tiles_f32.device, dtype=torch.int32)
+    q = torch.empty(tiles_f32.shape, device=tiles_f32.device, dtype=torch.uint8)
+    if len(tiles_f32):
+        capacity = 32 if beam <= 32 else 64 if beam <= 64 else 128
+        # A contiguous view can have a nonzero, unaligned storage offset.
+        if tiles_f32.data_ptr() % 16:
+            tiles_f32 = tiles_f32.clone()
+        cuda_rt.launch_kernel(
+            f"fitq_encode_{spec.name}_{capacity}", tiles_f32.device, (len(tiles_f32), 1, 1),
+            (256, 1, 1), (tiles_f32, streams, q, struct.pack("=f", unit), struct.pack("=i", beam)),
+            source_name="fitq_encoder.cu",
+        )
+    return streams, q
+
+
+def _rotation_signs(signs, length, rot, generator, device):
+    if rot == 1:
+        return None
+    if signs is None:
+        signs = torch.randint(0, 2, (length,), generator=generator) * 2 - 1
+    if isinstance(signs, (bytes, bytearray, memoryview)):
+        signs = np.frombuffer(signs, dtype=np.uint8).copy()
+    signs = torch.as_tensor(signs).detach().cpu().flatten()
+    if signs.dtype == torch.uint8 and signs.numel() == 4 * ((length + 31) // 32):
+        unpack_sign_bits(signs.numpy(), length)
+    elif signs.numel() == length:
+        signs = torch.from_numpy(pack_sign_bits(signs.numpy()))
+    else:
+        raise ValueError("Expected packed sign bits or one ±1 sign per dimension")
+    return signs.to(device)
+
+
+def _tiles(matrix):
+    n, k = matrix.shape
+    return matrix.reshape(n // 16, 16, k // 16, 16).transpose(1, 2).reshape(-1, 256).contiguous()
+
+
+@torch.no_grad()
+def quantize_matrix(W, code, *, H=None, rot_in=None, rot_out=1, sign_in=None, sign_out=None,
+                    unit=None, beam=None, damp=0.01, seed=0):
+    """Quantize [N,K] weights, returning streams and packed signs on W.device.
+
+    CPU weights are encoded in CUDA batches. When rot_in is omitted, use the
+    largest power-of-two block up to 4096 that divides the input dimension.
+    Quality metrics measure the unweighted error in the rotated basis.
+    """
+    spec, unit, beam = _settings(code, unit, beam)
+    if W.ndim != 2 or not W.is_floating_point():
+        raise ValueError("W must be a floating-point matrix")
+    n, k = W.shape
+    if min(n, k) < 16 or n % 16 or k % 16:
+        raise ValueError("W dimensions must be positive multiples of 16")
+    if W.device.type not in ("cpu", "cuda"):
+        raise ValueError("W must be on CPU or CUDA")
+    if H is not None and H.shape != (k, k):
+        raise ValueError("H must have shape [K,K]")
+    rot_in = min(k & -k, 4096) if rot_in is None else operator.index(rot_in)
+    rot_out = operator.index(rot_out)
+    cuda_rt._rotation(rot_in, k, 4096)
+    cuda_rt._rotation(rot_out, n, 128)
+    gpu = W.device if W.is_cuda else torch.device("cuda", torch.cuda.current_device())
+    generator = torch.Generator().manual_seed(seed)
+    sign_in = _rotation_signs(sign_in, k, rot_in, generator, W.device)
+    sign_out = _rotation_signs(sign_out, n, rot_out, generator, W.device)
+    packed = torch.empty((n // 16, k // 16, spec.W), device=W.device, dtype=torch.int32)
+    s_row = torch.empty(n, device=W.device, dtype=torch.float16)
+    output_group = max(16, rot_out)
+    rows_per_batch = max(output_group, min(1024, (1 << 20) // k) // output_group * output_group)
+    U = dead = None
+    work = None
+    if H is not None:
+        free, _ = torch.cuda.mem_get_info(gpu)
+        work_device = W.device
+        if W.is_cuda and W.numel() * 4 + (128 << 20) > free:
+            work_device = torch.device("cpu")
+        try:
+            work = torch.empty((n, k), dtype=torch.float32, device=work_device)
+        except torch.cuda.OutOfMemoryError:
+            work = torch.empty((n, k), dtype=torch.float32, device="cpu")
+        U, dead = reverse_cholesky(H, damp, device=gpu, rot_in=rot_in, sign_in=sign_in)
+        dead = dead.to(W.device)
+
+    def rotated(start, stop, *, mask_dead=True):
+        source = W[start:stop]
+        if mask_dead and dead is not None:
+            source = source.masked_fill(dead, 0)
+        signs = sign_out[start // 8:(stop + 7) // 8] if sign_out is not None else None
+        if signs is not None:
+            # The shared rotation helper expects a whole number of packed words.
+            signs = torch.nn.functional.pad(signs, (0, -signs.numel() % 4))
+        return rotate_weight(source, sign_in, rot_in, signs, rot_out)
+
+    def encode_region(target, start, stop, col, end, *, reconstruct=False):
+        rows = stop - start
+        cols = end - col
+        # Limit both normalization and the kernel launch to bounded tile batches.
+        max_tile_cols = max(1, 4096 // (rows // 16))
+        result = torch.empty(target.shape, dtype=torch.float32, device=target.device) if reconstruct else None
+        for left in range(0, cols, 16 * max_tile_cols):
+            right = min(left + 16 * max_tile_cols, cols)
+            scale = s_row[start:stop].to(gpu).float()[:, None]
+            tiles = _tiles(target[:, left:right].to(gpu) / scale)
+            streams, q_tiles = encode_tiles(spec, tiles, unit, beam)
+            packed[start // 16:stop // 16, (col + left) // 16:(col + right) // 16] = (
+                streams.reshape(rows // 16, -1, spec.W).to(packed.device)
+            )
+            if reconstruct:
+                q = q_tiles.reshape(rows // 16, (right - left) // 16, 16, 16).transpose(1, 2).reshape(rows, right - left)
+                result[:, left:right] = ((q.float() - spec.centre) * unit * scale).to(result.device)
+        return result
+
+    for start in range(0, n, rows_per_batch):
+        stop = min(start + rows_per_batch, n)
+        target = rotated(start, stop)
+        if not torch.isfinite(target).all():
+            raise ValueError("W must produce finite rotated weights")
+        rms = torch.linalg.vector_norm(target, dim=1) / math.sqrt(k)
+        s_row[start:stop] = rms.clamp(2**-14, torch.finfo(torch.float16).max).half()
+        if H is None:
+            encode_region(target, start, stop, 0, k)
+        else:
+            work[start:stop] = target.to(work.device)
+
+    if H is not None:
+        ldlq_rows = min(n, 4096 * 16)
+        def encode_block(col, block):
+            if n <= ldlq_rows:
+                return encode_region(block, 0, n, col, col + 16, reconstruct=True)
+            q = torch.empty_like(block)
+            for start in range(0, n, ldlq_rows):
+                stop = min(start + ldlq_rows, n)
+                q[start:stop] = encode_region(block[start:stop], start, stop, col, col + 16,
+                                               reconstruct=True)
+            return q
+
+        block_ldlq(work, U, encode_block)
+        del work, U
+
+    signal = error = 0.0
+    for start in range(0, n, rows_per_batch):
+        stop = min(start + rows_per_batch, n)
+        target = rotated(start, stop, mask_dead=False)
+        max_cols = 16 * (4096 // ((stop - start) // 16))
+        scale = s_row[start:stop].to(gpu).float()[:, None]
+        for col in range(0, k, max_cols):
+            end = min(col + max_cols, k)
+            streams = packed[start // 16:stop // 16, col // 16:end // 16].to(gpu).contiguous()
+            q = cuda_rt.dequant_u8(spec, streams.flatten(1), stop - start, end - col)
+            reference = target[:, col:end].to(gpu)
+            diff = reference - (q.float() - spec.centre) * unit * scale
+            signal += reference.double().square().sum().item()
+            error += diff.double().square().sum().item()
+
+    rel_err = math.sqrt(error / signal) if signal else (math.inf if error else 0.0)
+    sqnr_db = -20 * math.log10(rel_err) if rel_err else math.inf
+    return FitqQuantizedMatrix(packed.flatten(1), s_row, sign_in, sign_out, spec.name,
+                               unit, rot_in, rot_out, sqnr_db, rel_err)

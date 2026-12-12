@@ -1,0 +1,19 @@
+comfyui-fitq
+Copyright 2026 IHaBiS02 / comfyui-fitq contributors
+
+Includes or derived from FITQ by Morrowmake (https://github.com/Morrowmake/fitq),
+Apache-2.0 / CC-BY-4.0:
+
+- FITQ 1.0 Format Specification & Section 6.8 Conformance Test Vectors:
+  Copyright (c) 2026 Morrowmake.
+  License: CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)
+  Source: https://github.com/Morrowmake/fitq/blob/main/FORMAT.md
+  Adaptations: Codec constants, ring/tile layout rules, and section 6.8
+  conformance vectors adapted for ComfyUI / PyTorch.
+
+- FITQ Reference Decoder & Kernel Implementation:
+  Copyright (c) 2026 Morrowmake.
+  License: Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+  Source: https://github.com/Morrowmake/fitq
+  Adaptations: Standalone ComfyUI custom node, NVRTC SM80/SM86+ CUDA kernels,
+  GPU tail-biting trellis encoder, Block LDLQ DiT quantizer, and SnapRef bridge.

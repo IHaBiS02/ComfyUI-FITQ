@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "comfyui-fitq"
+version = "0.1.0"
+description = "FITQ 1.0 Fewest-Instruction Trellis Quantization custom nodes, SM86 CUDA kernels, and DiT offline quantizer for ComfyUI"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "Apache-2.0"}
+dependencies = [
+    "torch>=2.4.0",
+    "numpy>=1.26.0",
+    "safetensors>=0.4.3",
+]
+
+[tool.setuptools.packages.find]
+include = ["fitq_comfy*"]

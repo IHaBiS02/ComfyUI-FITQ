@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""Cloud / Vast.ai streaming quantizer for MiniMax-H3 (33B Video+Audio) & MiniMax-H3-Image (33B).
+
+Supports BOTH:
+  - HuggingFace sharded transformer directories (`model.safetensors.index.json` or `*.safetensors`)
+  - Single merged `.safetensors` checkpoints
+
+Streams one shard and one tensor at a time so host RAM stays < 8 GiB even on 66 GB BF16 models,
+and auto-scales GPU tile encoding across RTX 4090 / A100 / H100 / RTX 5090.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import torch
+from safetensors import safe_open
+
+from fitq_comfy.encoder import quantize_matrix
+from fitq_comfy.quantizer.calibrate import HessianDir
+from fitq_comfy.quantizer.convert import _StreamWriter, _hessian_for, _json_tensor
+from fitq_comfy.quantizer.dit_profiles import PRESETS, count_blocks, select_code
+from fitq_comfy.spec import CODE_SPECS
+from scripts.quantize_int8_convrot_ldlq import quantize_int8_convrot_matrix
+
+_FLOAT_DTYPES = {torch.float32, torch.float16, torch.bfloat16}
+_BLOCK_IDX_RE = re.compile(r"(?:^|\.)(?:blocks|layers|transformer_blocks)\.(\d+)\.")
+
+
+def _discover_shards(source: Path) -> tuple[list[Path], dict[str, Path]]:
+    if source.is_file():
+        with safe_open(source, framework="pt", device="cpu") as f:
+            return [source], {k: source for k in f.keys()}
+
+    # Allow passing either repo root (containing transformer/) or transformer/ directly
+    root = source / "transformer" if (source / "transformer").is_dir() else source
+    index_path = root / "model.safetensors.index.json"
+    if not index_path.is_file():
+        candidates = sorted(root.glob("*.safetensors.index.json"))
+        index_path = candidates[0] if candidates else None
+
+    if index_path is not None and index_path.is_file():
+        idx = json.loads(index_path.read_text(encoding="utf-8"))
+        weight_map = {k: root / fname for k, fname in idx["weight_map"].items()}
+        shards = sorted(set(weight_map.values()))
+        return shards, weight_map
+
+    shards = sorted(root.glob("*.safetensors"))
+    if not shards:
+        raise FileNotFoundError(f"No .safetensors files found under {source}")
+    weight_map: dict[str, Path] = {}
+    for sp in shards:
+        with safe_open(sp, framework="pt", device="cpu") as f:
+            for k in f.keys():
+                weight_map[k] = sp
+    return shards, weight_map
+
+
+def _block_index(key: str) -> int | None:
+    m = _BLOCK_IDX_RE.search(key)
+    return int(m.group(1)) if m else None
+
+
+def _select_h3_code(
+    key: str,
+    shape: tuple[int, ...],
+    *,
+    preset: str,
+    code: str | None,
+    num_blocks: int,
+    protect_edges: bool,
+) -> str | None:
+    selected = select_code(key, shape, "minimax_h3", preset=preset, code=code, num_blocks=num_blocks)
+    if selected is None:
+        return None
+    if protect_edges and num_blocks >= 4:
+        bidx = _block_index(key)
+        if bidx is not None and (bidx == 0 or bidx == num_blocks - 1):
+            return None
+    return selected
+
+
+class _ShardedWriter:
+    """Streams output tensors into max_shard_bytes safetensors shards + index.json."""
+
+    def __init__(self, out_dir: Path, max_shard_bytes: int, metadata: dict):
+        self.out_dir = out_dir
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.max_shard_bytes = max_shard_bytes
+        self.metadata = metadata
+        self.weight_map: dict[str, str] = {}
+        self.shard_files: list[Path] = []
+        self._tmp_dir = Path(tempfile.mkdtemp(dir=out_dir, prefix=".h3-work-"))
+        self._payload = None
+        self._writer = None
+        self._open_new_shard()
+
+    def _open_new_shard(self):
+        self._payload = (self._tmp_dir / f"payload_{len(self.shard_files)}").open("w+b")
+        self._writer = _StreamWriter(self._payload)
+
+    def _flush_shard(self):
+        if self._writer is None or not self._writer.header:
+            return
+        idx = len(self.shard_files)
+        tmp_out = self._tmp_dir / f"shard_{idx:05d}.safetensors"
+        self._writer.finish(tmp_out, self.metadata)
+        self._payload.close()
+        self.shard_files.append(tmp_out)
+        for k in self._writer.header:
+            self.weight_map[k] = f"__SHARD_{idx}__"
+        self._writer = None
+        self._payload = None
+
+    def write(self, key: str, tensor: torch.Tensor, dtype: str | None = None):
+        if self._writer.offset > 0 and self._writer.offset + tensor.nbytes > self.max_shard_bytes:
+            self._flush_shard()
+            self._open_new_shard()
+        self._writer.write(key, tensor, dtype=dtype)
+
+    def finish(self) -> int:
+        self._flush_shard()
+        total = len(self.shard_files)
+        total_bytes = 0
+        rename_map = {}
+        for i, tmp_out in enumerate(self.shard_files):
+            final_name = (
+                "model.safetensors" if total == 1
+                else f"model-{i + 1:05d}-of-{total:05d}.safetensors"
+            )
+            final_path = self.out_dir / final_name
+            os.replace(tmp_out, final_path)
+            total_bytes += final_path.stat().st_size
+            rename_map[f"__SHARD_{i}__"] = final_name
+
+        if total > 1:
+            final_wmap = {k: rename_map[v] for k, v in self.weight_map.items()}
+            index_obj = {"metadata": {"total_size": total_bytes}, "weight_map": final_wmap}
+            (self.out_dir / "model.safetensors.index.json").write_text(
+                json.dumps(index_obj, indent=2, sort_keys=True), encoding="utf-8"
+            )
+        shutil.rmtree(self._tmp_dir, ignore_errors=True)
+        return total_bytes
+
+
+@torch.no_grad()
+def quantize_minimax_h3(
+    source: Path,
+    destination: Path,
+    *,
+    fmt: str = "fitq",
+    preset: str = "compact",
+    code: str | None = None,
+    rot_in_max: int = 1024,
+    rot_out: int = 1,
+    beam: int | None = 32,
+    group_size: int = 256,
+    protect_edges: bool = True,
+    hessians=None,
+    sharded: bool = False,
+    max_shard_gb: float = 4.5,
+    dry_run: bool = False,
+) -> dict:
+    shards, weight_map = _discover_shards(source)
+    all_keys = sorted(weight_map.keys())
+    num_blocks = count_blocks(all_keys, "minimax_h3")
+    logging.info("Discovered %d tensors across %d shard(s), %d transformer blocks", len(all_keys), len(shards), num_blocks)
+
+    # Dry-run plan & size estimate
+    plan: dict[str, tuple[str | None, tuple[int, ...]]] = {}
+    q_params = keep_params = q_bytes_est = keep_bytes_est = 0
+    for sp in shards:
+        with safe_open(sp, framework="pt", device="cpu") as f:
+            for k in f.keys():
+                sh = tuple(f.get_slice(k).get_shape())
+                numel = 1
+                for d in sh:
+                    numel *= d
+                sel = _select_h3_code(
+                    k, sh, preset=preset, code=code, num_blocks=num_blocks, protect_edges=protect_edges
+                )
+                if fmt == "int8_convrot" and sel is not None and sh[1] % group_size != 0:
+                    sel = None
+                plan[k] = (sel, sh)
+                if sel is not None:
+                    q_params += numel
+                    if fmt == "fitq":
+                        q_bytes_est += numel * CODE_SPECS[sel].W * 4 // 256
+                    else:
+                        q_bytes_est += numel
+                else:
+                    keep_params += numel
+                    keep_bytes_est += numel * 2
+
+    tot_params = q_params + keep_params
+    tot_est = q_bytes_est + keep_bytes_est
+    logging.info(
+        "Plan (%s/%s, protect_edges=%s): quantize %d layers (%.2fB, %.1f%%) | keep BF16 (%.2fB, %.1f%%) | est %.2f GiB (%.2f avg bpw)",
+        fmt, preset, protect_edges,
+        sum(1 for sel, _ in plan.values() if sel is not None),
+        q_params / 1e9, 100.0 * q_params / max(1, tot_params),
+        keep_params / 1e9, 100.0 * keep_params / max(1, tot_params),
+        tot_est / 2**30, (8.0 * tot_est) / max(1, tot_params),
+    )
+    if dry_run:
+        return {"total_params": tot_params, "quant_params": q_params, "est_gib": tot_est / 2**30}
+
+    t0 = time.perf_counter()
+    rot_cap = 1 << (rot_in_max.bit_length() - 1)
+    hessians = {} if hessians is None else hessians
+    quantized = 0
+
+    meta = {"quantizer": "comfyui-fitq", "format": fmt, "preset": preset}
+    if sharded:
+        writer = _ShardedWriter(destination, int(max_shard_gb * (1024 ** 3)), meta)
+        single_ctx = None
+    else:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dir = Path(tempfile.mkdtemp(dir=destination.parent, prefix=".h3-single-"))
+        payload = (tmp_dir / "payload").open("w+b")
+        writer = _StreamWriter(payload)
+        single_ctx = (tmp_dir, payload)
+
+    try:
+        for si, sp in enumerate(shards, 1):
+            logging.info("Processing shard %d/%d: %s", si, len(shards), sp.name)
+            with safe_open(sp, framework="pt", device="cpu") as f:
+                for key in sorted(f.keys()):
+                    sel, sh = plan[key]
+                    tensor = f.get_tensor(key)
+                    if sel is None:
+                        if tensor.dtype in _FLOAT_DTYPES:
+                            writer.write(key, tensor.to(torch.bfloat16))
+                        else:
+                            writer.write(key, tensor, dtype=f.get_slice(key).get_dtype())
+                        del tensor
+                        continue
+
+                    layer = key.removesuffix(".weight")
+                    meta_key = f"{layer}.comfy_quant"
+                    n, k = sh
+                    h = _hessian_for(hessians, key, expected_k=k)
+                    if fmt == "fitq":
+                        q = quantize_matrix(
+                            tensor, sel, H=h, rot_in=min(k & -k, rot_cap),
+                            rot_out=rot_out, beam=beam,
+                        )
+                        writer.write(key, q.streams)
+                        writer.write(f"{layer}.weight_scale", q.s_row)
+                        if q.sign_in is not None:
+                            writer.write(f"{layer}.weight_sign_in", q.sign_in.view(torch.int32))
+                        if q.sign_out is not None:
+                            writer.write(f"{layer}.weight_sign_out", q.sign_out.view(torch.int32))
+                        writer.write(meta_key, _json_tensor({
+                            "format": "fitq", "code": q.code, "unit": q.unit,
+                            "rot_in": q.rot_in, "rot_out": q.rot_out,
+                        }))
+                        sqnr = q.sqnr_db
+                        del q
+                    else:
+                        q_i8, scale, sqnr = quantize_int8_convrot_matrix(
+                            tensor, hessian=h, group_size=group_size
+                        )
+                        writer.write(key, q_i8, dtype="I8")
+                        writer.write(f"{layer}.weight_scale", scale, dtype="F32")
+                        writer.write(meta_key, _json_tensor({
+                            "format": "int8_tensorwise", "per_row": True,
+                            "convrot": True, "convrot_groupsize": group_size,
+                        }))
+                        del q_i8, scale
+                    quantized += 1
+                    logging.info(
+                        "  [%d] %s %s %.2f dB SQNR%s",
+                        quantized, layer, sel if fmt == "fitq" else "int8_convrot",
+                        sqnr, " (LDLQ)" if h is not None else "",
+                    )
+                    del tensor, h
+
+        if sharded:
+            total_bytes = writer.finish()
+            # Copy config.json if present
+            src_root = source / "transformer" if (source / "transformer").is_dir() else source
+            cfg_file = src_root / "config.json"
+            if cfg_file.is_file():
+                shutil.copy2(cfg_file, destination / "config.json")
+        else:
+            tmp_dir, payload = single_ctx
+            out_tmp = tmp_dir / "checkpoint.safetensors"
+            writer.finish(out_tmp, meta)
+            payload.close()
+            os.replace(out_tmp, destination)
+            total_bytes = destination.stat().st_size
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    except Exception:
+        if single_ctx is not None:
+            single_ctx[1].close()
+            shutil.rmtree(single_ctx[0], ignore_errors=True)
+        raise
+
+    elapsed = time.perf_counter() - t0
+    logging.info(
+        "DONE: %d quantized layers -> %s (%.2f GiB, %.1fs)",
+        quantized, destination, total_bytes / 2**30, elapsed,
+    )
+    return {"quantized_layers": quantized, "total_gib": total_bytes / 2**30, "elapsed_s": elapsed}
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    ap = argparse.ArgumentParser(description="Quantize MiniMax-H3 / MiniMax-H3-Image (33B DiT) on Vast.ai / cloud GPU.")
+    ap.add_argument("source", type=Path, help="HF model dir (or transformer/ subdir) or single .safetensors file")
+    ap.add_argument("destination", type=Path, help="Output .safetensors file (or directory if --sharded)")
+    ap.add_argument("--format", choices=["fitq", "int8_convrot"], default="fitq")
+    ap.add_argument("--preset", choices=PRESETS, default="compact")
+    ap.add_argument("--code", choices=sorted(CODE_SPECS), default=None)
+    ap.add_argument("--beam", type=int, default=32, help="FITQ trellis beam width (32=fast, 64=best)")
+    ap.add_argument("--rot-in-max", type=int, default=1024)
+    ap.add_argument("--rot-out", type=int, default=1)
+    ap.add_argument("--group-size", type=int, default=256, help="ConvRot group size for int8_convrot")
+    ap.add_argument("--no-protect-edges", action="store_true", help="Also quantize first & last transformer blocks")
+    ap.add_argument("--hessians", type=Path, default=None, help="Optional HessianDir or .pt dict for LDLQ")
+    ap.add_argument("--sharded", action="store_true", help="Write HF sharded directory instead of single .safetensors")
+    ap.add_argument("--max-shard-gb", type=float, default=4.5)
+    ap.add_argument("--dry-run", action="store_true", help="Inspect layers and print exact size estimate without quantizing")
+    args = ap.parse_args()
+
+    hessians = None
+    if args.hessians is not None:
+        hessians = HessianDir(args.hessians) if args.hessians.is_dir() else torch.load(
+            args.hessians, map_location="cpu", weights_only=True
+        )
+    quantize_minimax_h3(
+        args.source, args.destination,
+        fmt=args.format, preset=args.preset, code=args.code,
+        rot_in_max=args.rot_in_max, rot_out=args.rot_out, beam=args.beam,
+        group_size=args.group_size, protect_edges=not args.no_protect_edges,
+        hessians=hessians, sharded=args.sharded, max_shard_gb=args.max_shard_gb,
+        dry_run=args.dry_run,
+    )
+
+
+if __name__ == "__main__":
+    main()

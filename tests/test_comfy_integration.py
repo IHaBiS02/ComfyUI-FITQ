@@ -1,0 +1,381 @@
+"""FITQ checkpoint, ComfyUI dispatch, and CUDA hybrid integration."""
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import torch
+import torch.nn.functional as F
+
+from fitq_comfy import CODE_SPECS
+from fitq_comfy import cuda_rt, ops
+from fitq_comfy.encoder import FitqQuantizedMatrix
+from fitq_comfy.hadamard import inv_rotate_out
+from fitq_comfy.quantizer.calibrate import collect_hessians
+from fitq_comfy.quantizer.dit_profiles import detect_architecture, select_code
+
+
+def _streams(code, n, k, device="cpu"):
+    return torch.randint(-(2**31), 2**31 - 1, (n // 16, k // 16 * CODE_SPECS[code].W),
+                         dtype=torch.int32, device=device)
+
+
+def _fixture(n=80, k=32):
+    return {
+        "weight": _streams("t4", n, k),
+        "weight_scale": torch.rand(n, dtype=torch.float16) + 0.5,
+        "weight_sign_in": torch.randint(-10000, 10000, ((k + 31) // 32,), dtype=torch.int32),
+        "weight_sign_out": torch.randint(1, 32768, ((n + 31) // 32,), dtype=torch.int32),
+        "bias": torch.randn(n),
+        "comfy_quant": torch.tensor(list(json.dumps({
+            "format": "fitq", "code": "t4", "unit": 0.125, "rot_in": 16, "rot_out": 16,
+        }).encode()), dtype=torch.uint8),
+    }
+
+
+class ProfilesAndCalibration(unittest.TestCase):
+    def test_profiles(self):
+        signatures = {
+            "anima": "llm_adapter.blocks.0.cross_attn.q_proj.weight",
+            "moss": "shared_block_modulation.weight",
+            "krea2": "txtfusion.projector.weight",
+        }
+        for architecture, signature in signatures.items():
+            keys = [signature, "layers.0.proj.ffn_up_gate.weight"]
+            self.assertEqual(detect_architecture(keys), architecture)
+        self.assertEqual(detect_architecture(["blocks.0.attn.weight"]), "generic")
+        self.assertEqual(select_code("blocks.0.attn.wq.weight", (64, 32), "krea2"), "t4")
+        self.assertEqual(select_code("layers.0.proj.qkv.weight", (64, 32), "moss"), "t5")
+        self.assertEqual(select_code("layers.0.proj.ffn_up_gate.weight", (64, 32), "moss",
+                                     preset="compact"), "t3p5")
+        self.assertEqual(select_code("blocks.0.mlp.layer1.weight", (64, 32), "anima",
+                                     preset="ultra"), "t3")
+        for key in ("llm_adapter.blocks.0.mlp.0.weight", "blocks.0.adaln_modulation_mlp.1.weight",
+                    "blocks.0.q_norm.weight", "blocks.0.mlp.layer1.bias", "final_layer.linear.weight"):
+            self.assertIsNone(select_code(key, (64, 32), "anima", code="t2"))
+
+    def test_hessians(self):
+        model = torch.nn.Sequential(torch.nn.Linear(4, 2))
+        x = torch.randn(2, 3, 4)
+        with collect_hessians(model, batch_rows=2) as hessians:
+            model(x)
+            model[0](input=x)
+        expected = x.reshape(-1, 4).float()
+        torch.testing.assert_close(hessians["0"], 2 * expected.T @ expected)
+        self.assertFalse(model[0]._forward_pre_hooks)
+
+
+class ComfyIntegration(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if importlib.util.find_spec("comfy") is None:
+            checkout = Path(__file__).resolve().parents[2] / "ComfyUI"
+            if not (checkout / "comfy" / "ops.py").exists():
+                raise unittest.SkipTest("Requires a ComfyUI installation")
+            sys.path.insert(0, str(checkout))
+            cls.addClassCleanup(sys.path.remove, str(checkout))
+        if importlib.util.find_spec("comfy_kitchen") is None:
+            raise unittest.SkipTest("Requires Comfy Kitchen")
+        if not torch.cuda.is_available():
+            from comfy.cli_args import args
+            args.cpu = True
+        from comfy import model_detection, ops as comfy_ops, quant_ops
+        from fitq_comfy.comfy_bridge import install_comfy_fitq
+
+        cls.comfy_ops = comfy_ops
+        cls.quant_ops = quant_ops
+        cls.model_detection = model_detection
+        install_comfy_fitq()
+        loader = comfy_ops._load_quantized_module
+        install_comfy_fitq()
+        if loader is not comfy_ops._load_quantized_module:
+            raise AssertionError("FITQ bridge installation is not idempotent")
+
+    def test_module_safetensors_roundtrip_and_hooks(self):
+        from safetensors.torch import load_file, save_file
+
+        for device in ("cpu", "cuda") if _SM86 else ("cpu",):
+            with self.subTest(device=device), torch.no_grad():
+                cls = self.comfy_ops.mixed_precision_ops(compute_dtype=torch.float32).Linear
+                first = cls(32, 80, device=device)
+                first.load_state_dict(_fixture())
+                self.assertFalse(self.quant_ops.QUANT_ALGOS["fitq"]["quantize_input"])
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / "mini.safetensors"
+                    save_file({k: v.detach().cpu().contiguous() for k, v in first.state_dict().items()}, path)
+                    state = load_file(path)
+                self.assertEqual(state["weight_sign_in"].dtype, torch.int32)
+                self.assertEqual(state["weight_sign_out"].dtype, torch.int32)
+                second = cls(32, 80, device=device)
+                second.load_state_dict(state)
+                x = torch.randn(2, 4, 32, device=device)
+                torch.testing.assert_close(first(x), second(x), atol=0, rtol=0)
+                expected = ops.fitq_linear(x, second.weight._qdata, second.weight.params.scale,
+                                           "t4", 0.125, 16, 16, second.weight.params.sign_in,
+                                           second.weight.params.sign_out, bias=second.bias)
+                torch.testing.assert_close(second(x), expected, atol=0, rtol=0)
+                w = second.weight
+                torch.testing.assert_close(w.t().dequantize(), w.dequantize().t(), atol=0, rtol=0)
+                torch.testing.assert_close(torch.mm(x.flatten(0, 1), w.t()), second(x).reshape(-1, 80)
+                                           - second.bias, atol=2e-5, rtol=2e-5)
+                torch.testing.assert_close(torch.addmm(second.bias, x.flatten(0, 1), w.t()), expected.flatten(0, 1))
+                copy = w.clone()
+                copy.copy_(w)
+                torch.testing.assert_close(copy.dequantize(), w.dequantize(), atol=0, rtol=0)
+
+                for act in (None, "situ", "gelu_tanh", "swiglu"):
+                    data = torch.cat((x, x * 0.5), dim=-1) if act in ("situ", "swiglu") else x
+                    residual = torch.randn_like(expected)
+                    scale = residual.new_full((80,), 0.25)
+                    fused = self.comfy_ops.linear_input_act(second, data, act, residual=residual,
+                                                           residual_scale=scale)
+                    linear_result = w.linear_input_act(data, second.bias, input_act=act)
+                    torch.testing.assert_close(fused, torch.addcmul(residual, linear_result, scale))
+                norm_weight = torch.ones(32, device=device)
+                self.assertIs(w.linear_input_act(x, input_act="rms_norm", input_act_weight=norm_weight),
+                              NotImplemented)
+
+                outputs = []
+                with second.register_forward_hook(lambda m, i, result: outputs.append(result)):
+                    second(x)
+                    self.comfy_ops.linear_input_act(second, x, "gelu_tanh")
+                self.assertEqual(len(outputs), 2)
+                torch.testing.assert_close(outputs[0], expected)
+
+    def test_lora_set_weight_and_lowvram_fallback(self):
+        from comfy import memory_management
+
+        with torch.no_grad():
+            cls = self.comfy_ops.mixed_precision_ops(compute_dtype=torch.bfloat16).Linear
+            linear = cls(32, 80, device="cpu")
+            linear.load_state_dict(_fixture())
+            orig_weight = linear.weight
+            delta = torch.full((80, 32), 0.25, dtype=torch.bfloat16)
+            patched = linear.convert_weight(linear.weight) + delta
+            linear.set_weight(patched)
+            self.assertNotIsInstance(linear.weight, self.quant_ops.QuantizedTensor)
+            x = torch.randn(2, 32, dtype=torch.bfloat16)
+            torch.testing.assert_close(
+                linear(x),
+                torch.nn.functional.linear(x, patched, linear.bias),
+                atol=1e-2,
+                rtol=1e-2,
+            )
+            linear.set_weight(orig_weight)
+            self.assertIsInstance(linear.weight, self.quant_ops.QuantizedTensor)
+            self.assertTrue(torch.equal(linear.weight._qdata, orig_weight._qdata))
+
+            # Low-VRAM patch path must keep patched float weights and not double-apply bias patches.
+            linear.weight_lowvram_function = lambda w: w + delta.to(w.device, w.dtype)
+            linear.bias_lowvram_function = lambda b: b + 1.0
+            linear.seed_key = "fitq_bridge_lowvram"
+            geom = [linear.weight, linear.bias]
+            xfer_dest = torch.empty((memory_management.vram_aligned_size(geom),), dtype=torch.uint8, device="cpu")
+            for src, dst in zip(geom, memory_management.interpret_gathered_like(geom, xfer_dest)):
+                dst.copy_(src)
+            linear._prefetch = {
+                "resident": False,
+                "signature": "sig",
+                "xfer_dest": xfer_dest,
+                "needs_cast": False,
+                "cast_geometry": geom,
+                "cast_dest": None,
+            }
+            for _ in range(2):
+                w_lv, b_lv = self.comfy_ops.resolve_cast_module_with_vbar(
+                    linear, torch.bfloat16, torch.device("cpu"), torch.bfloat16, torch.bfloat16, want_requant=True
+                )
+                self.assertNotIsInstance(w_lv, self.quant_ops.QuantizedTensor)
+                self.assertFalse(linear._prefetch["resident"])
+                torch.testing.assert_close(w_lv, patched, atol=1e-2, rtol=1e-2)
+                torch.testing.assert_close(b_lv, linear.bias + 1.0, atol=1e-2, rtol=1e-2)
+
+    def test_detection_uses_logical_shapes(self):
+        def with_prefix(state, prefix):
+            return {prefix + k: v for k, v in state.items()}
+
+        moss = {"shared_block_modulation.weight": torch.empty(384, 64)}
+        moss.update(with_prefix(_fixture(160, 64), "layers.0.proj.ffn_up_gate."))
+        config = self.model_detection.detect_unet_config(moss, "")
+        self.assertEqual(config["ffn_dim"], 80)
+        self.assertEqual(moss["layers.0.proj.ffn_up_gate.weight"].shape[0], 10)
+
+        krea = {"txtfusion.projector.weight": torch.empty(32, 12),
+                "first.weight": torch.empty(64, 64),
+                "txtfusion.layerwise_blocks.0.prenorm.scale": torch.empty(32)}
+        krea.update(with_prefix(_fixture(256, 64), "blocks.0.attn.wq."))
+        krea.update(with_prefix(_fixture(128, 64), "blocks.0.attn.wk."))
+        config = self.model_detection.detect_unet_config(krea, "")
+        self.assertEqual((config["heads"], config["kvheads"]), (2, 1))
+
+    def test_normal_diffusion_loader(self):
+        from comfy.ldm.moss_image.model import MOSSImage
+        from comfy.sd import load_diffusion_model
+        from safetensors.torch import save_file
+
+        model = MOSSImage(dim=128, ffn_dim=80, num_heads=1, num_layers=1,
+                          operations=self.comfy_ops.disable_weight_init)
+        state = {key: torch.zeros_like(value, dtype=torch.bfloat16)
+                 for key, value in model.state_dict().items()}
+        for key, value in _fixture(160, 128).items():
+            if key != "bias":
+                state["layers.0.proj.ffn_up_gate." + key] = value
+        with tempfile.TemporaryDirectory() as directory, torch.no_grad():
+            path = Path(directory) / "moss.safetensors"
+            save_file(state, path)
+            patcher = load_diffusion_model(str(path), model_options={"load_device": torch.device("cpu")},
+                                           disable_dynamic=True)
+            layer = patcher.model.diffusion_model.layers[0].proj["ffn_up_gate"]
+            self.assertEqual(layer.quant_format, "fitq")
+            self.assertEqual(layer.weight.shape, (160, 128))
+            self.assertEqual(layer(torch.ones(1, 128)).shape, (1, 160))
+
+    def test_convert_streamed_legacy_int8_convrot(self):
+        from safetensors import safe_open
+        from safetensors.torch import save_file
+        from comfy_kitchen.backends.eager.quantization import (
+            dequantize_int8_convrot_weight, quantize_int8_convrot_weight,
+        )
+        from fitq_comfy.quantizer.convert import convert_checkpoint
+
+        key = "blocks.0.attn.wq.weight"
+        qdata, scale = quantize_int8_convrot_weight(torch.randn(16, 32), 16)
+        final_weight = torch.randn(16, 32)
+        info = {"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": 16}
+        hessian = torch.eye(32, dtype=torch.float64)
+
+        def encode(weight, code, *, H, rot_in, rot_out, beam):
+            self.assertIs(H, hessian)
+            torch.testing.assert_close(weight, dequantize_int8_convrot_weight(qdata, scale, 16))
+            self.assertEqual((code, rot_in, rot_out, beam), ("t4", 32, 1, 7))
+            return FitqQuantizedMatrix(_streams(code, 16, 32), torch.ones(16, dtype=torch.float16),
+                                       torch.zeros(4, dtype=torch.uint8), None,
+                                       code, 0.125, rot_in, rot_out, 22.0, 0.08)
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source.safetensors"
+            dest = source.with_name("dest.safetensors")
+            save_file({key: qdata, "blocks.0.attn.wq.weight_scale": scale,
+                       "txtfusion.projector.weight": final_weight, "first.weight": final_weight.clone(),
+                       "counter": torch.tensor(12)},
+                      source, metadata={"_quantization_metadata": json.dumps({"layers": {
+                          key.removesuffix(".weight"): info,
+                      }})})
+            with patch("fitq_comfy.quantizer.convert.quantize_matrix", side_effect=encode):
+                stats = convert_checkpoint(source, dest, hessians={key: hessian}, beam=7)
+            self.assertEqual(stats["quantized_layers"], 1)
+            self.assertEqual(stats["file_size"], dest.stat().st_size)
+            with safe_open(dest, framework="pt") as result:
+                self.assertEqual(result.metadata(), {})
+                self.assertEqual(result.get_tensor("counter").item(), 12)
+                torch.testing.assert_close(result.get_tensor("first.weight"), final_weight.bfloat16())
+                cls = self.comfy_ops.mixed_precision_ops(compute_dtype=torch.float32).Linear
+                module = cls(32, 16, bias=False, device="cpu")
+                prefix = key.removesuffix("weight")
+                module.load_state_dict({k.removeprefix(prefix): result.get_tensor(k)
+                                        for k in result.keys() if k.startswith(prefix)})
+                self.assertEqual(module(torch.ones(1, 32)).shape, (1, 16))
+
+
+_SM86 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (8, 6)
+
+
+@unittest.skipUnless(_SM86, "Requires a CUDA SM86 device")
+class HybridIntegration(unittest.TestCase):
+    def test_hybrid_fused_fp32_reference_all_codes(self):
+        m, n, k = 136, 144, 96
+        x = torch.randn(2, m // 2, k, device="cuda", dtype=torch.bfloat16)
+        scale = torch.rand(n, device="cuda", dtype=torch.float16) + 0.5
+        signs_in = torch.randint(-10000, 10000, (k // 32,), dtype=torch.int32, device="cuda")
+        signs_out = torch.randint(-10000, 10000, ((n + 31) // 32,), dtype=torch.int32, device="cuda")
+        a, sx, sums = cuda_rt.fwht_quant_i8(x.reshape(m, k), signs_in.view(torch.uint8), 32)
+        bias = torch.randn(n, device="cuda")
+        for code, spec in CODE_SPECS.items():
+            packed = _streams(code, n, k, "cuda")
+            q = cuda_rt.dequant_u8(code, packed, n, k)
+            signed_slice = cuda_rt.dequant_s8(code, packed, n, k, 64, 80)
+            self.assertTrue(torch.equal(signed_slice.int(), q[64:].int() - 128))
+            eff = scale.float() * spec.default_unit
+            dot = a.cpu().double() @ (q.cpu().double() - spec.centre).T
+            ref = dot.to(device=x.device, dtype=torch.float32) * sx[:, None] * eff
+            for rotation, dtype in ((1, torch.float32), (16, torch.float16), (16, torch.bfloat16)):
+                with self.subTest(code=code, rot_out=rotation, dtype=dtype):
+                    residual = torch.randn(2, m // 2, n, device="cuda", dtype=dtype)
+                    gain = torch.linspace(0, 1, n, device="cuda", dtype=dtype)
+                    sign_out = signs_out.view(torch.uint8)
+                    fused = cuda_rt.gemm_sm86(code, a, packed, sx, sums, eff, bias=bias,
+                                              residual=residual.reshape(m, n), res_scale=gain,
+                                              sign_out=sign_out, rot_out=rotation, out_dtype=dtype)
+                    with patch.object(ops, "_CHUNK_BYTES", 64 * k):
+                        hybrid = ops.fitq_linear(
+                            x, packed, scale, code, spec.default_unit, 32, rotation, signs_in,
+                            signs_out, bias=bias, residual=residual, residual_scale=gain, out_dtype=dtype,
+                        )
+                    self.assertTrue(torch.equal(hybrid.reshape(m, n), fused))
+                    expected = inv_rotate_out(ref, sign_out, rotation) + bias
+                    expected = torch.addcmul(residual.reshape(m, n), expected.to(dtype), gain)
+                    tol = 2e-5 if dtype == torch.float32 else 2 * torch.finfo(dtype).eps
+                    torch.testing.assert_close(fused.float(), expected.float(), atol=tol, rtol=tol)
+
+    def test_fused_dispatch_for_small_m_or_unaligned_k(self):
+        for m, k in ((128, 32), (136, 48)):
+            with self.subTest(m=m, k=k):
+                n = 32
+                code = "t3p5"
+                spec = CODE_SPECS[code]
+                x = torch.randn(m, k, device="cuda")
+                scale = torch.ones(n, device="cuda", dtype=torch.float16)
+                packed = _streams(code, n, k, "cuda")
+                a, sx, _ = cuda_rt.fwht_quant_i8(x)
+                q = cuda_rt.dequant_u8(code, packed, n, k)
+                expected = (a.cpu().double() @ (q.cpu().double() - spec.centre).T).float().cuda()
+                expected = expected * sx[:, None] * spec.default_unit
+                with patch.object(ops, "_hybrid", side_effect=AssertionError("Expected fused GEMM")):
+                    y = ops.fitq_linear(x, packed, scale, code, spec.default_unit, 1, 1, None, None)
+                torch.testing.assert_close(y, expected, atol=2e-5, rtol=2e-5)
+
+    def test_hybrid_pads_unaligned_m(self):
+        m, n, k = 133, 64, 64
+        code = "t3p5"
+        spec = CODE_SPECS[code]
+        x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        scale = torch.rand(n, device="cuda", dtype=torch.float16) + 0.5
+        packed = _streams(code, n, k, "cuda")
+        a, sx, sums = cuda_rt.fwht_quant_i8(x)
+        fused = cuda_rt.gemm_sm86(code, a, packed, sx, sums, scale.float() * spec.default_unit, out_dtype=torch.bfloat16)
+        hybrid = ops.fitq_linear(x, packed, scale, code, spec.default_unit, 1, 1, None, None)
+        self.assertTrue(torch.equal(hybrid, fused))
+
+    def test_dit_throughput(self):
+        def timing(fn):
+            result = fn()
+            start = torch.cuda.Event(enable_timing=True)
+            stop = torch.cuda.Event(enable_timing=True)
+            start.record()
+            for _ in range(3):
+                del result
+                result = fn()
+            stop.record()
+            stop.synchronize()
+            return start.elapsed_time(stop) / 3
+
+        for name, m, n, k in (("Anima attention", 4096, 2048, 2048),
+                              ("MOSS-Image FFN down", 4096, 3072, 8192)):
+            x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+            scale = torch.ones(n, device="cuda", dtype=torch.float16)
+            for code, spec in CODE_SPECS.items():
+                packed = _streams(code, n, k, "cuda")
+
+                def linear():
+                    return ops.fitq_linear(x, packed, scale, code, spec.default_unit, 1, 1, None, None)
+
+                with patch.object(ops, "_hybrid", cuda_rt.gemm_sm86):
+                    fused_ms = timing(linear)
+                hybrid_ms = timing(linear)
+                ops_per_ms = 2 * m * n * k / 1e9
+                print(f"{name} {code} hybrid {ops_per_ms / hybrid_ms:.2f} TOPS "
+                      f"({hybrid_ms:.2f} ms), fused {ops_per_ms / fused_ms:.2f} TOPS "
+                      f"({fused_ms:.2f} ms)", flush=True)

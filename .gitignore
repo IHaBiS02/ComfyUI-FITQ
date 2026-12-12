@@ -1,0 +1,10 @@
+.cache/
+__pycache__/
+*.py[cod]
+*.so
+*.cubin
+*.ptx
+models_out/
+bench_out/
+results/
+.fitq-*/

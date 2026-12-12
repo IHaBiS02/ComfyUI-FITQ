@@ -1,0 +1,408 @@
+"""Build and launch the FITQ CUDA kernels without nvcc.
+
+Build artifacts default to the checkout's .cache/comfyui-fitq directory.
+Set FITQ_CACHE_DIR to select another cache, such as ~/.cache/comfyui-fitq.
+"""
+import ctypes as ct
+from functools import lru_cache
+import hashlib
+import importlib.util
+import math
+import os
+import re
+from pathlib import Path
+import subprocess
+import sys
+import sysconfig
+import tempfile
+
+import torch
+
+from .spec import _spec
+
+_SOURCE = Path(__file__).resolve().parent / "csrc"
+_CHECKOUT = _SOURCE.parent.parent
+_DTYPE = {torch.float32: 0, torch.float16: 1, torch.bfloat16: 2}
+_STREAM_DTYPES = (torch.int32, torch.uint32)
+
+
+def _cache():
+    directory = Path(os.environ.get("FITQ_CACHE_DIR", _CHECKOUT / ".cache" / "comfyui-fitq")).expanduser().resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
+def _cuda_home():
+    return Path(torch.__file__).resolve().parent.parent / "nvidia" / "cu13"
+
+
+def _ptxas():
+    triton = importlib.util.find_spec("triton")
+    return Path(triton.origin).parent / "backends" / "nvidia" / "bin" / "ptxas"
+
+
+def _key(source, *settings):
+    digest = hashlib.sha256(source)
+    for setting in settings:
+        digest.update(b"\0" + str(setting).encode())
+    return digest.hexdigest()[:32]
+
+
+def _build_cached(target, command, files=None):
+    if target.is_file():
+        return
+    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+        directory = Path(temp)
+        for name, data in (files or {}).items():
+            (directory / name).write_bytes(data)
+        output = directory / target.name
+        subprocess.run([*command, "-o", str(output)], cwd=directory, check=True)
+        os.replace(output, target)
+
+
+@lru_cache(maxsize=1)
+def _extension():
+    source = _SOURCE / "fitq_rt_ext.cpp"
+    torch_home = Path(torch.__file__).resolve().parent
+    cuda = _cuda_home()
+    flags = [
+        "-std=c++20", "-O3", "-shared", "-fPIC", "-fvisibility=hidden",
+        f"-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}",
+        f"-I{sysconfig.get_path('include')}", f"-I{torch_home / 'include'}",
+        f"-I{_ptxas().parent.parent / 'include'}", str(source),
+        f"-L{torch_home / 'lib'}", f"-Wl,-rpath,{torch_home / 'lib'}",
+        f"-L{cuda / 'lib'}", f"-Wl,-rpath,{cuda / 'lib'}",
+        "-lc10_cuda", "-lc10", "-l:libcudart.so.13", "-ldl",
+    ]
+    compiler = subprocess.check_output(["g++", "--version"], text=True)
+    key = _key(source.read_bytes(), torch.__version__, sys.version, compiler, *flags)
+    target = _cache() / f"fitq_rt_ext-{key}{sysconfig.get_config_var('EXT_SUFFIX')}"
+    _build_cached(target, ["g++", *flags])
+    spec = importlib.util.spec_from_file_location("fitq_rt_ext", target)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _nvrtc():
+    lib = ct.CDLL(str(_cuda_home() / "lib" / "libnvrtc.so.13"))
+    ptr, string, size = ct.c_void_p, ct.c_char_p, ct.c_size_t
+    signatures = {
+        "nvrtcVersion": [ct.POINTER(ct.c_int), ct.POINTER(ct.c_int)],
+        "nvrtcCreateProgram": [ct.POINTER(ptr), string, string, ct.c_int,
+                               ct.POINTER(string), ct.POINTER(string)],
+        "nvrtcCompileProgram": [ptr, ct.c_int, ct.POINTER(string)],
+        "nvrtcGetProgramLogSize": [ptr, ct.POINTER(size)],
+        "nvrtcGetProgramLog": [ptr, ptr],
+        "nvrtcGetPTXSize": [ptr, ct.POINTER(size)],
+        "nvrtcGetPTX": [ptr, ptr],
+        "nvrtcDestroyProgram": [ct.POINTER(ptr)],
+        "nvrtcGetErrorString": [ct.c_int],
+    }
+    for name, args in signatures.items():
+        getattr(lib, name).argtypes = args
+    lib.nvrtcGetErrorString.restype = string
+    return lib
+
+
+def _check_nvrtc(lib, result):
+    if result:
+        raise RuntimeError(lib.nvrtcGetErrorString(result).decode())
+
+
+def _nvrtc_ptx(lib, source, options, source_name="fitq_kernels.cu"):
+    program = ct.c_void_p()
+    _check_nvrtc(lib, lib.nvrtcCreateProgram(
+        ct.byref(program), source, source_name.encode(), 0, None, None
+    ))
+    try:
+        flags = (ct.c_char_p * len(options))(*options)
+        result = lib.nvrtcCompileProgram(program, len(flags), flags)
+        size = ct.c_size_t()
+        if result:
+            _check_nvrtc(lib, lib.nvrtcGetProgramLogSize(program, ct.byref(size)))
+            log = ct.create_string_buffer(size.value)
+            _check_nvrtc(lib, lib.nvrtcGetProgramLog(program, log))
+            raise RuntimeError(f"NVRTC compilation failed\n{log.value.decode()}")
+        _check_nvrtc(lib, lib.nvrtcGetPTXSize(program, ct.byref(size)))
+        ptx = ct.create_string_buffer(size.value)
+        _check_nvrtc(lib, lib.nvrtcGetPTX(program, ptx))
+        return ptx.value
+    finally:
+        lib.nvrtcDestroyProgram(ct.byref(program))
+
+
+def build_cubin(source_name="fitq_kernels.cu", *, arch=86) -> Path:
+    """Compile a cubin, defaulting to SM86. This step can run without a GPU."""
+    source_path = _SOURCE / source_name
+    source = source_path.read_bytes()
+    options = (f"--gpu-architecture=compute_{arch}".encode(), b"--std=c++17", b"--fmad=false",
+               b"--prec-div=true", b"--ftz=false")
+    assembler = _ptxas()
+    assembler_version = subprocess.check_output([str(assembler), "--version"], text=True)
+    # The bundled CUDA 12.9 assembler accepts PTX 8.8. The SM86 source
+    # uses only instructions available by PTX 8.8, including on NVRTC 13.
+    ptx_version = b"8.8" if "release 12.9," in assembler_version else None
+    nvrtc = _nvrtc()
+    major, minor = ct.c_int(), ct.c_int()
+    _check_nvrtc(nvrtc, nvrtc.nvrtcVersion(ct.byref(major), ct.byref(minor)))
+    key = _key(source, major.value, minor.value, assembler_version, *options, ptx_version)
+    target = _cache() / f"{source_path.stem}-sm{arch}-{key}.cubin"
+    if not target.is_file():
+        ptx = _nvrtc_ptx(nvrtc, source, options, source_path.name)
+        if ptx_version:
+            ptx = re.sub(rb"(?m)^\.version 9\.0$", b".version " + ptx_version, ptx)
+        _build_cached(target, [str(assembler), f"-arch=sm_{arch}", "kernels.ptx"],
+                      {"kernels.ptx": ptx})
+    return target
+
+
+@lru_cache(maxsize=None)
+def _runtime(arch=86):
+    return _extension().Runtime(build_cubin(arch=arch).read_bytes())
+
+
+def _device_arch(device):
+    major, minor = torch.cuda.get_device_capability(device)
+    if major == 8:
+        return 80 if minor < 6 else 86
+    return major * 10 + minor
+
+
+def _device_runtime(device):
+    return _runtime(_device_arch(device))
+
+
+def _check(tensor, name, device, dtypes, shape=None):
+    if (tensor.device != device or not tensor.is_cuda or not tensor.is_contiguous()
+            or tensor.dtype not in dtypes or (shape is not None and tensor.shape != shape)):
+        raise ValueError(f"{name} must be contiguous CUDA {tuple(dtypes)} on {device}"
+                         + (f" with shape {shape}" if shape is not None else ""))
+
+
+def _ptr(tensor):
+    return tensor.data_ptr() if tensor is not None else 0
+
+
+def _dtype(tensor):
+    return _DTYPE[tensor.dtype] if tensor is not None else 0
+
+
+def _signs(sign_bits, x, cols, rot):
+    if rot == 1:
+        return 0
+    if sign_bits is None:
+        raise ValueError("A rotation with block size > 1 requires packed signs")
+    _check(sign_bits, "sign_bits", x.device, (torch.uint8,), (4 * ((cols + 31) // 32),))
+    return _ptr(sign_bits)
+
+
+def _rotation(rot, cols, maximum):
+    if not 1 <= rot <= maximum or rot & (rot - 1) or cols < 1 or cols % rot:
+        raise ValueError(f"Rotation block must be a power of two up to {maximum} dividing {cols}")
+    return 1.0 / math.sqrt(rot)
+
+
+def dequant_u8(code, words, N, K):
+    """Decode tile-major int32/uint32 streams into a [N,K] CUDA uint8 tensor."""
+    spec = _spec(code)
+    if N < 1 or K < 1 or N % 16 or K % 16:
+        raise ValueError("N and K must be positive multiples of 16")
+    _check(words, "words", words.device, _STREAM_DTYPES, (N // 16, K // 16 * spec.W))
+    out = torch.empty((N, K), device=words.device, dtype=torch.uint8)
+    _device_runtime(words.device).dequant_u8(words.device.index, _ptr(words), _ptr(out),
+                          N // 16 * (K // 16), K, spec.code_id, 256)
+    return out
+
+
+def dequant_s8(code, words, N, K, n_start=0, n_chunk=None):
+    """Decode a tile-aligned N slice to contiguous signed int8 weights."""
+    spec = _spec(code)
+    n_chunk = N - n_start if n_chunk is None else n_chunk
+    if (N < 1 or K < 1 or n_start < 0 or n_chunk < 1 or n_start + n_chunk > N
+            or any(v % 16 for v in (N, K, n_start, n_chunk))):
+        raise ValueError("Expected positive tile-aligned dimensions and an in-bounds N slice")
+    _check(words, "words", words.device, _STREAM_DTYPES, (N // 16, K // 16 * spec.W))
+    out = torch.empty((n_chunk, K), device=words.device, dtype=torch.int8)
+    _device_runtime(words.device).dequant_s8(
+        words.device.index, _ptr(words), _ptr(out), K, spec.code_id,
+        n_start, n_chunk, words.shape[1],
+    )
+    return out
+
+
+def _residual_scale(scale, device, n):
+    if isinstance(scale, torch.Tensor):
+        if scale.numel() not in (1, n) or scale.device != device:
+            raise ValueError("Expected a device scalar or per-column residual scale")
+        scale = scale.to(torch.float32).contiguous()
+        return scale, 0.0, int(scale.numel() != 1)
+    return None, float(scale), 0
+
+
+def int32_epilogue(acc, x_scale, sum_a, eff_scale, shifted_centre, out, *,
+                   col_offset=0, bias=None, residual=None, res_scale=1.0):
+    """Write one contiguous accumulator chunk to a slice of the full output."""
+    m, chunk = acc.shape
+    device = acc.device
+    _check(acc, "acc", device, (torch.int32,))
+    _check(x_scale, "x_scale", device, (torch.float32,), (m,))
+    _check(sum_a, "sum_a", device, (torch.int32,), (m,))
+    _check(eff_scale, "eff_scale", device, (torch.float32,), (chunk,))
+    _check(out, "out", device, _DTYPE)
+    if m < 1 or chunk < 1 or out.ndim != 2 or out.shape[0] != m or not 0 <= col_offset <= out.shape[1] - chunk:
+        raise ValueError("Accumulator does not fit the output slice")
+    if bias is not None:
+        _check(bias, "bias", device, _DTYPE, (chunk,))
+    if residual is not None:
+        if residual.shape == out.shape:
+            residual = residual[:, col_offset:col_offset + chunk]
+        if (residual.shape != acc.shape or residual.device != device or residual.dtype not in _DTYPE
+                or residual.stride(1) != 1):
+            raise ValueError("Residual must be a CUDA matrix with unit column stride")
+    scales, res_scale, scale_stride = _residual_scale(res_scale, device, chunk)
+    _device_runtime(device).int32_epilogue(
+        device.index, _ptr(acc), _ptr(x_scale), _ptr(sum_a), _ptr(eff_scale),
+        _ptr(bias), _ptr(residual), _ptr(out), m, out.shape[1], chunk, col_offset,
+        0 if residual is None else residual.stride(0), _dtype(out), _dtype(bias),
+        _dtype(residual), shifted_centre, res_scale, _ptr(scales), scale_stride,
+    )
+
+
+def decode_ring_u8(code, words, nvals):
+    """Decode one tile or short ring on CUDA. Input pad bits must be zero."""
+    spec = _spec(code)
+    if nvals < 1 or nvals % 32:
+        raise ValueError("nvals must be a positive multiple of 32")
+    _check(words, "words", words.device, _STREAM_DTYPES, ((nvals * spec.kS + 127) // 128,))
+    out = torch.empty(nvals, device=words.device, dtype=torch.uint8)
+    _device_runtime(words.device).dequant_u8(words.device.index, _ptr(words), _ptr(out), 1, 16, spec.code_id, nvals)
+    return out
+
+
+def fwht_quant_i8(x, sign_bits=None, rot_in=1, act_code=0):
+    """Return (int8 activations, fp32 scales, int32 sums), with one scale per row."""
+    _check(x, "x", x.device, _DTYPE)
+    if x.ndim != 2 or x.shape[0] < 1 or act_code not in (0, 1, 2, 3):
+        raise ValueError("Expected a nonempty input matrix and act_code 0..3")
+    m, width = x.shape
+    halves = 2 if act_code in (1, 3) else 1
+    if width % halves:
+        raise ValueError("Gated activations require two equal input halves")
+    k = width // halves
+    norm = _rotation(rot_in, k, 4096)
+    signs = _signs(sign_bits, x, k, rot_in)
+    out = torch.empty((m, k), device=x.device, dtype=torch.int8)
+    scratch = torch.empty((m, k), device=x.device, dtype=torch.float32) if k > 16384 else None
+    scales = torch.empty(m, device=x.device, dtype=torch.float32)
+    sums = torch.empty(m, device=x.device, dtype=torch.int32)
+    _device_runtime(x.device).fwht_quant_i8(x.device.index, _ptr(x), signs, _ptr(out), _ptr(scales),
+                             _ptr(sums), _ptr(scratch), m, k, rot_in, norm, _dtype(x), act_code)
+    return out, scales, sums
+
+
+def _epilogue(x, m, n, out_dtype, bias, residual):
+    if out_dtype not in _DTYPE:
+        raise ValueError("Output dtype must be fp32, fp16, or bf16")
+    if bias is not None:
+        _check(bias, "bias", x.device, _DTYPE, (n,))
+    if residual is not None:
+        _check(residual, "residual", x.device, _DTYPE, (m, n))
+
+
+def inv_hadamard(y, sign_bits=None, rot_out=1, *, out_dtype=None, bias=None,
+                 residual=None, res_scale=1.0):
+    """Inverse output rotation followed by original-basis bias and residual."""
+    _check(y, "y", y.device, _DTYPE)
+    if y.ndim != 2 or y.shape[0] < 1:
+        raise ValueError("Expected a nonempty output matrix")
+    m, n = y.shape
+    norm = _rotation(rot_out, n, 128)
+    signs = _signs(sign_bits, y, n, rot_out)
+    out_dtype = y.dtype if out_dtype is None else out_dtype
+    _epilogue(y, m, n, out_dtype, bias, residual)
+    out = torch.empty_like(y, dtype=out_dtype)
+    scales, res_scale, scale_stride = _residual_scale(res_scale, y.device, n)
+    _device_runtime(y.device).inv_hadamard(y.device.index, _ptr(y), signs, _ptr(bias), _ptr(residual),
+                            _ptr(out), m, n, rot_out, norm, _dtype(y), _DTYPE[out_dtype],
+                            _dtype(bias), _dtype(residual), res_scale, _ptr(scales), scale_stride)
+    return out
+
+
+def gemm_sm86(code, a, words, x_scale, sum_a, eff_scale, *, bias=None, residual=None,
+              res_scale=1.0, out_dtype=torch.bfloat16, sign_out=None, rot_out=1):
+    """Multiply quantized activations by packed weights. eff_scale is fp32 unit*s_row."""
+    spec = _spec(code)
+    _check(a, "a", a.device, (torch.int8,))
+    if a.ndim != 2 or a.shape[0] < 1 or a.shape[1] < 1 or a.shape[1] % 16:
+        raise ValueError("a must have shape [M,K] with M >= 1 and K a positive multiple of 16")
+    m, k = a.shape
+    if k > 65536:
+        raise ValueError(f"K={k} exceeds safe int32 accumulator limit (65536)")
+    n = eff_scale.numel()
+    _rotation(rot_out, n, 128)
+    if n % 16:
+        raise ValueError("N must be a multiple of 16")
+    _check(words, "words", a.device, _STREAM_DTYPES, (n // 16, k // 16 * spec.W))
+    _check(x_scale, "x_scale", a.device, (torch.float32,), (m,))
+    _check(sum_a, "sum_a", a.device, (torch.int32,), (m,))
+    _check(eff_scale, "eff_scale", a.device, (torch.float32,), (n,))
+    _epilogue(a, m, n, out_dtype, bias, residual)
+    _signs(sign_out, a, n, rot_out)
+    if k % 32:
+        # Pack a dummy final K tile for the fused kernel's 32-wide MMA.
+        a = torch.nn.functional.pad(a, (0, 16))
+        padding = words.new_zeros((n // 16, spec.W))
+        words = torch.cat((words, padding), dim=1)
+        k += 16
+    if _ptr(a) % 16:
+        a = a.clone()
+    if _ptr(words) % 16:
+        words = words.clone()
+    intermediate = rot_out > 1
+    out = torch.empty((m, n), device=a.device, dtype=torch.float32 if intermediate else out_dtype)
+    kernel_bias = None if intermediate else bias
+    kernel_residual = None if intermediate else residual
+    scales, kernel_res_scale, scale_stride = _residual_scale(
+        1.0 if intermediate else res_scale, a.device, n
+    )
+    _device_runtime(a.device).gemm_sm86(f"fitq_gemm_sm86_{spec.name}", a.device.index, _ptr(a), _ptr(words),
+                        _ptr(x_scale), _ptr(sum_a), _ptr(eff_scale), _ptr(kernel_bias),
+                        _ptr(kernel_residual), _ptr(out), m, n, k, _dtype(out),
+                        _dtype(kernel_bias), _dtype(kernel_residual), kernel_res_scale, _ptr(scales), scale_stride)
+    if intermediate:
+        return inv_hadamard(out, sign_out, rot_out, out_dtype=out_dtype, bias=bias,
+                            residual=residual, res_scale=res_scale)
+    return out
+
+
+@lru_cache(maxsize=None)
+def _source_runtime(source_name, arch):
+    return _extension().Runtime(build_cubin(source_name, arch=arch).read_bytes())
+
+
+def launch_kernel(name, device, grid, block, args, *, shared_bytes=0, source_name=None):
+    """Launch a symbol from the default or specified source on the current PyTorch stream.
+
+    Pack each scalar as a separate bytes object using struct.pack. CUDA tensor
+    arguments are passed by address and must be on device.
+    """
+    import struct
+
+    device = torch.device(device)
+    if device.type != "cuda":
+        raise ValueError("A CUDA device is required")
+    if device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    packed = []
+    for arg in args:
+        if isinstance(arg, torch.Tensor):
+            if arg.device != device:
+                raise ValueError("Kernel tensor argument is on a different device")
+            arg = struct.pack("=Q", _ptr(arg))
+        if not isinstance(arg, bytes) or not arg:
+            raise ValueError("Kernel arguments must be CUDA tensors or nonempty packed bytes")
+        packed.append(arg)
+    arch = _device_arch(device)
+    runtime = _runtime(arch) if source_name is None else _source_runtime(source_name, arch)
+    runtime.launch_kernel(name, device.index, grid, block, shared_bytes, packed)

@@ -1,0 +1,218 @@
+"""FITQ weight expansion and weight-only linear inference."""
+import weakref
+
+import torch
+import torch.nn.functional as F
+
+from . import cuda_rt
+from .hadamard import inv_rotate_out
+from .spec import _spec, decode_tiles
+
+_ACT_CODES = {None: 0, "situ": 1, "gelu_tanh": 2, "swiglu": 3}
+_CHUNK_BYTES = 16 * 1024 * 1024
+_ACT_CACHE = None
+_ACT_CACHE_TOKEN = 0
+
+
+def _clear_act_cache():
+    global _ACT_CACHE
+    _ACT_CACHE = None
+
+
+def _evict_act_cache(token):
+    global _ACT_CACHE
+    if _ACT_CACHE is not None and _ACT_CACHE[0] == token:
+        _ACT_CACHE = None
+
+
+def _cached_fwht_quant_i8(x_orig, x_flat, sign_in, rot_in, act_code, sign_in_key):
+    global _ACT_CACHE, _ACT_CACHE_TOKEN
+    can_cache = (rot_in == 1 or sign_in_key is not None)
+    if can_cache:
+        stream_id = torch.cuda.current_stream(x_orig.device).cuda_stream
+        key = (
+            x_orig._version, x_orig.data_ptr(), x_orig.shape, x_orig.stride(),
+            x_orig.dtype, x_orig.device, stream_id, rot_in, act_code, sign_in_key,
+        )
+        entry = _ACT_CACHE
+        if entry is not None and entry[1]() is x_orig and entry[2] == key:
+            return entry[3]
+    result = cuda_rt.fwht_quant_i8(x_flat, _sign_bytes(sign_in), rot_in, act_code)
+    if can_cache:
+        try:
+            ref = weakref.ref(x_orig)
+        except TypeError:
+            return result
+        _ACT_CACHE_TOKEN += 1
+        token = _ACT_CACHE_TOKEN
+        _ACT_CACHE = (token, ref, key, result)
+        weakref.finalize(x_orig, _evict_act_cache, token)
+    return result
+
+
+def _sign_bytes(sign):
+    return None if sign is None else sign.contiguous().view(torch.uint8)
+
+
+def _can_use_cuda(x):
+    return (x.is_cuda and torch.version.cuda is not None
+            and torch.cuda.get_device_capability(x.device) >= (8, 0))
+
+
+def _eager_activation(x, input_act):
+    if input_act is None:
+        return x
+    if input_act == "gelu_tanh":
+        return F.gelu(x, approximate="tanh")
+    first, second = x.chunk(2, dim=-1)
+    if input_act == "swiglu":
+        return F.silu(first) * second
+    if input_act == "situ":
+        return (4.0 * torch.tanh(second / 4.0) * torch.sigmoid(second)) * (25.0 * torch.tanh(first / 25.0))
+    raise ValueError(f"Unsupported FITQ activation {input_act!r}")
+
+
+def _add_residual(y, residual, scale):
+    if residual is None:
+        return y
+    if not isinstance(scale, torch.Tensor):
+        scale = y.new_tensor(1.0 if scale is None else scale, dtype=torch.float32)
+    return torch.addcmul(residual, y, scale)
+
+
+def fitq_dequantize(streams, s_row, code, unit, rot_in, rot_out, sign_in, sign_out, out_dtype):
+    """Expand a FITQ weight in its original basis on the streams' device."""
+    spec = _spec(code)
+    n = s_row.numel()
+    k = streams.shape[1] // spec.W * 16
+    if n == 0 or k == 0 or n % 16 or streams.shape != (n // 16, k // 16 * spec.W):
+        raise ValueError("Packed streams and row scales do not describe an FITQ matrix")
+    if _can_use_cuda(streams):
+        q = cuda_rt.dequant_u8(spec, streams.contiguous(), n, k)
+    else:
+        words = streams.cpu().numpy()
+        q = torch.empty((n, k), dtype=torch.uint8, device="cpu")
+        tile_cols = k // 16
+        rows_per_batch = max(1, 4096 // tile_cols)
+        for start in range(0, n // 16, rows_per_batch):
+            stop = min(n // 16, start + rows_per_batch)
+            tiles = decode_tiles(spec, words[start:stop].reshape(-1, spec.W))
+            rows = tiles.reshape(stop - start, tile_cols, 16, 16).transpose(0, 2, 1, 3)
+            q[start * 16:stop * 16] = torch.from_numpy(rows.reshape(-1, k))
+        q = q.to(streams.device)
+    weight = (q.float() - spec.centre) * unit * s_row.float()[:, None]
+    if rot_out > 1:
+        weight = inv_rotate_out(weight.T, _sign_bytes(sign_out), rot_out).T
+    if rot_in > 1:
+        weight = inv_rotate_out(weight, _sign_bytes(sign_in), rot_in)
+    return weight.to(out_dtype).contiguous()
+
+
+def _hybrid_attempt(code, a, streams, x_scale, sum_a, eff_scale, *, bias, residual,
+                    res_scale, out_dtype, sign_out, rot_out):
+    m, k = a.shape
+    if k > 65536:
+        raise ValueError(f"K={k} exceeds safe int32 accumulator limit (65536)")
+    n = eff_scale.numel()
+    spec = _spec(code)
+    # Cap dequantized weight chunk to 16 MiB and int32 accumulator to 48 MiB (preserves 30+ TOPS cuBLASLt tiles while preventing 128+ MiB OOM spikes on 4GB GPUs).
+    max_n_w = _CHUNK_BYTES // k
+    max_n_acc = (48 * 1024 * 1024) // (4 * m)
+    chunk_size = min(n, max(64, (min(max_n_w, max_n_acc) // 64) * 64))
+    rotated = rot_out > 1
+    out = torch.empty((m, n), device=a.device, dtype=torch.float32 if rotated else out_dtype)
+    pad_m = (-m) % 8
+    a_mm = F.pad(a, (0, 0, 0, pad_m)) if pad_m else a
+    for start in range(0, n, chunk_size):
+        stop = min(start + chunk_size, n)
+        w_s8 = cuda_rt.dequant_s8(spec, streams, n, k, start, stop - start)
+        acc = torch._int_mm(a_mm, w_s8.T)
+        acc_view = acc[:m] if pad_m else acc
+        chunk_scale = res_scale
+        if not rotated and isinstance(res_scale, torch.Tensor) and res_scale.numel() != 1:
+            chunk_scale = res_scale[start:stop]
+        cuda_rt.int32_epilogue(
+            acc_view, x_scale, sum_a, eff_scale[start:stop], spec.centre - 128.0, out,
+            col_offset=start, bias=None if rotated or bias is None else bias[start:stop],
+            residual=None if rotated else residual, res_scale=1.0 if rotated else chunk_scale,
+        )
+        # Release each chunk before allocating the next one.
+        del acc_view, acc, w_s8
+    del a_mm
+    if rotated:
+        return cuda_rt.inv_hadamard(out, sign_out, rot_out, out_dtype=out_dtype,
+                                    bias=bias, residual=residual, res_scale=res_scale)
+    return out
+
+
+def _hybrid(code, a, streams, x_scale, sum_a, eff_scale, *, bias, residual,
+            res_scale, out_dtype, sign_out, rot_out):
+    oom = False
+    try:
+        return _hybrid_attempt(code, a, streams, x_scale, sum_a, eff_scale, bias=bias,
+                               residual=residual, res_scale=res_scale, out_dtype=out_dtype,
+                               sign_out=sign_out, rot_out=rot_out)
+    except torch.OutOfMemoryError as exc:
+        exc.__traceback__ = None
+        oom = True
+    if oom:
+        _clear_act_cache()
+        torch.cuda.empty_cache()
+        return cuda_rt.gemm_sm86(code, a, streams, x_scale, sum_a, eff_scale, bias=bias,
+                                 residual=residual, res_scale=res_scale, out_dtype=out_dtype,
+                                 sign_out=sign_out, rot_out=rot_out)
+
+
+def fitq_linear(x, streams, s_row, code, unit, rot_in, rot_out, sign_in, sign_out,
+                bias=None, input_act=None, residual=None, residual_scale=None,
+                eff_scale=None, out_dtype=None, sign_in_key=None):
+    """Evaluate FITQ linear over arbitrary leading dimensions."""
+    act_code = _ACT_CODES[input_act]
+    spec = _spec(code)
+    n = s_row.numel()
+    k = streams.shape[1] // spec.W * 16
+    width = k * (2 if act_code in (1, 3) else 1)
+    if x.ndim == 0 or x.shape[-1] != width:
+        raise ValueError(f"FITQ linear expected an input of width {width}")
+    out_dtype = x.dtype if out_dtype is None else out_dtype
+    shape = (*x.shape[:-1], n)
+    if (not _can_use_cuda(x) or x.dtype not in cuda_rt._DTYPE
+            or out_dtype not in cuda_rt._DTYPE or not x.numel()
+            or (torch.is_grad_enabled() and any(
+                t.requires_grad for t in (x, bias, residual, residual_scale) if isinstance(t, torch.Tensor)
+            ))):
+        weight = fitq_dequantize(streams, s_row, spec, unit, rot_in, rot_out,
+                                 sign_in, sign_out, x.dtype)
+        y = F.linear(_eager_activation(x, input_act), weight, bias).to(out_dtype)
+        return _add_residual(y, residual, residual_scale)
+
+    x_orig = x
+    x_flat = x.reshape(-1, width).contiguous()
+    bias = None if bias is None else bias.contiguous()
+    # Keep general broadcasting and dtype promotion in PyTorch. A device
+    # scalar or one scale per output column needs no synchronization.
+    tensor_scale = isinstance(residual_scale, torch.Tensor)
+    simple_scale = not tensor_scale or (
+        residual_scale.device == x_flat.device and residual_scale.dtype in cuda_rt._DTYPE
+        and (residual_scale.ndim == 0 or (
+            torch.promote_types(out_dtype, residual_scale.dtype) == out_dtype
+            and residual_scale.ndim <= len(shape)
+            and residual_scale.numel() in (1, n)
+            and all(dim == 1 for dim in residual_scale.shape[:-1])
+        ))
+    )
+    fuse_residual = (residual is not None and simple_scale and residual.shape == shape
+                     and residual.dtype == out_dtype)
+    res = residual.reshape(-1, n).contiguous() if fuse_residual else None
+    res_scale = residual_scale if fuse_residual and residual_scale is not None else 1.0
+    if fuse_residual and tensor_scale:
+        res_scale = res_scale.reshape(-1).float().contiguous()
+    a, x_scale, sum_a = _cached_fwht_quant_i8(x_orig, x_flat, sign_in, rot_in, act_code, sign_in_key)
+    eff_scale = s_row.float() * unit if eff_scale is None else eff_scale.contiguous()
+    m = a.shape[0]
+    gemm = (cuda_rt.gemm_sm86 if m <= 128 or k % 32 or n % 16
+            or min(n, 64) * k > _CHUNK_BYTES else _hybrid)
+    y = gemm(spec, a, streams.contiguous(), x_scale, sum_a, eff_scale, bias=bias,
+             residual=res, res_scale=res_scale, out_dtype=out_dtype,
+             sign_out=_sign_bytes(sign_out), rot_out=rot_out).reshape(shape)
+    return y if fuse_residual else _add_residual(y, residual, residual_scale)

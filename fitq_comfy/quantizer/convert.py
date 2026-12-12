@@ -1,0 +1,203 @@
+"""Convert a safetensors DiT checkpoint using one CPU weight and bounded GPU batches."""
+import json
+import logging
+import os
+from pathlib import Path
+import shutil
+import struct
+import tempfile
+import time
+
+import torch
+from safetensors import safe_open
+
+from ..encoder import quantize_matrix
+from ..spec import CODE_SPECS
+from .dit_profiles import PRESETS, count_blocks, detect_architecture, select_code
+
+_FLOAT_DTYPES = {torch.float32, torch.float16, torch.bfloat16}
+_STORAGE = {torch.int32: "I32", torch.float16: "F16", torch.bfloat16: "BF16", torch.uint8: "U8"}
+
+
+def _json_tensor(conf):
+    return torch.tensor(list(json.dumps(conf, separators=(",", ":")).encode("utf-8")), dtype=torch.uint8)
+
+
+def _int8_weight(weight, scale, conf):
+    if weight.dtype == torch.uint8:
+        weight = weight.view(torch.int8)
+    if scale.ndim == 1 and weight.ndim == 2 and scale.numel() == weight.shape[0]:
+        scale = scale[:, None]
+    nested = conf.get("params")
+    nested = nested if isinstance(nested, dict) else {}
+    if conf.get("convrot", nested.get("convrot", False)):
+        from comfy_kitchen.backends.eager.quantization import dequantize_int8_convrot_weight
+
+        group = int(conf.get("convrot_groupsize", nested.get("convrot_groupsize", 256)))
+        return dequantize_int8_convrot_weight(weight, scale, group)
+    return weight.float() * scale
+
+
+class _StreamWriter:
+    def __init__(self, payload):
+        self.payload = payload
+        self.header = {}
+        self.offset = 0
+
+    def write(self, key, tensor, dtype=None):
+        if key in self.header:
+            raise ValueError(f"Duplicate checkpoint tensor {key}")
+        tensor = tensor.detach().contiguous().cpu()
+        end = self.offset + tensor.nbytes
+        self.header[key] = {"dtype": dtype or _STORAGE[tensor.dtype],
+                            "shape": list(tensor.shape), "data_offsets": [self.offset, end]}
+        self.payload.write(memoryview(tensor.reshape(-1).view(torch.uint8).numpy()))
+        self.offset = end
+
+    def finish(self, destination, metadata):
+        header = json.dumps({**self.header, "__metadata__": metadata},
+                            ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        header += b" " * (-len(header) % 8)
+        with destination.open("wb") as handle:
+            handle.write(struct.pack("<Q", len(header)))
+            handle.write(header)
+            self.payload.seek(0)
+            shutil.copyfileobj(self.payload, handle, length=4 * 1024 * 1024)
+
+
+def _hessian_for(hessians, key, expected_k=None):
+    layer = key.removesuffix(".weight")
+    stripped = layer.removeprefix("model.diffusion_model.")
+    candidates = [key, layer, stripped, f"{stripped}.weight"]
+    # Input-group aliasing: projections sharing an identical input share X^T X.
+    for suffix, canonical in (
+        (".self_attn.k_proj", ".self_attn.q_proj"), (".self_attn.v_proj", ".self_attn.q_proj"),
+        (".cross_attn.v_proj", ".cross_attn.k_proj"),
+        (".attn.wk", ".attn.wq"), (".attn.wv", ".attn.wq"), (".attn.gate", ".attn.wq"),
+        (".mlp.up", ".mlp.gate"),
+    ):
+        if stripped.endswith(suffix):
+            alt = stripped[:-len(suffix)] + canonical
+            candidates.extend((alt, f"model.diffusion_model.{alt}", f"{alt}.weight"))
+    for cand in candidates:
+        if cand in hessians:
+            h = hessians.get(cand)
+            if h is not None and (expected_k is None or tuple(h.shape) == (expected_k, expected_k)):
+                return h
+    return None
+
+
+@torch.no_grad()
+def convert_checkpoint(source, destination, *, preset="balanced", code=None, rot_in_max=1024,
+                       rot_out=1, beam=None, hessians=None):
+    """Write a ComfyUI mixed-precision safetensors checkpoint atomically."""
+    source, destination = Path(source), Path(destination)
+    if source.resolve() == destination.resolve():
+        raise ValueError("Source and destination checkpoints must differ")
+    if rot_in_max < 1 or rot_in_max > 4096:
+        raise ValueError("rot_in_max must be between 1 and 4096")
+    if not 1 <= rot_out <= 128 or rot_out & (rot_out - 1):
+        raise ValueError("rot_out must be a power of two up to 128")
+    if preset not in PRESETS or (code is not None and code not in CODE_SPECS):
+        raise ValueError("Unknown FITQ preset or code")
+    if beam is not None and not 1 <= beam <= 128:
+        raise ValueError("beam must be between 1 and 128")
+    rot_cap = 1 << (rot_in_max.bit_length() - 1)
+    hessians = {} if hessians is None else hessians
+    started = time.perf_counter()
+    quantized = weight_count = fitq_bytes = 0
+
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".fitq-") as work:
+        output = Path(work) / "checkpoint.safetensors"
+        with (Path(work) / "payload").open("w+b") as payload, safe_open(
+            source, framework="pt", device="cpu"
+        ) as checkpoint:
+            writer = _StreamWriter(payload)
+            keys = set(checkpoint.keys())
+            architecture = detect_architecture(keys)
+            num_blocks = count_blocks(keys, architecture)
+            metadata = dict(checkpoint.metadata() or {})
+            legacy = json.loads(metadata.pop("_quantization_metadata", "{}")).get("layers", {})
+            consumed = set()
+            foreign_layers = set()
+            logging.info("Detected %s checkpoint", architecture)
+
+            for key in sorted(keys):
+                if not key.endswith(".weight"):
+                    continue
+                layer = key.removesuffix(".weight")
+                meta_key = f"{layer}.comfy_quant"
+                conf = (json.loads(checkpoint.get_tensor(meta_key).numpy().tobytes())
+                        if meta_key in keys else legacy.get(layer))
+                if conf is not None and conf.get("format") != "int8_tensorwise":
+                    foreign_layers.add(layer)
+                    if meta_key not in keys:
+                        writer.write(meta_key, _json_tensor(conf))
+                    continue
+
+                view = checkpoint.get_slice(key)
+                selected = select_code(key, view.get_shape(), architecture, preset=preset,
+                                       code=code, num_blocks=num_blocks)
+                if selected is None and conf is not None:
+                    foreign_layers.add(layer)
+                    if meta_key not in keys:
+                        writer.write(meta_key, _json_tensor(conf))
+                    continue
+                weight = checkpoint.get_tensor(key)
+                if conf is not None:
+                    scale_key = f"{layer}.weight_scale"
+                    weight = _int8_weight(weight, checkpoint.get_tensor(scale_key), conf)
+                    consumed.update((scale_key, meta_key))
+                if weight.dtype not in _FLOAT_DTYPES:
+                    del weight
+                    continue
+                consumed.add(key)
+                if selected is None:
+                    writer.write(key, weight.to(torch.bfloat16))
+                    del weight
+                    continue
+
+                n, k = weight.shape
+                if n % rot_out:
+                    raise ValueError(f"{layer}: rot_out={rot_out} must divide N={n}")
+                hessian = _hessian_for(hessians, key, expected_k=k)
+                q = quantize_matrix(weight, selected, H=hessian, rot_in=min(k & -k, rot_cap),
+                                    rot_out=rot_out, beam=beam)
+                start = writer.offset
+                writer.write(key, q.streams)
+                writer.write(f"{layer}.weight_scale", q.s_row)
+                if q.sign_in is not None:
+                    writer.write(f"{layer}.weight_sign_in", q.sign_in.view(torch.int32))
+                if q.sign_out is not None:
+                    writer.write(f"{layer}.weight_sign_out", q.sign_out.view(torch.int32))
+                qconf = {"format": "fitq", "code": q.code, "unit": q.unit,
+                         "rot_in": q.rot_in, "rot_out": q.rot_out}
+                if conf is not None and conf.get("full_precision_matrix_mult"):
+                    qconf["full_precision_matrix_mult"] = True
+                writer.write(meta_key, _json_tensor(qconf))
+                fitq_bytes += writer.offset - start
+                weight_count += weight.numel()
+                quantized += 1
+                logging.info("%s %s %.2f dB SQNR%s", layer, selected, q.sqnr_db,
+                             " (LDLQ)" if hessian is not None else "")
+                del weight, q, hessian
+
+            for key in sorted(keys - consumed):
+                tensor = checkpoint.get_tensor(key)
+                if tensor.dtype in _FLOAT_DTYPES and key.rpartition(".")[0] not in foreign_layers:
+                    writer.write(key, tensor.to(torch.bfloat16))
+                else:
+                    writer.write(key, tensor, checkpoint.get_slice(key).get_dtype())
+                del tensor
+            writer.finish(output, metadata)
+        os.replace(output, destination)
+
+    stats = {
+        "architecture": architecture, "quantized_layers": quantized,
+        "file_size": destination.stat().st_size,
+        "effective_bpw": 8 * fitq_bytes / weight_count if weight_count else 0.0,
+        "elapsed_seconds": time.perf_counter() - started,
+    }
+    logging.info("%d FITQ layers, %.2f MiB file, %.3f effective bpw, %.1fs",
+                 quantized, stats["file_size"] / 2**20, stats["effective_bpw"], stats["elapsed_seconds"])
+    return stats
