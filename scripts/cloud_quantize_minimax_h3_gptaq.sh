@@ -30,6 +30,7 @@
 #   CLIP_FILE="text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
 #   WORK_DIR="/workspace/minimax_h3_gptaq"
 #   UPLOAD_HF=1                             # 1 = auto-upload each checkpoint to HF (default ON)
+#   ASYNC_UPLOAD=1                          # 1 = overlap HF upload in background while GPU quantizes next preset
 #   HF_REPO_VIDEO=""                        # Default: "<hf_user>/MiniMax-H3-FITQ"
 #   HF_REPO_IMAGE=""                        # Default: "<hf_user>/MiniMax-H3-Image-FITQ"
 #   CLEANUP_SRC=0                           # 1 = delete 40GB BF16 source after each model finishes
@@ -55,6 +56,7 @@ CLIP_REPO="${CLIP_REPO:-Comfy-Org/MiniMax-H3}"
 CLIP_FILE="${CLIP_FILE:-text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors}"
 WORK_DIR="${WORK_DIR:-/workspace/minimax_h3_gptaq}"
 UPLOAD_HF="${UPLOAD_HF:-1}"
+ASYNC_UPLOAD="${ASYNC_UPLOAD:-1}"
 HF_REPO_VIDEO="${HF_REPO_VIDEO:-}"
 HF_REPO_IMAGE="${HF_REPO_IMAGE:-}"
 CLEANUP_SRC="${CLEANUP_SRC:-0}"
@@ -78,7 +80,7 @@ df -h "${WORK_DIR}" | awk 'NR==2 {print "Disk free:", $4, "at", $6}'
 echo "Models:  ${MODELS}"
 echo "Formats: INT8=${RUN_INT8} | FITQ=${RUN_FITQ} (presets: ${PRESETS} | beam=${BEAM})"
 echo "GPTAQ:   alpha=${ALPHA}, damp=${DAMP}, gptaq_damp=${GPTAQ_DAMP}, max_rel_shift=${MAX_REL_SHIFT}"
-echo "Upload:  UPLOAD_HF=${UPLOAD_HF} | CLEANUP_SRC=${CLEANUP_SRC} | CLEANUP_OUT=${CLEANUP_OUT}"
+echo "Upload:  UPLOAD_HF=${UPLOAD_HF} (async=${ASYNC_UPLOAD}) | CLEANUP_SRC=${CLEANUP_SRC} | CLEANUP_OUT=${CLEANUP_OUT}"
 echo "=================================================================="
 
 echo "=== [1/5] Installing Python transfer/hub deps & checking HF auth ==="
@@ -216,6 +218,55 @@ PY
     fi
 }
 
+UPLOAD_PID=""
+UPLOAD_LABEL=""
+UPLOAD_LOG="${WORK_DIR}/upload_bg.log"
+
+wait_pending_upload() {
+    if [[ -n "${UPLOAD_PID}" ]]; then
+        echo ">>> Waiting for previous background upload (${UPLOAD_LABEL}, pid=${UPLOAD_PID})..."
+        if ! wait "${UPLOAD_PID}"; then
+            echo "ERROR: Background upload failed for ${UPLOAD_LABEL}. Recent log:" >&2
+            tail -n 40 "${UPLOAD_LOG}" >&2 || true
+            UPLOAD_PID=""
+            return 1
+        fi
+        echo ">>> Background upload complete: ${UPLOAD_LABEL}"
+        UPLOAD_PID=""
+        UPLOAD_LABEL=""
+    fi
+}
+
+enqueue_upload_and_readme() {
+    local local_file="$1"
+    local repo_id="$2"
+    local kind="$3"
+    local fname="$4"
+    local stats_json="$5"
+    local model_stem="$6"
+
+    if [[ "${UPLOAD_HF}" != "1" ]]; then
+        update_hf_readme "${repo_id}" "${kind}" "${fname}" "${stats_json}" "${model_stem}"
+        return 0
+    fi
+
+    # Keep at most 1 upload in flight: prevents README/manifest commit races and caps disk overhead.
+    wait_pending_upload
+
+    if [[ "${ASYNC_UPLOAD}" == "1" ]]; then
+        UPLOAD_LABEL="${repo_id}/${fname}"
+        echo ">>> [BG] Queued async upload & README update: ${UPLOAD_LABEL} (log: ${UPLOAD_LOG})"
+        (
+            upload_and_maybe_cleanup "${local_file}" "${repo_id}"
+            update_hf_readme "${repo_id}" "${kind}" "${fname}" "${stats_json}" "${model_stem}"
+        ) >>"${UPLOAD_LOG}" 2>&1 &
+        UPLOAD_PID=$!
+    else
+        upload_and_maybe_cleanup "${local_file}" "${repo_id}"
+        update_hf_readme "${repo_id}" "${kind}" "${fname}" "${stats_json}" "${model_stem}"
+    fi
+}
+
 echo "=== [4/5] Downloading models, quantizing (INT8 + 4 FITQ presets) & uploading ==="
 for M in ${MODELS}; do
     case "${M}" in
@@ -252,6 +303,7 @@ for M in ${MODELS}; do
             ;;
     esac
 
+    wait_pending_upload
     update_hf_readme "${TARGET_HF_REPO}" "${HF_KIND}"
 
     SRC_LOCAL="${DM_DIR}/$(basename "${SRC_FILE}")"
@@ -318,8 +370,7 @@ PY
             else
                 echo ">>> [${M}] Found local file, uploading: ${OUT_INT8}"
             fi
-            upload_and_maybe_cleanup "${OUT_INT8}" "${TARGET_HF_REPO}"
-            update_hf_readme "${TARGET_HF_REPO}" "${HF_KIND}" "${INT8_NAME}" "${STATS_INT8}" "${OUT_STEM}"
+            enqueue_upload_and_readme "${OUT_INT8}" "${TARGET_HF_REPO}" "${HF_KIND}" "${INT8_NAME}" "${STATS_INT8}" "${OUT_STEM}"
         fi
     fi
 
@@ -350,8 +401,7 @@ PY
             else
                 echo ">>> [${M}/${PRESET}] Found local file, uploading: ${OUT_FITQ}"
             fi
-            upload_and_maybe_cleanup "${OUT_FITQ}" "${TARGET_HF_REPO}"
-            update_hf_readme "${TARGET_HF_REPO}" "${HF_KIND}" "${FITQ_NAME}" "${STATS_FITQ}" "${OUT_STEM}"
+            enqueue_upload_and_readme "${OUT_FITQ}" "${TARGET_HF_REPO}" "${HF_KIND}" "${FITQ_NAME}" "${STATS_FITQ}" "${OUT_STEM}"
         done
     fi
 
@@ -364,6 +414,8 @@ PY
         fi
     fi
 done
+
+wait_pending_upload
 
 echo ""
 echo "=== [5/5] ALL DONE! Remaining local outputs ==="
