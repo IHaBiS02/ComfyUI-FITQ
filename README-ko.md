@@ -14,6 +14,8 @@ Diffusion Transformer(DiT) 모델을 위한 **FITQ 1.0**(Fewest-Instruction Trel
 
 ## 실측 벤치마크 (RTX 3050 4GB Laptop, `rtx3050-comfy-opt` 활성화)
 
+> 생성 이미지 나란히 비교(Anima · MOSS-Image · SnapRef · Krea2)와 SM86 커널 TOPS 상세 표는 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)를 참고하세요.
+
 ### Anima v1.1 (`896×1152`, 20 steps, CFG 4.0, `er_sde`/`simple`)
 | 모델 | 파일 크기 | 평균 bpw (FITQ bpw) | KSampler (steady) | 피크 RAM | 피크 VRAM | vs BF16 PSNR / WinSSIM |
 |---|---:|---:|---|---:|---:|---|

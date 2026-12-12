@@ -14,6 +14,8 @@ Standalone ComfyUI custom node, SM80/SM86+ CUDA inference kernels, GPU tail-biti
 
 ## Real Benchmarks (RTX 3050 4GB Laptop, `rtx3050-comfy-opt` enabled)
 
+> See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for side-by-side visual comparisons (Anima, MOSS-Image, SnapRef, Krea2) and SM86 kernel TOPS microbenchmarks.
+
 ### Anima v1.1 (`896×1152`, 20 steps, CFG 4.0, `er_sde`/`simple`)
 | Model | File Size | Avg bpw (FITQ bpw) | KSampler (steady) | Peak RAM | Peak VRAM | vs BF16 PSNR / WinSSIM |
 |---|---:|---:|---|---:|---:|---|
