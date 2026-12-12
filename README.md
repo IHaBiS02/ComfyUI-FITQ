@@ -32,7 +32,7 @@ Standalone ComfyUI custom node, SM80/SM86+ CUDA inference kernels, GPU tail-biti
 | INT8 ConvRot + LDLQ (168 layers) | 5.04 GiB | 8.53 (~8.0) | 78.08s (`4.669 s/it`) | 13.24 GiB | 2,120 MiB | 28.92 dB / 0.9524 |
 | FITQ `compact` (RTN) | 2.64 GiB | 4.46 (3.67) | 84.75s (`5.137 s/it`) | 11.00 GiB | 2,316 MiB | 12.10 dB / 0.4628 (vs INT8) |
 | **FITQ `balanced-ldlq`** | **3.01 GiB (31.7% of BF16)** | **5.08 (4.34)** | **84.91s (`5.161 s/it`)** | **11.38 GiB** | **2,299 MiB** | **23.81 dB / 0.8788** |
-| SnapRef Moss (`balanced-ldlq`, 768², 14st) | 3.01 GiB | 5.08 (4.34) | 52.46s (`3.468 s/it`) | 14.01 GiB | 2,848 MiB | 20.20 dB / 0.8167 (vs INT8) |
+| SnapRef Moss (`balanced-ldlq`, 1024², SLG22, 20st) | 3.01 GiB | 5.08 (4.34) | 119.91s (`5.654 s/it`) | 13.98 GiB (-9.27 GiB vs BF16) | 2,413 MiB | identity preserved (16.89 dB / 0.6653 vs BF16) |
 
 ### Krea2 Turbo 12.8B (`1024×1024`, 8 steps, CFG 1.0, `euler`/`simple`)
 | Model | File Size | Avg bpw (FITQ bpw) | KSampler (steady) | Peak RAM | Peak VRAM | vs INT8 PSNR / WinSSIM |
