@@ -80,6 +80,34 @@ MOSS-Image FFN Down (`M=4096, N=3072, K=8192`, BF16 I/O, `rot_in=1024`, `rot_out
 
 ---
 
+## 5. LDLQ Ablation & Visual Diff Heatmaps (No-LDLQ vs LDLQ)
+
+Each diff heatmap displays `|candidate - BF16| × 4` on a dark-to-bright perceptual scale (black = `0` error, indigo/magenta = minor error, bright orange/yellow = large drift).
+
+### Anima v1.1 — FITQ & INT8-ConvRot (No-LDLQ vs LDLQ)
+
+![Anima LDLQ Ablation and Diff Heatmaps](images/ldlq_ablation_anima.webp)
+
+| Variant | Method | Size | vs BF16 PSNR | vs BF16 MAE (`/255`) | LDLQ Gain |
+|---|---|---:|---:|---:|---|
+| FITQ | No-LDLQ (`compact` RTN) | 1.38 GiB | 14.42 dB | 31.37 | baseline |
+| FITQ | **With Block LDLQ (`balanced`)** | **1.53 GiB** | **20.15 dB** | **13.69** | **`+5.73 dB` (-56% MAE)** |
+| INT8-ConvRot | No-LDLQ (RTN, 254 + 26 BF16 edges) | 2.47 GiB | 21.47 dB | 11.04 | baseline |
+| INT8-ConvRot | **With Regular-Hadamard LDLQ (All 280)** | **2.26 GiB** | **22.49 dB** | **9.53** | **`+1.02 dB` (-14% MAE, -215 MiB, +8.5% faster)** |
+
+### MOSS-Image SFT — FITQ & INT8-ConvRot (No-LDLQ vs LDLQ)
+
+![MOSS-Image LDLQ Ablation and Diff Heatmaps](images/ldlq_ablation_moss.webp)
+
+| Variant | Method | Size | vs BF16 PSNR | vs BF16 MAE (`/255`) | LDLQ Gain |
+|---|---|---:|---:|---:|---|
+| FITQ | No-LDLQ (`compact` RTN) | 2.64 GiB | 11.96 dB | 53.71 | baseline |
+| FITQ | **With Block LDLQ (`balanced`)** | **3.01 GiB** | **23.81 dB** | **10.56** | **`+11.86 dB` (-80% MAE)** |
+| INT8-ConvRot | No-LDLQ (RTN, 168 layers) | 5.04 GiB | 29.38 dB | 4.69 | baseline (already near-lossless at 8-bit) |
+| INT8-ConvRot | With Regular-Hadamard LDLQ (168 layers) | 5.04 GiB | 28.92 dB | 4.83 | visually indistinguishable (~29 dB) |
+
+---
+
 ## Key Takeaways
 
 1. **Block LDLQ is essential for 3.5–4.5 bit FITQ on DiTs**: Adding Hessian-aware error feedback improves FITQ visual fidelity by **+5.7 dB on Anima** (`14.42 → 20.15 dB`) and **+11.7 dB on MOSS-Image** (`12.10 → 23.81 dB`), turning 3.5–4.5 bpw trellis checkpoints into production-usable DiT models at ~30–40% of BF16 size.
