@@ -156,13 +156,30 @@ def _load_gguf_model(comfy_dir: Path, model_path: Path):
     ops_mod = importlib.import_module(f"{pkg_name}.ops")
     nodes_mod = importlib.import_module(f"{pkg_name}.nodes")
 
-    sd = loader_mod.gguf_sd_loader(str(model_path))
+    import inspect
+    ops = ops_mod.GGMLOps()
+    ops.Linear.dequant_dtype = None
+    ops.Linear.patch_dtype = None
+
+    loaded = loader_mod.gguf_sd_loader(str(model_path))
+    if isinstance(loaded, tuple):
+        sd, extra = loaded[0], (loaded[1] if len(loaded) > 1 and isinstance(loaded[1], dict) else {})
+    else:
+        sd, extra = loaded, {}
+
+    kwargs = {}
+    valid_params = inspect.signature(comfy.sd.load_diffusion_model_state_dict).parameters
+    if "metadata" in valid_params:
+        kwargs["metadata"] = extra.get("metadata", {})
+
     model = comfy.sd.load_diffusion_model_state_dict(
-        sd, model_options={"custom_operations": ops_mod.GGMLOps}
+        sd, model_options={"custom_operations": ops}, **kwargs,
     )
     if model is None:
         raise RuntimeError(f"ComfyUI-GGUF could not detect architecture for {model_path}")
-    return nodes_mod.GGUFModelPatcher.clone(model)
+    model = nodes_mod.GGUFModelPatcher.clone(model)
+    model.patch_on_device = False
+    return model
 
 
 def _load_nf4_model(comfy_dir: Path, model_path: Path):
