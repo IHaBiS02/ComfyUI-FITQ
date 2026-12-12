@@ -167,10 +167,36 @@ def _load_gguf_model(comfy_dir: Path, model_path: Path):
     else:
         sd, extra = loaded, {}
 
+    meta = dict(extra.get("metadata", {}) or {})
+    # Unsloth / ComfyUI-GGUF drops safetensors __metadata__["config"] on MiniMax-H3-Image,
+    # which breaks MiniMaxH3ImageModel.__init__(pdd_sigmas=...) and latents_dim = 576 // (4 * pdd_steps).
+    if (
+        "config" not in meta
+        and "video_patch_proj.weight" in sd
+        and "condition_proj.weight" in sd
+        and "audio_patch_proj.weight" not in sd
+    ):
+        vout = sd.get("final_layer.video_out.weight")
+        if vout is not None and vout.shape[0] == 576:
+            meta["config"] = json.dumps({
+                "transformer": {
+                    "pdd_steps": 6,
+                    "pdd_sigmas": [
+                        1.0,
+                        0.9675236940383911,
+                        0.8875485062599182,
+                        0.75,
+                        0.5327739119529724,
+                        0.23200887441635132,
+                        0.0,
+                    ],
+                }
+            })
+
     kwargs = {}
     valid_params = inspect.signature(comfy.sd.load_diffusion_model_state_dict).parameters
     if "metadata" in valid_params:
-        kwargs["metadata"] = extra.get("metadata", {})
+        kwargs["metadata"] = meta
 
     model = comfy.sd.load_diffusion_model_state_dict(
         sd, model_options={"custom_operations": ops}, **kwargs,
