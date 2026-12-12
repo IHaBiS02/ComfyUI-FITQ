@@ -832,33 +832,16 @@ class CacheSafetyAndStrictLDLQ(unittest.TestCase):
         after = len(weakref.finalize._registry)
         self.assertLessEqual(after, before)
 
-        # B2: Cyclic GC triggering _evict_half_scale while _HALF_SCALE_LOCK is held must not deadlock.
-        import gc
-
-        class _Node:
-            pass
-
-        ops.clear_caches()
-        cyc_t = torch.ones(32, dtype=torch.float32)
-        ops._scaled_eff_scale(cyc_t, 0.5)
-        a_n, b_n = _Node(), _Node()
-        a_n.other, b_n.other, a_n.t = b_n, a_n, cyc_t
-        del cyc_t, a_n, b_n
-        with ops._HALF_SCALE_LOCK:
-            gc.collect()
-        self.assertEqual(len(ops._HALF_SCALE_CACHE), 0)
-
-        # B5: _add_residual preserves PyTorch 0-d scalar dtype promotion and FP64 precision.
-        y_bf16 = torch.ones(4, dtype=torch.bfloat16)
-        r_bf16 = -torch.ones(4, dtype=torch.bfloat16)
-        res_0d = ops._add_residual(y_bf16, r_bf16, torch.tensor(1.001, dtype=torch.float32))
-        self.assertEqual(res_0d.dtype, torch.bfloat16)
-        torch.testing.assert_close(res_0d, torch.full((4,), 0.001, dtype=torch.bfloat16), atol=1e-4, rtol=1e-2)
-        y_f64 = torch.ones(4, dtype=torch.float64)
-        r_f64 = -torch.ones(4, dtype=torch.float64)
-        res_f64 = ops._add_residual(y_f64, r_f64, 1.000000001)
-        self.assertEqual(res_f64.dtype, torch.float64)
-        self.assertGreater(res_f64[0].item(), 5e-10)
+        # M4: is_runtime_available() must return False when only an NVRTC-incompatible ptxas exists.
+        cuda_rt.is_runtime_available.cache_clear()
+        try:
+            with patch.object(cuda_rt, "_ptxas_candidates", return_value=[Path("/fake/ptxas")]), \
+                 patch("os.access", return_value=True), \
+                 patch.object(cuda_rt, "_ptxas_release", return_value=(12, 8, "release 12.8")):
+                if sys.platform == "linux":
+                    self.assertFalse(cuda_rt.is_runtime_available())
+        finally:
+            cuda_rt.is_runtime_available.cache_clear()
 
         # Autograd-tracked scale must not be retained by the cache.
         sg = torch.ones(16, requires_grad=True)

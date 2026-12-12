@@ -259,6 +259,8 @@ def main():
     ap.add_argument("--max-blocks", type=int, default=0, help="If >0, stop after N blocks (diagnostic mode, does not write output)")
     ap.add_argument("--save-samples", default=None, help="Optional .pt cache path to save captured layers[0] samples")
     ap.add_argument("--load-samples", default=None, help="Optional .pt cache path to load previously captured layers[0] samples")
+    ap.add_argument("--allow-legacy-samples", action="store_true",
+                    help="Allow loading metadata-free legacy list sample caches (still validates tensor shapes)")
     args = ap.parse_args()
 
     def _paths_alias(a: Path, b: Path) -> bool:
@@ -334,8 +336,13 @@ def main():
             if meta_env.get("num_blocks") != num_blocks:
                 raise ValueError(f"Sample cache num_blocks={meta_env.get('num_blocks')} != model num_blocks={num_blocks}")
             samples = loaded["samples"]
-        else:
+        elif args.allow_legacy_samples and isinstance(loaded, list):
+            logging.warning("Loading legacy metadata-free sample cache (--allow-legacy-samples)")
             samples = loaded
+        else:
+            raise ValueError(
+                "Sample cache must be a versioned metadata envelope dict (pass --allow-legacy-samples for legacy list caches)"
+            )
     else:
         calib_path = args.calib_model or str(source)
         logging.info("Capturing layers[0] entry samples from %s (%d prompts x %d steps @ %dx%d)...",
@@ -360,21 +367,38 @@ def main():
     if not isinstance(samples, list) or not samples:
         raise ValueError("GPTAQ requires non-empty calibration samples")
     total_tokens = 0
+    head_dim = hidden_dim // heads
     for idx_s, s in enumerate(samples):
         if not isinstance(s, dict) or not {"x_fp", "x_q", "mod", "pe", "mask"}.issubset(s):
             raise ValueError(f"Invalid calibration sample at index {idx_s} (missing required keys)")
-        if (
-            not isinstance(s["x_fp"], torch.Tensor) or not isinstance(s["x_q"], torch.Tensor)
-            or s["x_fp"].ndim != 3 or s["x_fp"].shape != s["x_q"].shape or s["x_fp"].shape[-1] != hidden_dim
-        ):
-            raise ValueError(f"Calibration sample {idx_s} shape {tuple(s['x_fp'].shape)} incompatible with hidden_dim={hidden_dim}")
-        if not isinstance(s["mod"], (tuple, list)) or len(s["mod"]) < 6 or not all(isinstance(m, torch.Tensor) for m in s["mod"][:6]):
+        if not isinstance(s["x_fp"], torch.Tensor) or not isinstance(s["x_q"], torch.Tensor):
+            raise ValueError(f"Calibration sample {idx_s} x_fp and x_q must be tensors")
+        if s["x_fp"].ndim != 3 or s["x_fp"].shape != s["x_q"].shape or s["x_fp"].shape[-1] != hidden_dim:
+            raise ValueError(
+                f"Calibration sample {idx_s} shape {tuple(s['x_fp'].shape)} incompatible with hidden_dim={hidden_dim}"
+            )
+        bsz, seq_len, _ = s["x_fp"].shape
+        if not isinstance(s["mod"], (tuple, list)) or len(s["mod"]) < 6:
             raise ValueError(f"Calibration sample {idx_s} has invalid mod tuple (expected >=6 tensors)")
-        if not isinstance(s["pe"], torch.Tensor):
-            raise ValueError(f"Calibration sample {idx_s} has invalid pe tensor")
-        if s["mask"] is not None and not isinstance(s["mask"], torch.Tensor):
-            raise ValueError(f"Calibration sample {idx_s} has invalid mask")
-        total_tokens += s["x_fp"].shape[0] * s["x_fp"].shape[1]
+        for mi, m in enumerate(s["mod"][:6]):
+            if not isinstance(m, torch.Tensor) or m.ndim != 3 or m.shape[-1] != hidden_dim or m.shape[0] not in (1, bsz) or m.shape[1] not in (1, seq_len):
+                raise ValueError(f"Calibration sample {idx_s} mod[{mi}] has incompatible shape/type")
+        pe = s["pe"]
+        if (
+            not isinstance(pe, torch.Tensor)
+            or pe.ndim != 6
+            or pe.shape[0] not in (1, bsz)
+            or pe.shape[1] != seq_len
+            or pe.shape[2] not in (1, heads)
+            or pe.shape[3] != head_dim // 2
+            or tuple(pe.shape[4:]) != (2, 2)
+        ):
+            raise ValueError(f"Calibration sample {idx_s} pe has incompatible shape/type")
+        mask = s["mask"]
+        if mask is not None:
+            if not isinstance(mask, torch.Tensor) or mask.ndim not in (2, 3, 4) or mask.shape[-1] != seq_len:
+                raise ValueError(f"Calibration sample {idx_s} mask has incompatible shape/type")
+        total_tokens += bsz * seq_len
     if total_tokens <= 0:
         raise ValueError("GPTAQ calibration samples contain zero tokens")
     logging.info("Captured %d forward samples (%d tokens) in %.1fs", len(samples), total_tokens, time.perf_counter() - t0)

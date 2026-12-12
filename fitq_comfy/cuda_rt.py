@@ -377,16 +377,18 @@ def _ptxas(nvrtc_major: int = 0, nvrtc_minor: int = 0) -> tuple[Path, str]:
 
 @lru_cache(maxsize=1)
 def is_runtime_available() -> bool:
-    """Return True when the Linux NVRTC/ptxas/g++ JIT toolchain is available and executable."""
+    """Return True when a coherent, NVRTC-compatible Linux JIT toolchain is available."""
     if sys.platform != "linux" or shutil.which("g++") is None:
         return False
     try:
         _find_cuda_lib(_cuda_sonames("libcudart"))
-        _find_cuda_lib(_cuda_sonames("libnvrtc"))
         if not any((d / "cuda_runtime.h").is_file() for d in _cuda_include_dirs()):
             return False
-        _ptxas()
-    except (FileNotFoundError, OSError, subprocess.SubprocessError):
+        lib = _nvrtc()
+        major, minor = ct.c_int(), ct.c_int()
+        _check_nvrtc(lib, lib.nvrtcVersion(ct.byref(major), ct.byref(minor)))
+        _ptxas(major.value, minor.value)
+    except (FileNotFoundError, OSError, RuntimeError, subprocess.SubprocessError):
         return False
     return True
 
