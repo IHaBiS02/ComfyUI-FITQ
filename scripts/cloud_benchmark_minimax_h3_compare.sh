@@ -46,7 +46,7 @@ BENCH_OUT_ROOT="${WORK_DIR}/bench_compare"
 VAE_DIR="${COMFY_DIR}/models/vae"
 TE_DIR="${COMFY_DIR}/models/text_encoders"
 
-mkdir -p "${BENCH_MODELS_DIR}" "${BENCH_OUT_ROOT}" "${SAMPLES_DIR}" "${VAE_DIR}" "${TE_DIR}"
+mkdir -p "${BENCH_MODELS_DIR}" "${BENCH_OUT_ROOT}" "${SAMPLES_DIR}"
 
 export HF_HUB_ENABLE_HF_TRANSFER=1
 export HF_HUB_CACHE="${HF_HUB_CACHE:-${WORK_DIR}/.hf_cache/hub}"
@@ -74,6 +74,9 @@ echo "=== [1/3] Bootstrapping ComfyUI + ComfyUI-FITQ & installing benchmark deps
 "${PYTHON_BIN}" -m pip install -q --upgrade "huggingface_hub[hf_transfer]" safetensors numpy imageio-ffmpeg pillow
 
 if [[ ! -d "${COMFY_DIR}/.git" ]]; then
+    if [[ -d "${COMFY_DIR}" && ! -f "${COMFY_DIR}/main.py" ]]; then
+        rm -rf "${COMFY_DIR}"
+    fi
     git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git "${COMFY_DIR}"
     grep -viE '^(torch|torchvision|torchaudio)([<>=!~ ]|$)' "${COMFY_DIR}/requirements.txt" > /tmp/comfy_bench_reqs.txt
     "${PYTHON_BIN}" -m pip install -q -r /tmp/comfy_bench_reqs.txt
@@ -101,15 +104,19 @@ if [[ "${INSTALL_LPIPS}" == "1" ]]; then
     "${PYTHON_BIN}" -c "import lpips" >/dev/null 2>&1 || "${PYTHON_BIN}" -m pip install -q scipy tqdm || true
 fi
 
-HF_USER="${HF_USER:-$("${PYTHON_BIN}" - <<'PY'
+HF_AUTH_USER="$("${PYTHON_BIN}" - <<'PY'
 from huggingface_hub import HfApi
 try:
     print(HfApi().whoami().get("name", ""))
 except Exception:
     print("")
 PY
-)}"
-HF_USER="${HF_USER:-IHaBiS}"
+)"
+if [[ "${UPLOAD_REPORT}" == "1" && -z "${HF_AUTH_USER}" ]]; then
+    echo "ERROR: UPLOAD_REPORT=1 requires HuggingFace authentication. Run 'hf auth login' (or export HF_TOKEN=...) first." >&2
+    exit 1
+fi
+HF_USER="${HF_USER:-${HF_AUTH_USER:-IHaBiS}}"
 echo "Using HF user repo prefix: ${HF_USER}"
 
 hf_get_file() {
