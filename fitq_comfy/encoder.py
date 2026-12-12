@@ -126,10 +126,11 @@ def quantize_matrix(W, code, *, H=None, C=None, rot_in=None, rot_out=1, sign_in=
     generator = torch.Generator().manual_seed(seed)
     sign_in = _rotation_signs(sign_in, k, rot_in, generator, W.device)
     sign_out = _rotation_signs(sign_out, n, rot_out, generator, W.device)
-    packed = torch.empty((n // 16, k // 16, spec.W), device=W.device, dtype=torch.int32)
-    s_row = torch.empty(n, device=W.device, dtype=torch.float16)
+    sign_in_gpu = None if sign_in is None else sign_in.to(gpu)
+    sign_out_gpu = None if sign_out is None else sign_out.to(gpu)
+    s_row_gpu = torch.empty(n, device=gpu, dtype=torch.float16)
     output_group = max(16, rot_out)
-    rows_per_batch = max(output_group, min(1024, (1 << 20) // k) // output_group * output_group)
+    rows_per_batch = max(output_group, min(1024, (2 << 20) // k) // output_group * output_group)
     W_src = W
     if C is not None:
         if (
@@ -147,14 +148,27 @@ def quantize_matrix(W, code, *, H=None, C=None, rot_in=None, rot_out=1, sign_in=
                 max_rel_shift=gptaq_max_rel_shift,
                 device=gpu,
             )
-    U = dead = None
+    U = dead_gpu = None
     work = None
     if H is not None:
         U, dead = reverse_cholesky(H, damp, device=gpu, rot_in=rot_in, sign_in=sign_in)
         if bool(dead.all()):
             raise ValueError("Hessian has zero activation energy across all channels (empty or invalid calibration)")
+        dead_gpu = dead.to(gpu)
+        del dead
+
+    packed_bytes = (n // 16) * (k // 16) * spec.W * 4
+    free, _ = torch.cuda.mem_get_info(gpu)
+    packed_device = gpu if packed_bytes + (512 << 20) <= free else W.device
+    try:
+        packed = torch.empty((n // 16, k // 16, spec.W), device=packed_device, dtype=torch.int32)
+    except torch.cuda.OutOfMemoryError:
+        torch.cuda.empty_cache()
+        packed = torch.empty((n // 16, k // 16, spec.W), device=W.device, dtype=torch.int32)
+
+    if H is not None:
         free, _ = torch.cuda.mem_get_info(gpu)
-        # Keep the LDLQ working matrix on GPU whenever ample VRAM remains after U
+        # Keep the LDLQ working matrix on GPU whenever ample VRAM remains after U and packed
         # (eliminates CPU GEMM / PCIe bottleneck on 16-80 GB GPUs while staying OOM-safe on 4 GB GPUs).
         need_bytes = n * k * 4 + n * 128 * 4 + (1536 << 20)
         work_device = gpu if need_bytes <= free else torch.device("cpu")
@@ -163,17 +177,18 @@ def quantize_matrix(W, code, *, H=None, C=None, rot_in=None, rot_out=1, sign_in=
         except torch.cuda.OutOfMemoryError:
             torch.cuda.empty_cache()
             work = torch.empty((n, k), dtype=torch.float32, device="cpu")
-        dead = dead.to(W.device)
 
     def rotated(start, stop, *, mask_dead=True):
-        source = W_src[start:stop]
-        if mask_dead and dead is not None:
-            source = source.masked_fill(dead, 0)
-        signs = sign_out[start // 8:(stop + 7) // 8] if sign_out is not None else None
+        source = W_src[start:stop].to(device=gpu, dtype=torch.float32)
+        if mask_dead and dead_gpu is not None:
+            source = source.masked_fill(dead_gpu, 0)
+        signs = sign_out_gpu[start // 8:(stop + 7) // 8] if sign_out_gpu is not None else None
         if signs is not None:
             # The shared rotation helper expects a whole number of packed words.
             signs = torch.nn.functional.pad(signs, (0, -signs.numel() % 4))
-        return rotate_weight(source, sign_in, rot_in, signs, rot_out)
+        return rotate_weight(source, sign_in_gpu, rot_in, signs, rot_out)
+
+    s_row_f32_gpu = None
 
     def encode_region(target, start, stop, col, end, *, reconstruct=False):
         rows = stop - start
@@ -181,31 +196,37 @@ def quantize_matrix(W, code, *, H=None, C=None, rot_in=None, rot_out=1, sign_in=
         # Limit both normalization and the kernel launch to bounded tile batches.
         max_tile_cols = max(1, 4096 // (rows // 16))
         result = torch.empty(target.shape, dtype=torch.float32, device=target.device) if reconstruct else None
+        scale = s_row_f32_gpu[start:stop] if s_row_f32_gpu is not None else s_row_gpu[start:stop].float()[:, None]
         for left in range(0, cols, 16 * max_tile_cols):
             right = min(left + 16 * max_tile_cols, cols)
-            scale = s_row[start:stop].to(gpu).float()[:, None]
-            tiles = _tiles(target[:, left:right].to(gpu) / scale)
+            tgt = target[:, left:right]
+            tiles = _tiles((tgt if tgt.is_cuda else tgt.to(gpu)) / scale)
             streams, q_tiles = encode_tiles(spec, tiles, unit, beam)
+            streams_3d = streams.reshape(rows // 16, -1, spec.W)
             packed[start // 16:stop // 16, (col + left) // 16:(col + right) // 16] = (
-                streams.reshape(rows // 16, -1, spec.W).to(packed.device)
+                streams_3d if packed.device == streams_3d.device else streams_3d.to(packed.device)
             )
             if reconstruct:
                 q = q_tiles.reshape(rows // 16, (right - left) // 16, 16, 16).transpose(1, 2).reshape(rows, right - left)
-                result[:, left:right] = ((q.float() - spec.centre) * unit * scale).to(result.device)
+                rec = (q.float() - spec.centre) * unit * scale
+                result[:, left:right] = rec if result.device == rec.device else rec.to(result.device)
         return result
 
+    finite_ok = torch.tensor(True, device=gpu)
     for start in range(0, n, rows_per_batch):
         stop = min(start + rows_per_batch, n)
         target = rotated(start, stop)
-        if not torch.isfinite(target).all():
-            raise ValueError("W must produce finite rotated weights")
+        finite_ok &= torch.isfinite(target).all()
         rms = torch.linalg.vector_norm(target, dim=1) / math.sqrt(k)
-        s_row[start:stop] = rms.clamp(2**-14, torch.finfo(torch.float16).max).half()
+        s_row_gpu[start:stop] = rms.clamp(2**-14, torch.finfo(torch.float16).max).half()
         if H is None:
             encode_region(target, start, stop, 0, k)
         else:
-            work[start:stop] = target.to(work.device)
+            work[start:stop] = target if work.device == target.device else target.to(work.device)
+    if not bool(finite_ok.item()):
+        raise ValueError("W must produce finite rotated weights")
 
+    s_row_f32_gpu = s_row_gpu.float()[:, None]
     if H is not None:
         ldlq_rows = min(n, 4096 * 16)
         def encode_block(col, block):
@@ -221,22 +242,28 @@ def quantize_matrix(W, code, *, H=None, C=None, rot_in=None, rot_out=1, sign_in=
         block_ldlq(work, U, encode_block)
         del work, U
 
-    signal = error = 0.0
+    sig_gpu = torch.zeros((), device=gpu, dtype=torch.float64)
+    err_gpu = torch.zeros((), device=gpu, dtype=torch.float64)
     for start in range(0, n, rows_per_batch):
         stop = min(start + rows_per_batch, n)
         target = rotated(start, stop, mask_dead=False)
         max_cols = 16 * (4096 // ((stop - start) // 16))
-        scale = s_row[start:stop].to(gpu).float()[:, None]
+        scale = s_row_f32_gpu[start:stop]
         for col in range(0, k, max_cols):
             end = min(col + max_cols, k)
-            streams = packed[start // 16:stop // 16, col // 16:end // 16].to(gpu).contiguous()
+            streams_slice = packed[start // 16:stop // 16, col // 16:end // 16]
+            streams = (streams_slice if streams_slice.is_cuda else streams_slice.to(gpu)).contiguous()
             q = cuda_rt.dequant_u8(spec, streams.flatten(1), stop - start, end - col)
-            reference = target[:, col:end].to(gpu)
+            reference = target[:, col:end]
             diff = reference - (q.float() - spec.centre) * unit * scale
-            signal += reference.double().square().sum().item()
-            error += diff.double().square().sum().item()
+            sig_gpu += reference.double().square().sum()
+            err_gpu += diff.double().square().sum()
 
+    signal = sig_gpu.item()
+    error = err_gpu.item()
     rel_err = math.sqrt(error / signal) if signal else (math.inf if error else 0.0)
     sqnr_db = -20 * math.log10(rel_err) if rel_err else math.inf
-    return FitqQuantizedMatrix(packed.flatten(1), s_row, sign_in, sign_out, spec.name,
+    packed_out = packed.flatten(1).to(W.device)
+    s_row_out = s_row_gpu.to(W.device)
+    return FitqQuantizedMatrix(packed_out, s_row_out, sign_in, sign_out, spec.name,
                                unit, rot_in, rot_out, sqnr_db, rel_err)
