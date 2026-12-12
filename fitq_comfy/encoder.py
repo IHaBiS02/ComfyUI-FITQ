@@ -150,17 +150,19 @@ def quantize_matrix(W, code, *, H=None, C=None, rot_in=None, rot_out=1, sign_in=
     U = dead = None
     work = None
     if H is not None:
-        free, _ = torch.cuda.mem_get_info(gpu)
-        work_device = W.device
-        if W.is_cuda and W.numel() * 4 + (128 << 20) > free:
-            work_device = torch.device("cpu")
-        try:
-            work = torch.empty((n, k), dtype=torch.float32, device=work_device)
-        except torch.cuda.OutOfMemoryError:
-            work = torch.empty((n, k), dtype=torch.float32, device="cpu")
         U, dead = reverse_cholesky(H, damp, device=gpu, rot_in=rot_in, sign_in=sign_in)
         if bool(dead.all()):
             raise ValueError("Hessian has zero activation energy across all channels (empty or invalid calibration)")
+        free, _ = torch.cuda.mem_get_info(gpu)
+        # Keep the LDLQ working matrix on GPU whenever ample VRAM remains after U
+        # (eliminates CPU GEMM / PCIe bottleneck on 16-80 GB GPUs while staying OOM-safe on 4 GB GPUs).
+        need_bytes = n * k * 4 + n * 128 * 4 + (1536 << 20)
+        work_device = gpu if need_bytes <= free else torch.device("cpu")
+        try:
+            work = torch.empty((n, k), dtype=torch.float32, device=work_device)
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            work = torch.empty((n, k), dtype=torch.float32, device="cpu")
         dead = dead.to(W.device)
 
     def rotated(start, stop, *, mask_dead=True):

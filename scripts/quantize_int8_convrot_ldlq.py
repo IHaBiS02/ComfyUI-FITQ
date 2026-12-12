@@ -51,9 +51,20 @@ def _convrot_rotate_cols(mat: torch.Tensor, h_reg: torch.Tensor, group_size: int
     return torch.matmul(mat.reshape(rows, cols // group_size, group_size), h_reg.T).reshape(rows, cols)
 
 
-def _convrot_reverse_cholesky(hessian: torch.Tensor, damp: float, group_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+def _convrot_reverse_cholesky(
+    hessian: torch.Tensor,
+    damp: float,
+    group_size: int,
+    *,
+    out_dtype: torch.dtype = torch.float64,
+    keep_on_gpu: bool = False,
+    device: torch.device | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute inverse reverse Cholesky U in the exact ConvRot Regular Hadamard basis."""
-    gpu = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
+    if device is not None:
+        gpu = torch.device(device)
+    else:
+        gpu = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
 
     def factor(dev: torch.device):
         h, dead = prepare_hessian(hessian, damp=damp, device=dev)
@@ -66,7 +77,10 @@ def _convrot_reverse_cholesky(hessian: torch.Tensor, damp: float, group_size: in
         eye = torch.eye(chol.shape[0], dtype=torch.float64, device=dev)
         inv = torch.linalg.solve_triangular(chol, eye, upper=False)
         del chol, eye
-        return inv.flip((0, 1)).to(device="cpu"), dead.to(device="cpu")
+        target_dev = dev if (keep_on_gpu and dev.type == "cuda") else torch.device("cpu")
+        u_out = inv.flip((0, 1)).to(device=target_dev, dtype=out_dtype)
+        del inv
+        return u_out, dead.to(device=target_dev)
 
     if gpu.type == "cuda":
         free, _ = torch.cuda.mem_get_info(gpu)
@@ -95,6 +109,82 @@ def dequantize_int8_convrot(
     return _convrot_rotate_cols(w_rot, h_reg, group_size).to(dtype=dtype)
 
 
+def _rotate_matrix_chunked(
+    mat_cpu: torch.Tensor,
+    group_size: int,
+    compute_dev: torch.device,
+    *,
+    dead_cpu: torch.Tensor | None = None,
+    row_chunk: int = 2048,
+) -> torch.Tensor:
+    """Rotate [N, K] FP32 matrix in ConvRot blocks, using CUDA row-chunks when available."""
+    n, k = mat_cpu.shape
+    if compute_dev.type != "cuda":
+        h_reg = _regular_hadamard(group_size, dtype=torch.float32, device="cpu")
+        src = mat_cpu.masked_fill(dead_cpu, 0.0) if dead_cpu is not None else mat_cpu
+        return _convrot_rotate_cols(src, h_reg, group_size)
+    try:
+        h_reg = _regular_hadamard(group_size, dtype=torch.float32, device=compute_dev)
+        dead_dev = dead_cpu.to(device=compute_dev) if dead_cpu is not None else None
+        out = torch.empty((n, k), dtype=torch.float32, device="cpu")
+        for start in range(0, n, row_chunk):
+            stop = min(start + row_chunk, n)
+            blk = mat_cpu[start:stop].to(device=compute_dev, dtype=torch.float32)
+            if dead_dev is not None:
+                blk.masked_fill_(dead_dev, 0.0)
+            out[start:stop] = _convrot_rotate_cols(blk, h_reg, group_size).to(device="cpu")
+        return out
+    except torch.cuda.OutOfMemoryError:
+        torch.cuda.empty_cache()
+        h_reg = _regular_hadamard(group_size, dtype=torch.float32, device="cpu")
+        src = mat_cpu.masked_fill(dead_cpu, 0.0) if dead_cpu is not None else mat_cpu
+        return _convrot_rotate_cols(src, h_reg, group_size)
+
+
+def _run_int8_panel_ldlq(
+    w_rot_cpu: torch.Tensor,
+    scale_cpu: torch.Tensor,
+    u_mat: torch.Tensor,
+    run_dev: torch.device,
+    panel_size: int,
+) -> torch.Tensor:
+    """Run panel-blocked column LDLQ for INT8 on run_dev (CUDA or CPU) using contiguous panels."""
+    n, k = w_rot_cpu.shape
+    work = w_rot_cpu.to(device=run_dev, dtype=torch.float32, copy=True)
+    scale_1d = scale_cpu[:, 0].to(device=run_dev, dtype=torch.float32)
+    q_dev = torch.empty((n, k), dtype=torch.int8, device=run_dev)
+    for first in range(0, k, panel_size):
+        end = min(first + panel_size, k)
+        plen = end - first
+        u_panel = u_mat[first:end, first:end].to(device=run_dev, dtype=torch.float32, copy=True)
+        # Transpose panel to [plen, N] contiguous so every column op and rank-1 addr_ is coalesced.
+        wp = work[:, first:end].T.contiguous()
+        errors_t = torch.empty((plen, n), dtype=torch.float32, device=run_dev)
+        q_panel_t = torch.empty((plen, n), dtype=torch.int8, device=run_dev)
+        for j in range(plen):
+            w_col = wp[j]
+            q_col = torch.clamp(torch.round(w_col / scale_1d), -127.0, 127.0)
+            q_panel_t[j] = q_col.to(torch.int8)
+            err = (w_col - q_col * scale_1d) / u_panel[j, j]
+            errors_t[j] = err
+            if j + 1 < plen:
+                wp[j + 1:].addr_(u_panel[j, j + 1:], err, alpha=-1.0)
+        q_dev[:, first:end] = q_panel_t.T
+        if end < k:
+            if run_dev.type == "cuda" and u_mat.device == run_dev:
+                work[:, end:].addmm_(errors_t.T, u_mat[first:end, end:], alpha=-1.0)
+            else:
+                for dest in range(end, k, 1024):
+                    stop = min(dest + 1024, k)
+                    cross = u_mat[first:end, dest:stop].to(device=run_dev, dtype=torch.float32)
+                    work[:, dest:stop].addmm_(errors_t.T, cross, alpha=-1.0)
+                    del cross
+        del u_panel, wp, errors_t, q_panel_t
+    q_cpu = q_dev.to(device="cpu")
+    del work, scale_1d, q_dev
+    return q_cpu
+
+
 @torch.no_grad()
 def quantize_int8_convrot_matrix(
     weight: torch.Tensor,
@@ -107,6 +197,7 @@ def quantize_int8_convrot_matrix(
     gptaq_damp: float | None = None,
     gptaq_max_rel_shift: float | None = None,
     panel_size: int = 128,
+    device: torch.device | str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, float]:
     """Quantize [N, K] weight to INT8-ConvRot (group_size=256), with optional LDLQ / GPTAQ."""
     n, k = weight.shape
@@ -115,9 +206,14 @@ def quantize_int8_convrot_matrix(
     if C is not None and hessian is None:
         raise ValueError("Asymmetric GPTAQ shift (C) requires hessian (H_hat)")
 
+    gpu = (
+        torch.device(device)
+        if device is not None
+        else (torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu"))
+    )
+
     w_f32 = weight.detach().to(device="cpu", dtype=torch.float32)
     if C is not None and gptaq_alpha != 0.0:
-        solve_dev = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
         w_f32 = asymmetric_target_shift(
             w_f32,
             hessian,
@@ -125,57 +221,86 @@ def quantize_int8_convrot_matrix(
             damp=damp if gptaq_damp is None else gptaq_damp,
             alpha=gptaq_alpha,
             max_rel_shift=gptaq_max_rel_shift,
-            device=solve_dev,
+            device=gpu,
         ).to(device="cpu", dtype=torch.float32)
-    h_reg32 = _regular_hadamard(group_size, dtype=torch.float32, device="cpu")
-    U = dead = None
-    if hessian is not None:
-        U, dead = _convrot_reverse_cholesky(hessian, damp=damp, group_size=group_size)
-        w_masked = w_f32.masked_fill(dead, 0.0)
-        w_rot = _convrot_rotate_cols(w_masked, h_reg32, group_size)
-        del w_masked
-    else:
-        w_rot = _convrot_rotate_cols(w_f32, h_reg32, group_size)
 
-    ref_rot = _convrot_rotate_cols(w_f32, h_reg32, group_size) if hessian is not None else w_rot
+    ldlq_gpu_bytes = n * k * 5 + 2 * panel_size * n * 4 + (512 << 20)
+    U = dead_cpu = None
+    has_dead = False
+    if hessian is not None:
+        keep_u_on_gpu = False
+        if gpu.type == "cuda":
+            free, _ = torch.cuda.mem_get_info(gpu)
+            # Keep FP32 U on GPU when U + work + q + panel buffers fit comfortably.
+            keep_u_on_gpu = (k * k * 4 + ldlq_gpu_bytes + (256 << 20)) <= free
+        U, dead = _convrot_reverse_cholesky(
+            hessian,
+            damp=damp,
+            group_size=group_size,
+            out_dtype=torch.float32,
+            keep_on_gpu=keep_u_on_gpu,
+            device=gpu,
+        )
+        dead_cpu = dead.to(device="cpu")
+        has_dead = bool(dead_cpu.any())
+        del dead
+
+    if has_dead:
+        w_rot = _rotate_matrix_chunked(w_f32, group_size, gpu, dead_cpu=dead_cpu)
+        ref_rot = _rotate_matrix_chunked(w_f32, group_size, gpu, dead_cpu=None)
+    else:
+        w_rot = _rotate_matrix_chunked(w_f32, group_size, gpu, dead_cpu=None)
+        ref_rot = w_rot
     del w_f32
 
     amax = w_rot.abs().amax(dim=1, keepdim=True).clamp_min(1e-12)
     scale = (amax / 127.0).to(torch.float32)  # [N, 1]
-    scale_1d = scale[:, 0]
 
     if U is None:
         q = torch.clamp(torch.round(w_rot / scale), -127, 127).to(torch.int8)
     else:
-        work = w_rot.clone()
-        q = torch.empty((n, k), dtype=torch.int8, device="cpu")
-        for first in range(0, k, panel_size):
-            end = min(first + panel_size, k)
-            plen = end - first
-            u_panel = U[first:end, first:end].to(device="cpu", dtype=torch.float32, copy=True)
-            errors = torch.empty((n, plen), dtype=torch.float32, device="cpu")
-            for j in range(plen):
-                col = first + j
-                w_col = work[:, col]
-                q_col = torch.clamp(torch.round(w_col / scale_1d), -127.0, 127.0)
-                q[:, col] = q_col.to(torch.int8)
-                err = (w_col - q_col * scale_1d) / u_panel[j, j]
-                errors[:, j] = err
-                if j + 1 < plen:
-                    work[:, col + 1:end].addr_(err, u_panel[j, j + 1:], alpha=-1.0)
-            if end < k:
-                for dest in range(end, k, 1024):
-                    stop = min(dest + 1024, k)
-                    cross = U[first:end, dest:stop].to(device="cpu", dtype=torch.float32)
-                    work[:, dest:stop].addmm_(errors, cross, alpha=-1.0)
-                    del cross
-            del u_panel, errors
-        del work, U
+        ldlq_dev = torch.device("cpu")
+        if gpu.type == "cuda":
+            free, _ = torch.cuda.mem_get_info(gpu)
+            if ldlq_gpu_bytes <= free:
+                ldlq_dev = gpu
+        if ldlq_dev.type == "cuda":
+            try:
+                q = _run_int8_panel_ldlq(w_rot, scale, U, ldlq_dev, panel_size)
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                if U.is_cuda:
+                    U = U.to(device="cpu")
+                    torch.cuda.empty_cache()
+                q = _run_int8_panel_ldlq(w_rot, scale, U, torch.device("cpu"), panel_size)
+        else:
+            if U.is_cuda:
+                U = U.to(device="cpu")
+                torch.cuda.empty_cache()
+            q = _run_int8_panel_ldlq(w_rot, scale, U, torch.device("cpu"), panel_size)
+        del U
 
     # Compute rotated-basis SQNR against unmasked rotated weights
-    recon = q.float() * scale
-    sig = ref_rot.double().square().sum().item()
-    err = (ref_rot - recon).double().square().sum().item()
+    sig = 0.0
+    err = 0.0
+    if gpu.type == "cuda":
+        try:
+            for start in range(0, n, 1024):
+                stop = min(start + 1024, n)
+                ref_blk = ref_rot[start:stop].to(device=gpu, dtype=torch.float32)
+                q_blk = q[start:stop].to(device=gpu, dtype=torch.float32)
+                sc_blk = scale[start:stop].to(device=gpu, dtype=torch.float32)
+                sig += ref_blk.double().square().sum().item()
+                err += (ref_blk - q_blk * sc_blk).double().square().sum().item()
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            recon = q.float() * scale
+            sig = ref_rot.double().square().sum().item()
+            err = (ref_rot - recon).double().square().sum().item()
+    else:
+        recon = q.float() * scale
+        sig = ref_rot.double().square().sum().item()
+        err = (ref_rot - recon).double().square().sum().item()
     sqnr = -10.0 * math.log10(err / sig) if sig > 0 and err > 0 else math.inf
     return q.contiguous(), scale.contiguous(), sqnr
 

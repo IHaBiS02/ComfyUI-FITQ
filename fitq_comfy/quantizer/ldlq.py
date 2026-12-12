@@ -205,9 +205,15 @@ def block_ldlq(work, U, encode_block, *, panel_size=128, row_batch=1024):
                 work[:, col + 16:end].addmm_(error, coefficients[j:j + 16, j + 16:], alpha=-1)
 
         # Bound transfers and GEMM workspaces when the FP64 factor lives on CPU.
-        for dest in range(end, k, 1024):
-            stop = min(dest + 1024, k)
-            cross = U[first:end, dest:stop].to(work)
-            for row in range(0, n, row_batch):
-                rows = slice(row, row + row_batch)
-                work[rows, dest:stop].addmm_(errors[rows], cross, alpha=-1)
+        if work.is_cuda and U.device == work.device:
+            for dest in range(end, k, 2048):
+                stop = min(dest + 2048, k)
+                cross = U[first:end, dest:stop].to(work)
+                work[:, dest:stop].addmm_(errors, cross, alpha=-1)
+        else:
+            for dest in range(end, k, 1024):
+                stop = min(dest + 1024, k)
+                cross = U[first:end, dest:stop].to(work)
+                for row in range(0, n, row_batch):
+                    rows = slice(row, row + row_batch)
+                    work[rows, dest:stop].addmm_(errors[rows], cross, alpha=-1)
