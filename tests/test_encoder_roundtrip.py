@@ -135,6 +135,59 @@ class EncoderRoundtrip(unittest.TestCase):
             errors.append(((w - reconstructed) @ x).norm().item())
         self.assertLess(errors[1], errors[0], f"RTN, LDLQ errors: {errors}")
 
+    def test_asymmetric_target_shift_and_gptaq_reduces_drift_error(self):
+        from fitq_comfy.quantizer.ldlq import asymmetric_target_shift
+
+        gen = torch.Generator().manual_seed(2026)
+        s, n, k = 512, 64, 128
+        x = torch.randn(s, k, generator=gen)
+        # Simulate systematic activation drift from prior quantized blocks:
+        # anisotropic scaling + channel mixing + small noise.
+        drift = torch.eye(k) * torch.linspace(0.75, 1.25, k)
+        drift[:-16, 16:] += 0.15 * torch.eye(k - 16)
+        x_hat = x @ drift + 0.05 * torch.randn(s, k, generator=gen)
+        w = torch.randn(n, k, generator=gen)
+
+        h_hat = (x_hat.T @ x_hat) / s
+        c_mat = ((x - x_hat).T @ x_hat) / s
+
+        # 1) Exact continuous normal equation: (W* @ X_hat^T - W @ X^T) @ X_hat == 0 when damp=0.
+        w_star = asymmetric_target_shift(w, h_hat, c_mat, damp=0.0, alpha=1.0, device="cpu")
+        normal_res = ((x_hat @ w_star.T - x @ w.T).T @ x_hat) / s
+        self.assertLess(normal_res.abs().max().item(), 1e-4)
+
+        # 2) Zero-drift or alpha=0 reduces identically to W.
+        torch.testing.assert_close(
+            asymmetric_target_shift(w, h_hat, torch.zeros_like(c_mat), damp=0.01, alpha=1.0, device="cpu"),
+            w, atol=1e-6, rtol=1e-6,
+        )
+        torch.testing.assert_close(
+            asymmetric_target_shift(w, h_hat, c_mat, damp=0.01, alpha=0.0, device="cpu"),
+            w, atol=0, rtol=0,
+        )
+
+        # 3) max_rel_shift clamps per-row shift norm.
+        w_clamped = asymmetric_target_shift(w, h_hat, c_mat, damp=0.01, alpha=1.0, max_rel_shift=0.1, device="cpu")
+        row_ratio = (w_clamped - w).norm(dim=1) / w.norm(dim=1)
+        self.assertLessEqual(row_ratio.max().item(), 0.1 + 1e-5)
+
+        # 4) End-to-end FITQ t4: Asymmetric Block LDLQ beats Symmetric LDLQ on true ||X_hat W_hat^T - X W^T||.
+        w_gpu = w.cuda()
+        x_gpu, x_hat_gpu = x.cuda(), x_hat.cuda()
+        q_sym = quantize_matrix(w_gpu, "t4", H=h_hat, rot_in=64, seed=7)
+        q_asym = quantize_matrix(w_gpu, "t4", H=h_hat, C=c_mat, rot_in=64, gptaq_alpha=1.0, seed=7)
+
+        def recon(q_res):
+            q_u8 = dequant_u8(q_res.code, q_res.streams, *w_gpu.shape)
+            rec = (q_u8.float() - CODE_SPECS[q_res.code].centre) * q_res.unit * q_res.s_row[:, None]
+            return inv_rotate_out(rec, q_res.sign_in, q_res.rot_in)
+
+        y_true = x_gpu @ w_gpu.T
+        err_sym = (x_hat_gpu @ recon(q_sym).T - y_true).norm().item()
+        err_asym = (x_hat_gpu @ recon(q_asym).T - y_true).norm().item()
+        print(f"GPTAQ t4 asymmetric error: sym={err_sym:.2f} -> asym={err_asym:.2f} ({err_sym / err_asym:.2f}x lower)")
+        self.assertLess(err_asym, err_sym * 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -54,6 +54,89 @@ def reverse_cholesky(H, damp=0.01, *, device=None, rot_in=1, sign_in=None):
     return factor(device)
 
 
+def asymmetric_target_shift(W, H, C, *, damp=0.01, alpha=1.0, max_rel_shift=None,
+                            device=None, row_batch=1024):
+    """Return GPTAQ-shifted target weight W* = W + alpha * W @ C @ H_damped^-1.
+
+    Minimizing ||X_hat W_hat^T - X W^T||_F^2 with H = X_hat^T X_hat and
+    C = (X - X_hat)^T X_hat is algebraically equivalent to standard LDLQ
+    minimizing tr((W_hat - W*) H (W_hat - W*)^T) on the shifted target W*.
+
+    Args:
+        W: [N, K] original floating-point weight matrix.
+        H: [K, K] quantized-activation Hessian X_hat^T X_hat.
+        C: [K, K] asymmetric cross-error matrix (X - X_hat)^T X_hat.
+        damp: Relative diagonal damping fraction for H (same as prepare_hessian).
+        alpha: Scaling factor in [0, 1] for the asymmetric correction (0 = no-op).
+        max_rel_shift: Optional per-row L2 norm cap on ||delta_W_row|| / ||W_row||.
+        device: Preferred compute device for the FP64 Cholesky solve (falls back to CPU on low VRAM).
+        row_batch: Number of output rows transformed per batch to bound memory.
+    """
+    if W.ndim != 2 or not W.is_floating_point():
+        raise ValueError("W must be a 2D floating-point matrix")
+    n, k = W.shape
+    if H.shape != (k, k) or C.shape != (k, k):
+        raise ValueError(f"H and C must have shape ({k}, {k})")
+    if not math.isfinite(alpha) or alpha < 0:
+        raise ValueError("alpha must be finite and nonnegative")
+    if max_rel_shift is not None and (not math.isfinite(max_rel_shift) or max_rel_shift < 0):
+        raise ValueError("max_rel_shift must be finite and nonnegative")
+    if alpha == 0.0:
+        return W.to(dtype=torch.float32, copy=True)
+
+    solve_device = torch.device(device if device is not None else W.device)
+    if solve_device.type == "cuda":
+        free, _ = torch.cuda.mem_get_info(solve_device)
+        # Need h_prep, c, chol, shift_mat in FP64 plus headroom (~6 * K^2 * 8 bytes).
+        if 6 * k * k * 8 + (256 << 20) > free:
+            solve_device = torch.device("cpu")
+
+    def solve_shift_matrix(on_device):
+        h_prep, dead = prepare_hessian(H, damp, device=on_device)
+        c_mat = C.to(device=on_device, dtype=torch.float64, copy=True)
+        if not torch.isfinite(c_mat).all():
+            raise ValueError("C must be finite")
+        # Dead columns in X_hat have zero leverage; keep dead rows so live correlated
+        # channels in X_hat can still absorb error from channels that dropped out.
+        c_mat.masked_fill_(dead[None, :], 0)
+        chol = torch.linalg.cholesky(h_prep)
+        del h_prep
+        # Solve H_prep @ S^T = C^T  =>  S = C @ H_prep^-1
+        shift_mat = torch.cholesky_solve(c_mat.T, chol).T
+        del chol, c_mat
+        return shift_mat
+
+    if solve_device.type == "cuda":
+        try:
+            shift_mat = solve_shift_matrix(solve_device)
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            solve_device = torch.device("cpu")
+            shift_mat = solve_shift_matrix(solve_device)
+    else:
+        shift_mat = solve_shift_matrix(solve_device)
+
+    shift_f32 = shift_mat.to(dtype=torch.float32)
+    del shift_mat
+    if alpha != 1.0:
+        shift_f32.mul_(alpha)
+
+    out = torch.empty((n, k), dtype=torch.float32, device=W.device)
+    for start in range(0, n, row_batch):
+        stop = min(start + row_batch, n)
+        w_blk = W[start:stop].to(device=solve_device, dtype=torch.float32)
+        delta = w_blk @ shift_f32
+        if max_rel_shift is not None:
+            w_norm = torch.linalg.vector_norm(w_blk, dim=1, keepdim=True)
+            d_norm = torch.linalg.vector_norm(delta, dim=1, keepdim=True)
+            cap = w_norm * max_rel_shift
+            scale = torch.where(d_norm > cap, cap / d_norm.clamp_min(1e-12), torch.ones_like(d_norm))
+            delta.mul_(scale)
+        out[start:stop] = (w_blk + delta).to(device=W.device)
+    del shift_f32
+    return out
+
+
 def block_ldlq(work, U, encode_block, *, panel_size=128, row_batch=1024):
     """Quantize 16 columns at a time, updating distant columns once per panel.
 

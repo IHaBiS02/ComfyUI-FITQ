@@ -10,7 +10,7 @@ import torch
 
 from . import cuda_rt
 from .hadamard import rotate_weight
-from .quantizer.ldlq import block_ldlq, reverse_cholesky
+from .quantizer.ldlq import asymmetric_target_shift, block_ldlq, reverse_cholesky
 from .spec import _spec, pack_sign_bits, unpack_sign_bits
 
 
@@ -92,13 +92,16 @@ def _tiles(matrix):
 
 
 @torch.no_grad()
-def quantize_matrix(W, code, *, H=None, rot_in=None, rot_out=1, sign_in=None, sign_out=None,
-                    unit=None, beam=None, damp=0.01, seed=0):
+def quantize_matrix(W, code, *, H=None, C=None, rot_in=None, rot_out=1, sign_in=None, sign_out=None,
+                    unit=None, beam=None, damp=0.01, gptaq_alpha=1.0, gptaq_damp=None,
+                    gptaq_max_rel_shift=None, seed=0):
     """Quantize [N,K] weights, returning streams and packed signs on W.device.
 
     CPU weights are encoded in CUDA batches. When rot_in is omitted, use the
     largest power-of-two block up to 4096 that divides the input dimension.
-    Quality metrics measure the unweighted error in the rotated basis.
+    When C = (X - X_hat)^T X_hat is provided alongside H = X_hat^T X_hat,
+    applies GPTAQ asymmetric target shifting W* = W + alpha * W C H^-1 before
+    Block LDLQ. Quality metrics measure the unweighted error in the rotated basis.
     """
     spec, unit, beam = _settings(code, unit, beam)
     if W.ndim != 2 or not W.is_floating_point():
@@ -110,6 +113,11 @@ def quantize_matrix(W, code, *, H=None, rot_in=None, rot_out=1, sign_in=None, si
         raise ValueError("W must be on CPU or CUDA")
     if H is not None and H.shape != (k, k):
         raise ValueError("H must have shape [K,K]")
+    if C is not None:
+        if H is None:
+            raise ValueError("C (asymmetric cross-error) requires H")
+        if C.shape != (k, k):
+            raise ValueError("C must have shape [K,K]")
     rot_in = min(k & -k, 4096) if rot_in is None else operator.index(rot_in)
     rot_out = operator.index(rot_out)
     cuda_rt._rotation(rot_in, k, 4096)
@@ -122,6 +130,15 @@ def quantize_matrix(W, code, *, H=None, rot_in=None, rot_out=1, sign_in=None, si
     s_row = torch.empty(n, device=W.device, dtype=torch.float16)
     output_group = max(16, rot_out)
     rows_per_batch = max(output_group, min(1024, (1 << 20) // k) // output_group * output_group)
+    W_src = W
+    if C is not None and gptaq_alpha > 0.0:
+        W_src = asymmetric_target_shift(
+            W, H, C,
+            damp=damp if gptaq_damp is None else gptaq_damp,
+            alpha=gptaq_alpha,
+            max_rel_shift=gptaq_max_rel_shift,
+            device=gpu,
+        )
     U = dead = None
     work = None
     if H is not None:
@@ -137,7 +154,7 @@ def quantize_matrix(W, code, *, H=None, rot_in=None, rot_out=1, sign_in=None, si
         dead = dead.to(W.device)
 
     def rotated(start, stop, *, mask_dead=True):
-        source = W[start:stop]
+        source = W_src[start:stop]
         if mask_dead and dead is not None:
             source = source.masked_fill(dead, 0)
         signs = sign_out[start // 8:(stop + 7) // 8] if sign_out is not None else None
