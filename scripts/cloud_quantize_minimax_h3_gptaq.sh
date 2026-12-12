@@ -31,6 +31,13 @@
 #   WORK_DIR="/workspace/minimax_h3_gptaq"
 #   UPLOAD_HF=1                             # 1 = auto-upload each checkpoint to HF (default ON)
 #   ASYNC_UPLOAD=1                          # 1 = overlap HF upload in background while GPU quantizes next preset
+#   RUN_EVAL=1                              # 1 = generate sample MP4(video+audio)/WebP + PSNR/WinSSIM vs BF16 & upload to HF
+#   EVAL_IMG_RES=1024                       # Sample image resolution for H3-Image eval
+#   EVAL_IMG_STEPS=12                       # Sample steps for H3-Image eval
+#   EVAL_VID_W=768                          # Sample video width for H3-Video eval
+#   EVAL_VID_H=512                          # Sample video height for H3-Video eval
+#   EVAL_VID_FRAMES=73                      # Sample video frames (17k+5 grid at 24fps; 73 ~= 3.0s)
+#   EVAL_VID_STEPS=16                       # Sample steps for H3-Video eval
 #   HF_REPO_VIDEO=""                        # Default: "<hf_user>/MiniMax-H3-FITQ"
 #   HF_REPO_IMAGE=""                        # Default: "<hf_user>/MiniMax-H3-Image-FITQ"
 #   CLEANUP_SRC=0                           # 1 = delete 40GB BF16 source after each model finishes
@@ -57,6 +64,13 @@ CLIP_FILE="${CLIP_FILE:-text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safete
 WORK_DIR="${WORK_DIR:-/workspace/minimax_h3_gptaq}"
 UPLOAD_HF="${UPLOAD_HF:-1}"
 ASYNC_UPLOAD="${ASYNC_UPLOAD:-1}"
+RUN_EVAL="${RUN_EVAL:-1}"
+EVAL_IMG_RES="${EVAL_IMG_RES:-1024}"
+EVAL_IMG_STEPS="${EVAL_IMG_STEPS:-12}"
+EVAL_VID_W="${EVAL_VID_W:-768}"
+EVAL_VID_H="${EVAL_VID_H:-512}"
+EVAL_VID_FRAMES="${EVAL_VID_FRAMES:-73}"
+EVAL_VID_STEPS="${EVAL_VID_STEPS:-16}"
 HF_REPO_VIDEO="${HF_REPO_VIDEO:-}"
 HF_REPO_IMAGE="${HF_REPO_IMAGE:-}"
 CLEANUP_SRC="${CLEANUP_SRC:-0}"
@@ -68,7 +82,8 @@ FITQ_DIR="${COMFY_DIR}/custom_nodes/ComfyUI-FITQ"
 SAMPLES_DIR="${WORK_DIR}/samples"
 OUT_DIR="${WORK_DIR}/models_out"
 STATS_DIR="${WORK_DIR}/stats"
-mkdir -p "${WORK_DIR}" "${SAMPLES_DIR}" "${OUT_DIR}" "${STATS_DIR}"
+EXAMPLES_DIR="${WORK_DIR}/examples"
+mkdir -p "${WORK_DIR}" "${SAMPLES_DIR}" "${OUT_DIR}" "${STATS_DIR}" "${EXAMPLES_DIR}"
 GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n 1)"
 
 echo "=================================================================="
@@ -80,11 +95,11 @@ df -h "${WORK_DIR}" | awk 'NR==2 {print "Disk free:", $4, "at", $6}'
 echo "Models:  ${MODELS}"
 echo "Formats: INT8=${RUN_INT8} | FITQ=${RUN_FITQ} (presets: ${PRESETS} | beam=${BEAM})"
 echo "GPTAQ:   alpha=${ALPHA}, damp=${DAMP}, gptaq_damp=${GPTAQ_DAMP}, max_rel_shift=${MAX_REL_SHIFT}"
-echo "Upload:  UPLOAD_HF=${UPLOAD_HF} (async=${ASYNC_UPLOAD}) | CLEANUP_SRC=${CLEANUP_SRC} | CLEANUP_OUT=${CLEANUP_OUT}"
+echo "Upload:  UPLOAD_HF=${UPLOAD_HF} (async=${ASYNC_UPLOAD}) | RUN_EVAL=${RUN_EVAL} | CLEANUP_SRC=${CLEANUP_SRC} | CLEANUP_OUT=${CLEANUP_OUT}"
 echo "=================================================================="
 
 echo "=== [1/5] Installing Python transfer/hub deps & checking HF auth ==="
-"${PYTHON_BIN}" -m pip install -q --upgrade "huggingface_hub[hf_transfer]" safetensors numpy
+"${PYTHON_BIN}" -m pip install -q --upgrade "huggingface_hub[hf_transfer]" safetensors numpy imageio-ffmpeg pillow
 export HF_HUB_ENABLE_HF_TRANSFER=1
 # Redirect large model/xet caches onto WORK_DIR (/workspace) while keeping ~/.cache/huggingface/token from `hf auth login`
 export HF_HUB_CACHE="${HF_HUB_CACHE:-${WORK_DIR}/.hf_cache/hub}"
@@ -132,12 +147,16 @@ fi
 echo "=== [3/5] Downloading shared MiniMax-H3 Qwen3-VL 32B text encoder ==="
 TE_DIR="${COMFY_DIR}/models/text_encoders"
 DM_DIR="${COMFY_DIR}/models/diffusion_models"
-mkdir -p "${TE_DIR}" "${DM_DIR}"
+VAE_DIR="${COMFY_DIR}/models/vae"
+mkdir -p "${TE_DIR}" "${DM_DIR}" "${VAE_DIR}"
 
-CLIP_BASENAME="$(basename "${CLIP_FILE}")"
-CLIP_LOCAL="${TE_DIR}/${CLIP_BASENAME}"
-if [[ ! -f "${CLIP_LOCAL}" ]]; then
-    "${PYTHON_BIN}" - "${CLIP_REPO}" "${CLIP_FILE}" "${TE_DIR}" <<'PY'
+hf_fetch_link() {
+    local repo="$1"
+    local filename="$2"
+    local dst_dir="$3"
+    local dst="${dst_dir}/$(basename "${filename}")"
+    if [[ ! -f "${dst}" ]]; then
+        "${PYTHON_BIN}" - "${repo}" "${filename}" "${dst_dir}" <<'PY'
 import os, sys
 from huggingface_hub import hf_hub_download
 repo, filename, dst_dir = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -146,10 +165,29 @@ dst = os.path.join(dst_dir, os.path.basename(filename))
 if os.path.lexists(dst):
     os.remove(dst)
 os.symlink(cached, dst)
-print("Ready text encoder:", dst, "->", cached)
+print("Ready:", dst, "->", cached)
 PY
-else
-    echo "Using existing text encoder: ${CLIP_LOCAL}"
+    else
+        echo "Using existing: ${dst}"
+    fi
+}
+
+CLIP_BASENAME="$(basename "${CLIP_FILE}")"
+CLIP_LOCAL="${TE_DIR}/${CLIP_BASENAME}"
+hf_fetch_link "${CLIP_REPO}" "${CLIP_FILE}" "${TE_DIR}"
+
+IMG_VAE_LOCAL="${VAE_DIR}/minimax_h3_image_vae_fp16.safetensors"
+VID_VAE_LOCAL="${VAE_DIR}/minimax_h3_video_vae_int8_convrot.safetensors"
+AUD_VAE_LOCAL="${VAE_DIR}/minimax_h3_audio_vae_fp32.safetensors"
+if [[ "${RUN_EVAL}" == "1" ]]; then
+    echo "=== [3b/5] Downloading MiniMax-H3 VAEs for sample image/video evaluation ==="
+    if [[ " ${MODELS} " == *" h3-image "* ]]; then
+        hf_fetch_link "Comfy-Org/MiniMax-H3-Image" "vae/minimax_h3_image_vae_fp16.safetensors" "${VAE_DIR}"
+    fi
+    if [[ " ${MODELS} " == *" fl2va "* || " ${MODELS} " == *" ref2va "* ]]; then
+        hf_fetch_link "Comfy-Org/MiniMax-H3" "vae/minimax_h3_video_vae_int8_convrot.safetensors" "${VAE_DIR}"
+        hf_fetch_link "Comfy-Org/MiniMax-H3" "vae/minimax_h3_audio_vae_fp32.safetensors" "${VAE_DIR}"
+    fi
 fi
 
 update_hf_readme() {
@@ -158,10 +196,20 @@ update_hf_readme() {
     local add_file="${3:-}"
     local add_stats="${4:-}"
     local model_stem="${5:-}"
+    local add_eval="${6:-}"
     local manifest="${STATS_DIR}/manifest_${kind}.json"
     local extra=()
-    if [[ -n "${add_file}" && -n "${add_stats}" && -f "${add_stats}" ]]; then
-        extra+=(--add-file "${add_file}" --add-stats "${add_stats}" --model-stem "${model_stem}")
+    if [[ -n "${add_file}" ]]; then
+        extra+=(--add-file "${add_file}")
+    fi
+    if [[ -n "${add_stats}" && -f "${add_stats}" ]]; then
+        extra+=(--add-stats "${add_stats}")
+    fi
+    if [[ -n "${add_eval}" && -f "${add_eval}" ]]; then
+        extra+=(--add-eval "${add_eval}")
+    fi
+    if [[ -n "${model_stem}" ]]; then
+        extra+=(--model-stem "${model_stem}")
     fi
     if [[ "${UPLOAD_HF}" == "1" ]]; then
         extra+=(--upload)
@@ -172,6 +220,67 @@ update_hf_readme() {
         --manifest "${manifest}" \
         --gpu-name "${GPU_NAME}" \
         "${extra[@]}"
+}
+
+upload_example_file() {
+    local local_file="$1"
+    local repo_id="$2"
+    if [[ "${UPLOAD_HF}" != "1" || -z "${local_file}" || ! -f "${local_file}" ]]; then
+        return 0
+    fi
+    local fname
+    fname="$(basename "${local_file}")"
+    echo ">>> Uploading example examples/${fname} -> https://huggingface.co/${repo_id}"
+    "${PYTHON_BIN}" - "${local_file}" "${repo_id}" "${fname}" <<'PY'
+import sys
+from huggingface_hub import HfApi
+local_file, repo_id, fname = sys.argv[1], sys.argv[2], sys.argv[3]
+api = HfApi()
+api.create_repo(repo_id=repo_id, repo_type="model", exist_ok=True)
+api.upload_file(
+    path_or_fileobj=local_file,
+    path_in_repo=f"examples/{fname}",
+    repo_id=repo_id,
+    repo_type="model",
+    commit_message=f"Upload example {fname}",
+)
+print("Uploaded example:", f"{repo_id}/examples/{fname}")
+PY
+}
+
+run_sample_eval() {
+    local kind="$1"
+    local model_path="$2"
+    local out_media="$3"
+    local eval_json="$4"
+    local ref_npz="$5"
+    local cond_cache="$6"
+    local is_ref="$7"
+    if [[ "${RUN_EVAL}" != "1" ]]; then
+        return 0
+    fi
+    local extra=()
+    if [[ "${kind}" == "image" ]]; then
+        extra+=(--vae "${IMG_VAE_LOCAL}" --width "${EVAL_IMG_RES}" --height "${EVAL_IMG_RES}" --steps "${EVAL_IMG_STEPS}")
+    else
+        extra+=(--vae "${VID_VAE_LOCAL}" --audio-vae "${AUD_VAE_LOCAL}" --width "${EVAL_VID_W}" --height "${EVAL_VID_H}" --frames "${EVAL_VID_FRAMES}" --steps "${EVAL_VID_STEPS}")
+    fi
+    if [[ "${is_ref}" == "1" ]]; then
+        extra+=(--save-ref-frames)
+    fi
+    echo ">>> [EVAL:${kind}] Generating sample $(basename "${out_media}") from $(basename "${model_path}")..."
+    if ! "${PYTHON_BIN}" "${FITQ_DIR}/scripts/eval_minimax_h3_sample.py" \
+        --kind "${kind}" \
+        --comfy-dir "${COMFY_DIR}" \
+        --model "${model_path}" \
+        --clip "${CLIP_LOCAL}" \
+        --out "${out_media}" \
+        --ref-frames "${ref_npz}" \
+        --cond-cache "${cond_cache}" \
+        --stats-json "${eval_json}" \
+        "${extra[@]}"; then
+        echo "WARNING: Sample evaluation failed for $(basename "${model_path}"); continuing quantization pipeline." >&2
+    fi
 }
 
 remote_file_exists() {
@@ -244,9 +353,11 @@ enqueue_upload_and_readme() {
     local fname="$4"
     local stats_json="$5"
     local model_stem="$6"
+    local sample_file="${7:-}"
+    local eval_json="${8:-}"
 
     if [[ "${UPLOAD_HF}" != "1" ]]; then
-        update_hf_readme "${repo_id}" "${kind}" "${fname}" "${stats_json}" "${model_stem}"
+        update_hf_readme "${repo_id}" "${kind}" "${fname}" "${stats_json}" "${model_stem}" "${eval_json}"
         return 0
     fi
 
@@ -257,13 +368,19 @@ enqueue_upload_and_readme() {
         UPLOAD_LABEL="${repo_id}/${fname}"
         echo ">>> [BG] Queued async upload & README update: ${UPLOAD_LABEL} (log: ${UPLOAD_LOG})"
         (
-            upload_and_maybe_cleanup "${local_file}" "${repo_id}"
-            update_hf_readme "${repo_id}" "${kind}" "${fname}" "${stats_json}" "${model_stem}"
+            if [[ -n "${local_file}" && -f "${local_file}" ]]; then
+                upload_and_maybe_cleanup "${local_file}" "${repo_id}"
+            fi
+            upload_example_file "${sample_file}" "${repo_id}"
+            update_hf_readme "${repo_id}" "${kind}" "${fname}" "${stats_json}" "${model_stem}" "${eval_json}"
         ) >>"${UPLOAD_LOG}" 2>&1 &
         UPLOAD_PID=$!
     else
-        upload_and_maybe_cleanup "${local_file}" "${repo_id}"
-        update_hf_readme "${repo_id}" "${kind}" "${fname}" "${stats_json}" "${model_stem}"
+        if [[ -n "${local_file}" && -f "${local_file}" ]]; then
+            upload_and_maybe_cleanup "${local_file}" "${repo_id}"
+        fi
+        upload_example_file "${sample_file}" "${repo_id}"
+        update_hf_readme "${repo_id}" "${kind}" "${fname}" "${stats_json}" "${model_stem}" "${eval_json}"
     fi
 }
 
@@ -308,26 +425,28 @@ for M in ${MODELS}; do
 
     SRC_LOCAL="${DM_DIR}/$(basename "${SRC_FILE}")"
     SAMPLE_FILE="${SAMPLES_DIR}/${OUT_STEM}_p${PROMPTS}_s${STEPS}_samples.pt"
+    EVAL_EXT="webp"
+    if [[ "${HF_KIND}" == "video" ]]; then
+        EVAL_EXT="mp4"
+    fi
+    REF_FRAMES_NPZ="${SAMPLES_DIR}/${OUT_STEM}_bf16_ref_frames.npz"
+    EVAL_COND_CACHE="${SAMPLES_DIR}/${OUT_STEM}_eval_cond.pt"
 
     echo ""
     echo "------------------------------------------------------------------"
     echo " Model: ${M} (${SRC_REPO} :: ${SRC_FILE})"
     echo " Target HF repo: ${TARGET_HF_REPO}"
     echo "------------------------------------------------------------------"
-    if [[ ! -f "${SRC_LOCAL}" ]]; then
-        "${PYTHON_BIN}" - "${SRC_REPO}" "${SRC_FILE}" "${DM_DIR}" <<'PY'
-import os, sys
-from huggingface_hub import hf_hub_download
-repo, filename, dst_dir = sys.argv[1], sys.argv[2], sys.argv[3]
-cached = hf_hub_download(repo_id=repo, filename=filename)
-dst = os.path.join(dst_dir, os.path.basename(filename))
-if os.path.lexists(dst):
-    os.remove(dst)
-os.symlink(cached, dst)
-print("Ready model:", dst, "->", cached)
-PY
-    else
-        echo "Using existing model: ${SRC_LOCAL}"
+    hf_fetch_link "${SRC_REPO}" "${SRC_FILE}" "${DM_DIR}"
+
+    if [[ "${RUN_EVAL}" == "1" && ! -f "${REF_FRAMES_NPZ}" ]]; then
+        BF16_NAME="$(basename "${SRC_FILE}")"
+        BF16_MEDIA="${EXAMPLES_DIR}/${OUT_STEM}_bf16.${EVAL_EXT}"
+        BF16_EVAL="${STATS_DIR}/${BF16_NAME}.eval.json"
+        run_sample_eval "${HF_KIND}" "${SRC_LOCAL}" "${BF16_MEDIA}" "${BF16_EVAL}" "${REF_FRAMES_NPZ}" "${EVAL_COND_CACHE}" "1"
+        if [[ -f "${BF16_EVAL}" ]]; then
+            enqueue_upload_and_readme "" "${TARGET_HF_REPO}" "${HF_KIND}" "${BF16_NAME}" "" "${OUT_STEM}" "${BF16_MEDIA}" "${BF16_EVAL}"
+        fi
     fi
 
     if [[ ! -f "${SAMPLE_FILE}" ]]; then
@@ -370,7 +489,10 @@ PY
             else
                 echo ">>> [${M}] Found local file, uploading: ${OUT_INT8}"
             fi
-            enqueue_upload_and_readme "${OUT_INT8}" "${TARGET_HF_REPO}" "${HF_KIND}" "${INT8_NAME}" "${STATS_INT8}" "${OUT_STEM}"
+            INT8_MEDIA="${EXAMPLES_DIR}/${OUT_STEM}-int8convrot-gptaq.${EVAL_EXT}"
+            INT8_EVAL="${STATS_DIR}/${INT8_NAME}.eval.json"
+            run_sample_eval "${HF_KIND}" "${OUT_INT8}" "${INT8_MEDIA}" "${INT8_EVAL}" "${REF_FRAMES_NPZ}" "${EVAL_COND_CACHE}" "0"
+            enqueue_upload_and_readme "${OUT_INT8}" "${TARGET_HF_REPO}" "${HF_KIND}" "${INT8_NAME}" "${STATS_INT8}" "${OUT_STEM}" "${INT8_MEDIA}" "${INT8_EVAL}"
         fi
     fi
 
@@ -401,7 +523,10 @@ PY
             else
                 echo ">>> [${M}/${PRESET}] Found local file, uploading: ${OUT_FITQ}"
             fi
-            enqueue_upload_and_readme "${OUT_FITQ}" "${TARGET_HF_REPO}" "${HF_KIND}" "${FITQ_NAME}" "${STATS_FITQ}" "${OUT_STEM}"
+            FITQ_MEDIA="${EXAMPLES_DIR}/${OUT_STEM}-fitq-${PRESET}-gptaq.${EVAL_EXT}"
+            FITQ_EVAL="${STATS_DIR}/${FITQ_NAME}.eval.json"
+            run_sample_eval "${HF_KIND}" "${OUT_FITQ}" "${FITQ_MEDIA}" "${FITQ_EVAL}" "${REF_FRAMES_NPZ}" "${EVAL_COND_CACHE}" "0"
+            enqueue_upload_and_readme "${OUT_FITQ}" "${TARGET_HF_REPO}" "${HF_KIND}" "${FITQ_NAME}" "${STATS_FITQ}" "${OUT_STEM}" "${FITQ_MEDIA}" "${FITQ_EVAL}"
         done
     fi
 
