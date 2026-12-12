@@ -71,6 +71,27 @@ class FITQLayout(QuantizedLayout):
                 object.__setattr__(self, "eff_scale_centered", None)
                 object.__setattr__(self, "eff_scale_version", None)
 
+        def clone(self):
+            cloned = super().clone()
+            if cloned.eff_scale is not None:
+                recomputed = centered_eff_scale(cloned.code, cloned.eff_scale)
+                ver = None if cloned.eff_scale.is_inference() else cloned.eff_scale._version
+                object.__setattr__(cloned, "eff_scale_centered", recomputed)
+                object.__setattr__(cloned, "eff_scale_version", ver)
+            else:
+                object.__setattr__(cloned, "eff_scale_centered", None)
+                object.__setattr__(cloned, "eff_scale_version", None)
+            return cloned
+
+        def to_device(self, device, non_blocking=False):
+            moved = super().to_device(device, non_blocking=non_blocking)
+            if moved.eff_scale is not None:
+                recomputed = centered_eff_scale(moved.code, moved.eff_scale)
+                ver = None if moved.eff_scale.is_inference() else moved.eff_scale._version
+                object.__setattr__(moved, "eff_scale_centered", recomputed)
+                object.__setattr__(moved, "eff_scale_version", ver)
+            return moved
+
     @classmethod
     def quantize(cls, tensor, *, code="t4", unit=None, rot_in=None, rot_out=1,
                  sign_in=None, sign_out=None, stochastic_rounding=None,
@@ -126,8 +147,7 @@ class FITQLayout(QuantizedLayout):
                            residual=residual, residual_scale=residual_scale,
                            eff_scale=p.eff_scale, sign_in_key=p.sign_in_key,
                            eff_scale_centered=p.eff_scale_centered,
-                           eff_scale_version=p.eff_scale_version,
-                           eff_scale_immutable=True)
+                           eff_scale_version=p.eff_scale_version)
 
 
 def _is_fitq(weight):

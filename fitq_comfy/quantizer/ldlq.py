@@ -56,31 +56,41 @@ def reverse_cholesky(H, damp=0.01, *, device=None, rot_in=1, sign_in=None):
 
 def asymmetric_target_shift(W, H, C, *, damp=0.01, alpha=1.0, max_rel_shift=None,
                             device=None, row_batch=1024):
-    """Return GPTAQ-shifted target weight W* = W + alpha * W @ C @ H_damped^-1.
+    """Return GPTAQ-shifted target weight W* = W + alpha * W @ C @ (H + damp*I)^-1.
 
-    Minimizing ||X_hat W_hat^T - X W^T||_F^2 with H = X_hat^T X_hat and
-    C = (X - X_hat)^T X_hat is algebraically equivalent to standard LDLQ
-    minimizing tr((W_hat - W*) H (W_hat - W*)^T) on the shifted target W*.
+    For undamped invertible H = X_hat^T X_hat and C = (X - X_hat)^T X_hat with alpha = 1
+    and no norm cap, minimizing ||X_hat W_hat^T - X W^T||_F^2 is algebraically equivalent
+    to standard LDLQ minimizing tr((W_hat - W*) H (W_hat - W*)^T) on W*. Using a separate
+    relative damping ``damp``, fractional ``alpha < 1``, or ``max_rel_shift`` applies
+    stabilization heuristics (regularized shift / shrinkage / per-row clipping) to prevent
+    overfitting on small calibration sets.
 
     Args:
         W: [N, K] original floating-point weight matrix.
         H: [K, K] quantized-activation Hessian X_hat^T X_hat.
         C: [K, K] asymmetric cross-error matrix (X - X_hat)^T X_hat.
-        damp: Relative diagonal damping fraction for H (same as prepare_hessian).
+        damp: Relative diagonal damping fraction for H (finite, >= 0).
         alpha: Scaling factor in [0, 1] for the asymmetric correction (0 = no-op).
-        max_rel_shift: Optional per-row L2 norm cap on ||delta_W_row|| / ||W_row||.
+        max_rel_shift: Optional per-row L2 norm cap on ||delta_W_row|| / ||W_row|| (finite, > 0).
         device: Preferred compute device for the FP64 Cholesky solve (falls back to CPU on low VRAM).
-        row_batch: Number of output rows transformed per batch to bound memory.
+        row_batch: Positive integer number of output rows transformed per batch to bound memory.
     """
     if W.ndim != 2 or not W.is_floating_point():
         raise ValueError("W must be a 2D floating-point matrix")
     n, k = W.shape
     if H.shape != (k, k) or C.shape != (k, k):
         raise ValueError(f"H and C must have shape ({k}, {k})")
-    if not math.isfinite(alpha) or alpha < 0:
-        raise ValueError("alpha must be finite and nonnegative")
-    if max_rel_shift is not None and (not math.isfinite(max_rel_shift) or max_rel_shift < 0):
-        raise ValueError("max_rel_shift must be finite and nonnegative")
+    if isinstance(damp, bool) or not isinstance(damp, (int, float)) or not math.isfinite(damp) or damp < 0:
+        raise ValueError("damp must be finite and nonnegative")
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not math.isfinite(alpha) or not (0.0 <= alpha <= 1.0):
+        raise ValueError("alpha must be a finite float in [0, 1]")
+    if max_rel_shift is not None and (
+        isinstance(max_rel_shift, bool) or not isinstance(max_rel_shift, (int, float))
+        or not math.isfinite(max_rel_shift) or max_rel_shift <= 0
+    ):
+        raise ValueError("max_rel_shift must be None or a finite positive float")
+    if isinstance(row_batch, bool) or not isinstance(row_batch, int) or row_batch < 1:
+        raise ValueError("row_batch must be a positive integer")
     if alpha == 0.0:
         return W.to(dtype=torch.float32, copy=True)
 
@@ -92,18 +102,33 @@ def asymmetric_target_shift(W, H, C, *, damp=0.01, alpha=1.0, max_rel_shift=None
             solve_device = torch.device("cpu")
 
     def solve_shift_matrix(on_device):
-        h_prep, dead = prepare_hessian(H, damp, device=on_device)
+        cur_damp = float(damp)
+        chol = None
+        dead = None
+        last_err = None
+        for attempt in range(5):
+            h_prep, dead = prepare_hessian(H, cur_damp, device=on_device)
+            try:
+                chol = torch.linalg.cholesky(h_prep)
+                del h_prep
+                break
+            except RuntimeError as exc:
+                del h_prep
+                last_err = exc
+                cur_damp = max(cur_damp * 10.0, 1e-4)
+        if chol is None:
+            raise RuntimeError(f"Cholesky factorization failed even after adaptive damping ({cur_damp:g}): {last_err}")
         c_mat = C.to(device=on_device, dtype=torch.float64, copy=True)
         if not torch.isfinite(c_mat).all():
             raise ValueError("C must be finite")
         # Dead columns in X_hat have zero leverage; keep dead rows so live correlated
         # channels in X_hat can still absorb error from channels that dropped out.
         c_mat.masked_fill_(dead[None, :], 0)
-        chol = torch.linalg.cholesky(h_prep)
-        del h_prep
         # Solve H_prep @ S^T = C^T  =>  S = C @ H_prep^-1
         shift_mat = torch.cholesky_solve(c_mat.T, chol).T
         del chol, c_mat
+        if not torch.isfinite(shift_mat).all():
+            raise RuntimeError("asymmetric_target_shift produced non-finite shift matrix")
         return shift_mat
 
     if solve_device.type == "cuda":
@@ -121,19 +146,33 @@ def asymmetric_target_shift(W, H, C, *, damp=0.01, alpha=1.0, max_rel_shift=None
     if alpha != 1.0:
         shift_f32.mul_(alpha)
 
-    out = torch.empty((n, k), dtype=torch.float32, device=W.device)
-    for start in range(0, n, row_batch):
-        stop = min(start + row_batch, n)
-        w_blk = W[start:stop].to(device=solve_device, dtype=torch.float32)
-        delta = w_blk @ shift_f32
-        if max_rel_shift is not None:
-            w_norm = torch.linalg.vector_norm(w_blk, dim=1, keepdim=True)
-            d_norm = torch.linalg.vector_norm(delta, dim=1, keepdim=True)
-            cap = w_norm * max_rel_shift
-            scale = torch.where(d_norm > cap, cap / d_norm.clamp_min(1e-12), torch.ones_like(d_norm))
-            delta.mul_(scale)
-        out[start:stop] = (w_blk + delta).to(device=W.device)
+    def _apply_rows(mul_dev: torch.device) -> torch.Tensor:
+        s_dev = shift_f32.to(device=mul_dev)
+        out_buf = torch.empty((n, k), dtype=torch.float32, device=W.device)
+        for start in range(0, n, row_batch):
+            stop = min(start + row_batch, n)
+            w_blk = W[start:stop].to(device=mul_dev, dtype=torch.float32)
+            delta = w_blk @ s_dev
+            if max_rel_shift is not None:
+                w_norm = torch.linalg.vector_norm(w_blk, dim=1, keepdim=True)
+                d_norm = torch.linalg.vector_norm(delta, dim=1, keepdim=True)
+                cap = w_norm * max_rel_shift
+                scale = torch.where(d_norm > cap, cap / d_norm.clamp_min(1e-12), torch.ones_like(d_norm))
+                delta.mul_(scale)
+            out_buf[start:stop] = (w_blk + delta).to(device=W.device)
+        return out_buf
+
+    if solve_device.type == "cuda":
+        try:
+            out = _apply_rows(solve_device)
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            out = _apply_rows(torch.device("cpu"))
+    else:
+        out = _apply_rows(torch.device("cpu"))
     del shift_f32
+    if not torch.isfinite(out).all():
+        raise RuntimeError("asymmetric_target_shift produced non-finite shifted weights")
     return out
 
 

@@ -131,14 +131,22 @@ def quantize_matrix(W, code, *, H=None, C=None, rot_in=None, rot_out=1, sign_in=
     output_group = max(16, rot_out)
     rows_per_batch = max(output_group, min(1024, (1 << 20) // k) // output_group * output_group)
     W_src = W
-    if C is not None and gptaq_alpha > 0.0:
-        W_src = asymmetric_target_shift(
-            W, H, C,
-            damp=damp if gptaq_damp is None else gptaq_damp,
-            alpha=gptaq_alpha,
-            max_rel_shift=gptaq_max_rel_shift,
-            device=gpu,
-        )
+    if C is not None:
+        if (
+            isinstance(gptaq_alpha, bool)
+            or not isinstance(gptaq_alpha, (int, float))
+            or not math.isfinite(gptaq_alpha)
+            or not (0.0 <= gptaq_alpha <= 1.0)
+        ):
+            raise ValueError("gptaq_alpha must be a finite float in [0, 1]")
+        if gptaq_alpha > 0.0:
+            W_src = asymmetric_target_shift(
+                W, H, C,
+                damp=damp if gptaq_damp is None else gptaq_damp,
+                alpha=gptaq_alpha,
+                max_rel_shift=gptaq_max_rel_shift,
+                device=gpu,
+            )
     U = dead = None
     work = None
     if H is not None:
@@ -151,6 +159,8 @@ def quantize_matrix(W, code, *, H=None, C=None, rot_in=None, rot_out=1, sign_in=
         except torch.cuda.OutOfMemoryError:
             work = torch.empty((n, k), dtype=torch.float32, device="cpu")
         U, dead = reverse_cholesky(H, damp, device=gpu, rot_in=rot_in, sign_in=sign_in)
+        if bool(dead.all()):
+            raise ValueError("Hessian has zero activation energy across all channels (empty or invalid calibration)")
         dead = dead.to(W.device)
 
     def rotated(start, stop, *, mask_dead=True):

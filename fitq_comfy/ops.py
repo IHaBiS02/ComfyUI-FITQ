@@ -33,6 +33,7 @@ _HALF_SCALE_CACHE: dict[
     tuple[int, "weakref.ref[torch.Tensor]", int, torch.Tensor, weakref.finalize],
 ] = {}
 _HALF_SCALE_TOKEN = 0
+_HALF_SCALE_LOCK = threading.Lock()
 _DECODE_STREAMS: dict[int, torch.cuda.Stream] = {}
 _CACHE_STATS = {
     "act_hits": 0,
@@ -89,9 +90,10 @@ def shared_activation_scope():
 
 
 def _evict_half_scale(cache_key: tuple[int, float, int], token: int) -> None:
-    entry = _HALF_SCALE_CACHE.get(cache_key)
-    if entry is not None and entry[0] == token:
-        _HALF_SCALE_CACHE.pop(cache_key, None)
+    with _HALF_SCALE_LOCK:
+        entry = _HALF_SCALE_CACHE.get(cache_key)
+        if entry is not None and entry[0] == token:
+            _HALF_SCALE_CACHE.pop(cache_key, None)
 
 
 def _scaled_eff_scale(eff_scale: torch.Tensor, scale_mult: float) -> torch.Tensor:
@@ -107,29 +109,41 @@ def _scaled_eff_scale(eff_scale: torch.Tensor, scale_mult: float) -> torch.Tenso
     ver = eff_scale._version
     stream_id = torch.cuda.current_stream(eff_scale.device).cuda_stream if eff_scale.is_cuda else 0
     cache_key = (id(eff_scale), float(scale_mult), stream_id)
-    entry = _HALF_SCALE_CACHE.get(cache_key)
-    if (
-        entry is not None
-        and entry[1]() is eff_scale
-        and entry[2] == ver
-        and entry[3].device == eff_scale.device
-        and entry[3].dtype == eff_scale.dtype
-        and entry[3].shape == eff_scale.shape
-    ):
-        _CACHE_STATS["scale_hits"] += 1
-        return entry[3]
+    with _HALF_SCALE_LOCK:
+        entry = _HALF_SCALE_CACHE.get(cache_key)
+        if (
+            entry is not None
+            and entry[1]() is eff_scale
+            and entry[2] == ver
+            and entry[3].device == eff_scale.device
+            and entry[3].dtype == eff_scale.dtype
+            and entry[3].shape == eff_scale.shape
+        ):
+            _CACHE_STATS["scale_hits"] += 1
+            return entry[3]
     _CACHE_STATS["scale_misses"] += 1
     scaled = eff_scale * scale_mult
     try:
         ref = weakref.ref(eff_scale)
     except TypeError:
         return scaled
-    if entry is not None:
-        entry[4].detach()
-    _HALF_SCALE_TOKEN += 1
-    token = _HALF_SCALE_TOKEN
-    fin = weakref.finalize(eff_scale, _evict_half_scale, cache_key, token)
-    _HALF_SCALE_CACHE[cache_key] = (token, ref, ver, scaled, fin)
+    with _HALF_SCALE_LOCK:
+        existing = _HALF_SCALE_CACHE.get(cache_key)
+        if (
+            existing is not None
+            and existing[1]() is eff_scale
+            and existing[2] == ver
+            and existing[3].device == eff_scale.device
+            and existing[3].dtype == eff_scale.dtype
+            and existing[3].shape == eff_scale.shape
+        ):
+            return existing[3]
+        if existing is not None:
+            existing[4].detach()
+        _HALF_SCALE_TOKEN += 1
+        token = _HALF_SCALE_TOKEN
+        fin = weakref.finalize(eff_scale, _evict_half_scale, cache_key, token)
+        _HALF_SCALE_CACHE[cache_key] = (token, ref, ver, scaled, fin)
     return scaled
 
 
@@ -137,9 +151,10 @@ def clear_caches() -> None:
     """Explicitly drop cached activation and weight-scale entries (e.g. after model patching/offload)."""
     _clear_act_cache()
     _clear_scoped_act_cache()
-    for entry in list(_HALF_SCALE_CACHE.values()):
-        entry[4].detach()
-    _HALF_SCALE_CACHE.clear()
+    with _HALF_SCALE_LOCK:
+        for entry in list(_HALF_SCALE_CACHE.values()):
+            entry[4].detach()
+        _HALF_SCALE_CACHE.clear()
 
 
 def _decode_stream(device: torch.device) -> torch.cuda.Stream:
@@ -236,12 +251,22 @@ def _eager_activation(x, input_act):
     raise ValueError(f"Unsupported FITQ activation {input_act!r}")
 
 
+def _apply_residual_fp32(res_slice: torch.Tensor, tmp: torch.Tensor, scale) -> torch.Tensor:
+    """Accumulate residual + scale * tmp in FP32 to preserve non-BF16/FP16 scalar precision."""
+    if isinstance(scale, torch.Tensor):
+        return torch.addcmul(res_slice.float(), tmp.float(), scale.float()).to(res_slice.dtype)
+    return torch.add(res_slice.float(), tmp.float(), alpha=float(scale)).to(res_slice.dtype)
+
+
 def _add_residual(y, residual, scale):
     if residual is None:
         return y
     if not isinstance(scale, torch.Tensor):
-        scale = y.new_tensor(1.0 if scale is None else scale, dtype=torch.float32)
-    return torch.addcmul(residual, y, scale)
+        val = 1.0 if scale is None else float(scale)
+        out_dt = torch.promote_types(residual.dtype, y.dtype)
+        return torch.add(residual.float(), y.float(), alpha=val).to(out_dt)
+    out_dt = torch.promote_types(torch.promote_types(residual.dtype, y.dtype), scale.dtype)
+    return torch.addcmul(residual.float(), y.float(), scale.float()).to(out_dt)
 
 
 def fitq_dequantize(streams, s_row, code, unit, rot_in, rot_out, sign_in, sign_out, out_dtype):
@@ -274,8 +299,7 @@ def fitq_dequantize(streams, s_row, code, unit, rot_in, rot_out, sign_in, sign_o
 
 def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residual,
                     res_scale, out_dtype, sign_out, rot_out, eff_scale_centered=None,
-                    res_scale_orig_dtype=None, eff_scale_version=None,
-                    eff_scale_immutable=False):
+                    res_scale_orig_dtype=None, eff_scale_version=None):
     m, k = a.shape
     n = eff_scale.numel()
     if k % 16 or n % 16 or not cuda_rt.has_cutlass_int8(a.device):
@@ -283,8 +307,11 @@ def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
     scale_mult, rem_centre = _CENTERED_SPEC[spec.code_id]
     rotated = rot_out > 1
     work_dtype = torch.float32 if rotated else out_dtype
-    # Use CUTLASS fused path for BF16/FP16 inference; keep FP32 on exact --fmad=false epilogue.
+    # Use CUTLASS fused path for BF16/FP16 inference; keep FP32 on the int32 epilogue.
     if work_dtype == torch.float32:
+        return None
+    # Preserve FP32 bias precision: CUTLASS EVT reads bias in work_dtype only.
+    if bias is not None and not rotated and bias.dtype != work_dtype:
         return None
     if rem_centre != 0.0:
         # Require fused CUTLASS rank-1 EVT so rank-1 + bias accumulate in FP32 before BF16/FP16 rounding.
@@ -294,18 +321,19 @@ def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
         ws_full = eff_scale
     elif (
         eff_scale_centered is not None
+        and not eff_scale.is_inference()
+        and eff_scale_version is not None
+        and eff_scale._version == eff_scale_version
         and eff_scale_centered.device == a.device
         and eff_scale_centered.dtype == torch.float32
         and eff_scale_centered.shape == (n,)
-        and (
-            (not eff_scale.is_inference() and eff_scale_version is not None and eff_scale._version == eff_scale_version)
-            or (eff_scale.is_inference() and eff_scale_immutable)
-        )
     ):
         _CACHE_STATS["scale_precomputed"] += 1
-        ws_full = eff_scale_centered.contiguous()
+        ws_full = eff_scale_centered
     else:
         ws_full = _scaled_eff_scale(eff_scale, scale_mult)
+    # Normalize alignment once for both CUTLASS and any vectorized BF16 epilogue fallback.
+    ws_full = cuda_rt._aligned16_contiguous(ws_full, torch.float32)
     w_cap = _CUTLASS_W_BYTES if _CHUNK_BYTES == _DEFAULT_CHUNK_BYTES else _CHUNK_BYTES
     # When K >= 16384 and weights exceed a single chunk, cuBLASLt split-K beats multi-chunk CUTLASS+copy.
     if k >= 16384 and n * k > w_cap:
@@ -354,8 +382,7 @@ def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
                 col_offset=0, bias=None, residual=residual, res_scale=res_scale,
             )
             return out
-        scale_t = res_scale if isinstance(res_scale, torch.Tensor) else out.new_tensor(res_scale, dtype=torch.float32)
-        return torch.addcmul(residual, out, scale_t).to(out_dtype)
+        return _apply_residual_fp32(residual, out, res_scale)
 
     if rem_centre == 0.0 and chunk_size == n and not rotated:
         w_s8 = cuda_rt.dequant_s8_centered(spec, streams, n, k, 0, n)
@@ -378,8 +405,7 @@ def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
                     col_offset=0, bias=None, residual=residual, res_scale=res_scale,
                 )
                 return out
-            scale_t = res_scale if isinstance(res_scale, torch.Tensor) else out.new_tensor(res_scale, dtype=torch.float32)
-            return torch.addcmul(residual, out, scale_t).to(out_dtype)
+            return _apply_residual_fp32(residual, out, res_scale)
         ok = cuda_rt.cutlass_int8_dequant(a, w_s8, x_scale, ws_full, out, bias=bias)
         del w_s8
         return out if ok else None
@@ -456,10 +482,7 @@ def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
                         col_offset=start, bias=None, residual=residual, res_scale=chunk_scale,
                     )
                 else:
-                    scale_t = chunk_scale
-                    if not isinstance(scale_t, torch.Tensor):
-                        scale_t = tmp.new_tensor(scale_t, dtype=torch.float32)
-                    out[:, start:stop] = torch.addcmul(residual[:, start:stop], tmp, scale_t)
+                    out[:, start:stop] = _apply_residual_fp32(residual[:, start:stop], tmp, chunk_scale)
                 if not in_place:
                     del tmp
                 continue
@@ -487,10 +510,7 @@ def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
                         col_offset=start, bias=None, residual=residual, res_scale=chunk_scale,
                     )
                 else:
-                    scale_t = chunk_scale
-                    if not isinstance(scale_t, torch.Tensor):
-                        scale_t = tmp.new_tensor(scale_t, dtype=torch.float32)
-                    out[:, start:stop] = torch.addcmul(residual[:, start:stop], tmp, scale_t)
+                    out[:, start:stop] = _apply_residual_fp32(residual[:, start:stop], tmp, chunk_scale)
             elif not in_place:
                 out[:, start:stop].copy_(tmp)
             if not in_place:
@@ -506,8 +526,7 @@ def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
 
 def _hybrid_attempt(code, a, streams, x_scale, sum_a, eff_scale, *, bias, residual,
                     res_scale, out_dtype, sign_out, rot_out, eff_scale_centered=None,
-                    res_scale_orig_dtype=None, eff_scale_version=None,
-                    eff_scale_immutable=False):
+                    res_scale_orig_dtype=None, eff_scale_version=None):
     m, k = a.shape
     if k > 65536:
         raise ValueError(f"K={k} exceeds safe int32 accumulator limit (65536)")
@@ -520,7 +539,6 @@ def _hybrid_attempt(code, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
         eff_scale_centered=eff_scale_centered,
         res_scale_orig_dtype=res_scale_orig_dtype,
         eff_scale_version=eff_scale_version,
-        eff_scale_immutable=eff_scale_immutable,
     )
     if cutlass_out is not None:
         return cutlass_out
@@ -556,8 +574,7 @@ def _hybrid_attempt(code, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
 
 def _hybrid(code, a, streams, x_scale, sum_a, eff_scale, *, bias, residual,
             res_scale, out_dtype, sign_out, rot_out, eff_scale_centered=None,
-            res_scale_orig_dtype=None, eff_scale_version=None,
-            eff_scale_immutable=False):
+            res_scale_orig_dtype=None, eff_scale_version=None):
     oom = False
     try:
         return _hybrid_attempt(code, a, streams, x_scale, sum_a, eff_scale, bias=bias,
@@ -565,8 +582,7 @@ def _hybrid(code, a, streams, x_scale, sum_a, eff_scale, *, bias, residual,
                                sign_out=sign_out, rot_out=rot_out,
                                eff_scale_centered=eff_scale_centered,
                                res_scale_orig_dtype=res_scale_orig_dtype,
-                               eff_scale_version=eff_scale_version,
-                               eff_scale_immutable=eff_scale_immutable)
+                               eff_scale_version=eff_scale_version)
     except torch.OutOfMemoryError as exc:
         exc.__traceback__ = None
         oom = True
@@ -581,7 +597,7 @@ def _hybrid(code, a, streams, x_scale, sum_a, eff_scale, *, bias, residual,
 def fitq_linear(x, streams, s_row, code, unit, rot_in, rot_out, sign_in, sign_out,
                 bias=None, input_act=None, residual=None, residual_scale=None,
                 eff_scale=None, out_dtype=None, sign_in_key=None, eff_scale_centered=None,
-                eff_scale_version=None, eff_scale_immutable=False):
+                eff_scale_version=None):
     """Evaluate FITQ linear over arbitrary leading dimensions."""
     act_code = _ACT_CODES[input_act]
     spec = _spec(code)
@@ -640,8 +656,6 @@ def fitq_linear(x, streams, s_row, code, unit, rot_in, rot_out, sign_in, sign_ou
             hybrid_kw["eff_scale_centered"] = eff_scale_centered
         if eff_scale_version is not None:
             hybrid_kw["eff_scale_version"] = eff_scale_version
-        if eff_scale_immutable:
-            hybrid_kw["eff_scale_immutable"] = True
         y = _hybrid(spec, a, streams.contiguous(), x_scale, sum_a, eff_scale, bias=bias,
                     residual=res, res_scale=res_scale, out_dtype=out_dtype,
                     sign_out=_sign_bytes(sign_out), rot_out=rot_out,

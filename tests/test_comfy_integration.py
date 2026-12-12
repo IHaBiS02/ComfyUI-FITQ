@@ -611,21 +611,19 @@ class CacheSafetyAndStrictLDLQ(unittest.TestCase):
                 ops.reset_cache_stats()
                 with ops.shared_activation_scope():
                     q_out = ops.fitq_linear(lat, packed, scale, code, spec.default_unit, 64, 1, sign_in, None,
-                                            eff_scale=eff_s, eff_scale_centered=eff_sc,
-                                            eff_scale_immutable=True, sign_in_key=b"k")
+                                            eff_scale=eff_s, eff_scale_centered=eff_sc, sign_in_key=b"k")
                     k_out = ops.fitq_linear(lat, packed_k, scale, code, spec.default_unit, 64, 1, sign_in, None,
-                                            eff_scale=eff_s, eff_scale_centered=eff_sc,
-                                            eff_scale_immutable=True, sign_in_key=b"k")
+                                            eff_scale=eff_s, eff_scale_centered=eff_sc, sign_in_key=b"k")
                     v_out = ops.fitq_linear(lat, packed_v, scale, code, spec.default_unit, 64, 1, sign_in, None,
-                                            eff_scale=eff_s, eff_scale_centered=eff_sc,
-                                            eff_scale_immutable=True, sign_in_key=b"k")
+                                            eff_scale=eff_s, eff_scale_centered=eff_sc, sign_in_key=b"k")
                 st = ops.cache_stats()
                 self.assertEqual(st["act_misses"], 1)
                 self.assertEqual(st["act_hits"], 2)
                 self.assertEqual(st["act_bypass_inference"], 0)
                 if cuda_rt.has_cutlass_int8(lat.device):
-                    self.assertEqual(st["scale_precomputed"], 3)
-                    self.assertEqual(st["scale_bypass_inference"], 0)
+                    # Inference-mode eff_scale never trusts unversioned eff_scale_centered (H4).
+                    self.assertEqual(st["scale_precomputed"], 0)
+                    self.assertEqual(st["scale_bypass_inference"], 3)
                 # Exiting shared_activation_scope() must have cleared scoped cache.
                 self.assertIsNone(getattr(ops._ACT_SCOPE, "cache", None))
 
@@ -682,6 +680,73 @@ class CacheSafetyAndStrictLDLQ(unittest.TestCase):
         self.assertEqual(misaligned.data_ptr() % 16, 8)
         aligned = cuda_rt._aligned16_contiguous(misaligned, torch.bfloat16)
         self.assertEqual(aligned.data_ptr() % 16, 0)
+
+    def test_cutlass_fallback_cancellation_fp32_bias_and_concurrent_finalizers(self):
+        import threading
+        import weakref
+
+        # H2: Explicit scalar cancellation (linear=1.0, residual=-1.0, scale=1.001) with misaligned residual.
+        def _fake_gemm(a_t, b_t, xs_t, ws_t, out, **kwargs):
+            if kwargs.get("residual") is not None:
+                return False
+            out.fill_(1.0)
+            return True
+
+        def _fake_rank1(a, b, xs, c_row, ws, out, **kwargs):
+            if kwargs.get("residual") is not None:
+                return False
+            out.fill_(1.0)
+            return True
+
+        s = torch.ones(64, dtype=torch.float32)
+        a = torch.ones(256, 64, dtype=torch.int8)
+        xs = torch.ones(256, dtype=torch.float32)
+        sa = torch.zeros(256, dtype=torch.int32)
+        with patch.object(cuda_rt, "has_cutlass_int8", return_value=True), \
+             patch.object(cuda_rt, "has_cutlass_int8_rank1", return_value=True), \
+             patch.object(cuda_rt, "has_cutlass_int8_rank1_residual", return_value=True), \
+             patch.object(cuda_rt, "cutlass_int8_dequant", side_effect=_fake_gemm), \
+             patch.object(cuda_rt, "cutlass_int8_dequant_rank1", side_effect=_fake_rank1), \
+             patch.object(cuda_rt, "dequant_s8_centered", return_value=None):
+            for dt in (torch.bfloat16, torch.float16):
+                for code in ("t4", "t5"):
+                    r_buf = -torch.ones(256 * 64 + 1, dtype=dt)
+                    y = ops._hybrid_cutlass(
+                        CODE_SPECS[code], a, None, xs, sa, s, bias=None,
+                        residual=r_buf[1:].reshape(256, 64), res_scale=1.001,
+                        out_dtype=dt, sign_out=None, rot_out=1,
+                    )
+                    expected = (torch.tensor(1.001) - 1.0).to(dt)
+                    torch.testing.assert_close(y[0, 0], expected, atol=0, rtol=0)
+
+            # H6: FP32 bias with BF16 output must decline CUTLASS (return None) rather than downcast bias.
+            y_fp32_bias = ops._hybrid_cutlass(
+                CODE_SPECS["t5"], a, None, xs, sa, s,
+                bias=torch.full((64,), -1.001, dtype=torch.float32),
+                residual=None, res_scale=1.0, out_dtype=torch.bfloat16, sign_out=None, rot_out=1,
+            )
+            self.assertIsNone(y_fp32_bias)
+
+        # M2: Concurrent misses on the same tensor must not leak finalizers.
+        ops.clear_caches()
+        src = torch.ones(64, dtype=torch.float32)
+        before = len(weakref.finalize._registry)
+        for _ in range(10):
+            barrier = threading.Barrier(2)
+
+            def _worker():
+                barrier.wait()
+                ops._scaled_eff_scale(src, 0.5)
+
+            t1 = threading.Thread(target=_worker)
+            t2 = threading.Thread(target=_worker)
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+            ops.clear_caches()
+        after = len(weakref.finalize._registry)
+        self.assertLessEqual(after, before)
 
     def test_hybrid_multichunk_cancellation_and_misaligned_cuda(self):
         if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8:
@@ -817,7 +882,19 @@ class CacheSafetyAndStrictLDLQ(unittest.TestCase):
             self.assertAlmostEqual(s_full["hessian_coverage_pct"], 100.0)
 
     def test_params_copy_from_recomputes_centered_scale_and_dynamic_patcher_clears(self):
+        if importlib.util.find_spec("comfy") is None:
+            checkout = Path(__file__).resolve().parents[2] / "ComfyUI"
+            if not (checkout / "comfy" / "ops.py").exists():
+                self.skipTest("Requires a ComfyUI installation")
+            sys.path.insert(0, str(checkout))
+            self.addCleanup(sys.path.remove, str(checkout))
+        if importlib.util.find_spec("comfy_kitchen") is None:
+            self.skipTest("Requires Comfy Kitchen")
+        if not torch.cuda.is_available():
+            from comfy.cli_args import args
+            args.cpu = True
         from comfy import model_patcher
+        from comfy_kitchen.tensor.base import QuantizedTensor
         from fitq_comfy.layout import FITQLayout
 
         # H4: Params.copy_from recomputes eff_scale_centered even if src had stale centered scale.
@@ -837,6 +914,45 @@ class CacheSafetyAndStrictLDLQ(unittest.TestCase):
         p_dst.copy_from(p_src)
         torch.testing.assert_close(p_dst.eff_scale_centered, eff_src * 0.5)
         self.assertEqual(p_dst.eff_scale_version, p_dst.eff_scale._version)
+
+        # H4: Params.clone() refreshes eff_scale_version so mutating the clone cannot hit a stale version.
+        eff_src.mul_(2.0)  # bumps version to 1
+        p_v1 = FITQLayout.Params(
+            scale_src, torch.bfloat16, (64, 64), "t4", 0.5, 1, 1, None, None,
+            eff_src, False, None, ops.centered_eff_scale("t4", eff_src), eff_src._version,
+        )
+        p_cloned = p_v1.clone()
+        self.assertEqual(p_cloned.eff_scale_version, p_cloned.eff_scale._version)
+        p_cloned.eff_scale.mul_(3.0)
+        self.assertNotEqual(p_cloned.eff_scale_version, p_cloned.eff_scale._version)
+
+        # H4: FITQLayout.linear_input_act() under inference_mode() must NOT return stale centered scale after mutation.
+        captured_ws = []
+
+        def _cap_cutlass(a, b, xs, ws, out, **_kw):
+            captured_ws.append(ws.clone())
+            out.zero_()
+            return True
+
+        with torch.inference_mode():
+            eff_inf = torch.ones(64, dtype=torch.float32)
+            p_inf = FITQLayout.Params(
+                torch.ones(64, dtype=torch.float16), torch.bfloat16, (64, 64),
+                "t4", 1.0, 1, 1, None, None, eff_inf, False, None, eff_inf * 0.5, None,
+            )
+            qt_inf = QuantizedTensor(_streams("t4", 64, 64), "FITQLayout", p_inf)
+            eff_inf.mul_(2.0)
+            ops.clear_caches()
+            with patch.object(ops, "_can_use_cuda", return_value=True), \
+                 patch.object(cuda_rt, "has_cutlass_int8", return_value=True), \
+                 patch.object(cuda_rt, "fwht_quant_i8", return_value=(
+                     torch.ones(256, 64, dtype=torch.int8), torch.ones(256), torch.zeros(256, dtype=torch.int32)
+                 )), \
+                 patch.object(cuda_rt, "dequant_s8_centered", return_value=None), \
+                 patch.object(cuda_rt, "cutlass_int8_dequant", side_effect=_cap_cutlass):
+                FITQLayout.linear_input_act(qt_inf, torch.ones(256, 64, dtype=torch.bfloat16))
+            self.assertEqual(len(captured_ws), 1)
+            torch.testing.assert_close(captured_ws[0], torch.ones(64, dtype=torch.float32))
 
         # M3: ModelPatcherDynamic.partially_unload wrapper clears caches even on exception path.
         from fitq_comfy.comfy_bridge import install_comfy_fitq

@@ -343,7 +343,20 @@ def _ptxas(nvrtc_major: int = 0, nvrtc_minor: int = 0) -> tuple[Path, str]:
         raise FileNotFoundError(
             "Could not locate ptxas (checked CUDA_HOME/bin, /usr/local/cuda/bin, PATH, and Triton)."
         )
-    parsed = [(p, *_ptxas_release(p)) for p in cands]
+    parsed: list[tuple[Path, int, int, str]] = []
+    errors: list[str] = []
+    for p in cands:
+        if not os.access(p, os.X_OK):
+            errors.append(f"{p}: not executable")
+            continue
+        try:
+            maj, min_, ver = _ptxas_release(p)
+        except (OSError, subprocess.SubprocessError) as exc:
+            errors.append(f"{p}: {exc}")
+            continue
+        parsed.append((p, maj, min_, ver))
+    if not parsed:
+        raise FileNotFoundError(f"No working ptxas found among {cands}: {'; '.join(errors)}")
     if nvrtc_major > 0:
         for p, maj, min_, ver in parsed:
             if (maj, min_) >= (nvrtc_major, nvrtc_minor):
@@ -355,15 +368,16 @@ def _ptxas(nvrtc_major: int = 0, nvrtc_minor: int = 0) -> tuple[Path, str]:
 
 @lru_cache(maxsize=1)
 def is_runtime_available() -> bool:
-    """Return True when the Linux NVRTC/ptxas/g++ JIT toolchain is available."""
+    """Return True when the Linux NVRTC/ptxas/g++ JIT toolchain is available and executable."""
     if sys.platform != "linux" or shutil.which("g++") is None:
         return False
     try:
         _find_cuda_lib(_cuda_sonames("libcudart"))
         _find_cuda_lib(_cuda_sonames("libnvrtc"))
-        if not _ptxas_candidates():
+        if not any((d / "cuda_runtime.h").is_file() for d in _cuda_include_dirs()):
             return False
-    except FileNotFoundError:
+        _ptxas()
+    except (FileNotFoundError, OSError, subprocess.SubprocessError):
         return False
     return True
 

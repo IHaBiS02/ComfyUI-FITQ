@@ -64,6 +64,115 @@ class LDLQReference(unittest.TestCase):
         block_ldlq(w, upper, quantize, panel_size=32, row_batch=7)
         torch.testing.assert_close(torch.cat(encoded, dim=1), torch.cat(expected, dim=1))
 
+    def test_asymmetric_target_shift_cpu_math_and_validation(self):
+        from fitq_comfy.quantizer.ldlq import asymmetric_target_shift
+
+        gen = torch.Generator().manual_seed(2026)
+        s, n, k = 512, 64, 128
+        x = torch.randn(s, k, generator=gen)
+        drift = torch.eye(k) * torch.linspace(0.75, 1.25, k)
+        drift[:-16, 16:] += 0.15 * torch.eye(k - 16)
+        x_hat = x @ drift + 0.05 * torch.randn(s, k, generator=gen)
+        w = torch.randn(n, k, generator=gen)
+
+        h_hat = (x_hat.T @ x_hat) / s
+        c_mat = ((x - x_hat).T @ x_hat) / s
+
+        # 1) Exact continuous normal equation: (W* @ X_hat^T - W @ X^T) @ X_hat == 0 when damp=0.
+        w_star = asymmetric_target_shift(w, h_hat, c_mat, damp=0.0, alpha=1.0, device="cpu")
+        normal_res = ((x_hat @ w_star.T - x @ w.T).T @ x_hat) / s
+        self.assertLess(normal_res.abs().max().item(), 1e-4)
+
+        # 2) Zero-drift or alpha=0 reduces identically to W.
+        torch.testing.assert_close(
+            asymmetric_target_shift(w, h_hat, torch.zeros_like(c_mat), damp=0.01, alpha=1.0, device="cpu"),
+            w, atol=1e-6, rtol=1e-6,
+        )
+        torch.testing.assert_close(
+            asymmetric_target_shift(w, h_hat, c_mat, damp=0.01, alpha=0.0, device="cpu"),
+            w, atol=0, rtol=0,
+        )
+
+        # 3) max_rel_shift clamps per-row shift norm.
+        w_clamped = asymmetric_target_shift(w, h_hat, c_mat, damp=0.01, alpha=1.0, max_rel_shift=0.1, device="cpu")
+        row_ratio = (w_clamped - w).norm(dim=1) / w.norm(dim=1)
+        self.assertLessEqual(row_ratio.max().item(), 0.1 + 1e-5)
+
+        # 4) Dead quantized channels with correlated surviving channels & rank-deficient H.
+        x_hat_dead = x_hat.clone()
+        x_hat_dead[:, :8] = 0.0
+        h_dead = (x_hat_dead.T @ x_hat_dead) / s
+        c_dead = ((x - x_hat_dead).T @ x_hat_dead) / s
+        w_dead = asymmetric_target_shift(w, h_dead, c_dead, damp=0.0, alpha=1.0, device="cpu")
+        self.assertTrue(torch.isfinite(w_dead).all())
+        res_dead = ((x_hat_dead @ w_dead.T - x @ w.T).T @ x_hat_dead) / s
+        self.assertLess(res_dead.abs().max().item(), 1e-4)
+
+        # 5) Invalid parameter validation (M8).
+        for bad_kw in (
+            {"alpha": -0.1}, {"alpha": 1.5}, {"alpha": float("nan")}, {"alpha": True},
+            {"row_batch": 0}, {"row_batch": -1}, {"damp": -0.01}, {"max_rel_shift": 0.0},
+        ):
+            with self.assertRaises(ValueError):
+                asymmetric_target_shift(w, h_hat, c_mat, device="cpu", **bad_kw)
+
+    def test_gptaq_oom_transactional_and_empty_calibration_guards(self):
+        from unittest.mock import patch
+        from scripts.quantize_moss_gptaq import _accum_hc
+
+        # H7: CUDA OOM after H commit and before C commit must NOT double-count H.
+        x_fp = torch.tensor([[1.0, 2.0], [3.0, 1.0]], dtype=torch.float32)
+        x_q = torch.tensor([[2.0, 1.0], [3.0, 2.0]], dtype=torch.float32)
+        h_exp = x_q.T @ x_q
+        c_exp = (x_fp - x_q).T @ x_q
+
+        h_acc = torch.zeros((2, 2), dtype=torch.float32)
+        c_acc = torch.zeros((2, 2), dtype=torch.float32)
+
+        class _FakeGpuTmp:
+            def __init__(self):
+                self._t = torch.zeros((2, 2), dtype=torch.float32)
+                self._zeroed = False
+
+            def addmm_(self, a, b):
+                if self._zeroed:
+                    raise torch.cuda.OutOfMemoryError("injected OOM during C")
+                self._t.addmm_(a, b)
+                return self
+
+            def cpu(self):
+                return self._t.clone()
+
+            def zero_(self):
+                self._zeroed = True
+                self._t.zero_()
+                return self
+
+        fake_dev = torch.device("cuda", 0)
+        orig_zeros = torch.zeros
+        orig_to = torch.Tensor.to
+
+        def _fake_zeros(shape, *a, device=None, **kw):
+            if device == fake_dev:
+                return _FakeGpuTmp()
+            return orig_zeros(shape, *a, device=device, **kw)
+
+        def _fake_to(self_t, *a, device=None, **kw):
+            if device == fake_dev:
+                return orig_to(self_t, *a, device="cpu", **kw)
+            return orig_to(self_t, *a, device=device, **kw)
+
+        with patch("torch.cuda.is_available", return_value=True), \
+             patch("torch.cuda.current_device", return_value=0), \
+             patch("torch.cuda.mem_get_info", return_value=(4 << 30, 4 << 30)), \
+             patch("torch.cuda.empty_cache"), \
+             patch("torch.zeros", side_effect=_fake_zeros), \
+             patch.object(torch.Tensor, "to", _fake_to):
+            _accum_hc(h_acc, c_acc, x_fp, x_q, batch_rows=2)
+
+        torch.testing.assert_close(h_acc, h_exp, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(c_acc, c_exp, atol=1e-6, rtol=1e-6)
+
 
 @unittest.skipUnless(sm86_available(), "Requires a CUDA SM86 device")
 class EncoderRoundtrip(unittest.TestCase):
@@ -136,8 +245,6 @@ class EncoderRoundtrip(unittest.TestCase):
         self.assertLess(errors[1], errors[0], f"RTN, LDLQ errors: {errors}")
 
     def test_asymmetric_target_shift_and_gptaq_reduces_drift_error(self):
-        from fitq_comfy.quantizer.ldlq import asymmetric_target_shift
-
         gen = torch.Generator().manual_seed(2026)
         s, n, k = 512, 64, 128
         x = torch.randn(s, k, generator=gen)
@@ -151,28 +258,15 @@ class EncoderRoundtrip(unittest.TestCase):
         h_hat = (x_hat.T @ x_hat) / s
         c_mat = ((x - x_hat).T @ x_hat) / s
 
-        # 1) Exact continuous normal equation: (W* @ X_hat^T - W @ X^T) @ X_hat == 0 when damp=0.
-        w_star = asymmetric_target_shift(w, h_hat, c_mat, damp=0.0, alpha=1.0, device="cpu")
-        normal_res = ((x_hat @ w_star.T - x @ w.T).T @ x_hat) / s
-        self.assertLess(normal_res.abs().max().item(), 1e-4)
-
-        # 2) Zero-drift or alpha=0 reduces identically to W.
-        torch.testing.assert_close(
-            asymmetric_target_shift(w, h_hat, torch.zeros_like(c_mat), damp=0.01, alpha=1.0, device="cpu"),
-            w, atol=1e-6, rtol=1e-6,
-        )
-        torch.testing.assert_close(
-            asymmetric_target_shift(w, h_hat, c_mat, damp=0.01, alpha=0.0, device="cpu"),
-            w, atol=0, rtol=0,
-        )
-
-        # 3) max_rel_shift clamps per-row shift norm.
-        w_clamped = asymmetric_target_shift(w, h_hat, c_mat, damp=0.01, alpha=1.0, max_rel_shift=0.1, device="cpu")
-        row_ratio = (w_clamped - w).norm(dim=1) / w.norm(dim=1)
-        self.assertLessEqual(row_ratio.max().item(), 0.1 + 1e-5)
-
-        # 4) End-to-end FITQ t4: Asymmetric Block LDLQ beats Symmetric LDLQ on true ||X_hat W_hat^T - X W^T||.
+        # H8 & M8: All-zero Hessian or invalid gptaq_alpha must raise ValueError.
         w_gpu = w.cuda()
+        with self.assertRaises(ValueError):
+            quantize_matrix(w_gpu, "t4", H=torch.zeros_like(h_hat), rot_in=64, seed=7)
+        for bad_alpha in (-0.5, 1.5, float("nan")):
+            with self.assertRaises(ValueError):
+                quantize_matrix(w_gpu, "t4", H=h_hat, C=c_mat, rot_in=64, gptaq_alpha=bad_alpha, seed=7)
+
+        # End-to-end FITQ t4: Asymmetric Block LDLQ beats Symmetric LDLQ on true ||X_hat W_hat^T - X W^T||.
         x_gpu, x_hat_gpu = x.cuda(), x_hat.cuda()
         q_sym = quantize_matrix(w_gpu, "t4", H=h_hat, rot_in=64, seed=7)
         q_asym = quantize_matrix(w_gpu, "t4", H=h_hat, C=c_mat, rot_in=64, gptaq_alpha=1.0, seed=7)

@@ -2,9 +2,11 @@
 """Block-wise sequential Asymmetric Block LDLQ (GPTAQ) quantizer for MOSS-Image DiT.
 
 Minimizes ||X_hat @ W_hat^T - X @ W^T||_F^2 across all 42 MOSS-Image transformer blocks
-sequentially (both inter-block and intra-block error propagation) using the exact FITQ
-CUDA inference kernels for the quantized trajectory X_hat, while keeping peak VRAM < 2 GiB
-and host RAM < 3 GiB.
+sequentially (both inter-block and intra-block error propagation) using FITQ CUDA inference
+for earlier quantized projections' trajectories X_hat. H and C are accumulated in the BF16
+pre-FWHT/INT8 activation basis (with FP32 SiTU matching the CUDA epilogue), which is a
+quantized-weight trajectory approximation suitable for 4 GB VRAM GPUs via CPU fallback on
+large K=8192 accumulators and Cholesky solves.
 """
 from __future__ import annotations
 
@@ -47,7 +49,11 @@ NEG_PROMPT = "worst quality, low quality, blurry, bad anatomy, watermark"
 
 
 def _situ(hidden: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-    return (4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)) * (25.0 * torch.tanh(hidden / 25.0))
+    # Evaluate SiTU in FP32 to match the fused CUDA fwht_quant_i8 activation kernel.
+    hf = hidden.float()
+    gf = gate.float()
+    out = (4.0 * torch.tanh(gf / 4.0) * torch.sigmoid(gf)) * (25.0 * torch.tanh(hf / 25.0))
+    return out.to(hidden.dtype)
 
 
 def _rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -97,9 +103,8 @@ def _accum_hc(h_acc: torch.Tensor, c_acc: torch.Tensor,
               x_fp: torch.Tensor, x_q: torch.Tensor, batch_rows: int = 512) -> None:
     """Accumulate H_hat += X_q^T X_q and C += (X_fp - X_q)^T X_q in FP32.
 
-    When accumulators live on CPU (e.g. K=8192 under tight VRAM), computes each
-    outer-product sum in a single temporary GPU buffer (256 MiB for K=8192)
-    so accumulation stays GPU-speed (~0.2s) instead of CPU-bound (~150s).
+    Transactional under OOM: commits H and C independently so a CUDA OOM during C
+    accumulation falls back ONLY C to CPU and never double-counts H.
     """
     k = x_q.shape[-1]
     xf = x_fp.reshape(-1, k)
@@ -113,41 +118,59 @@ def _accum_hc(h_acc: torch.Tensor, c_acc: torch.Tensor,
             c_acc.addmm_(diff_f.T, rq_f)
         return
 
-    gpu = x_q.device if x_q.is_cuda else torch.device("cuda", torch.cuda.current_device())
-    free, _ = torch.cuda.mem_get_info(gpu)
-    if k * k * 4 + (384 << 20) <= free:
-        try:
-            tmp = torch.zeros((k, k), dtype=torch.float32, device=gpu)
-            for rq in xq.split(batch_rows):
-                rq_f = rq.to(device=gpu, dtype=torch.float32)
-                tmp.addmm_(rq_f.T, rq_f)
-            h_acc.add_(tmp.cpu())
-            tmp.zero_()
-            for rf, rq in zip(xf.split(batch_rows), xq.split(batch_rows)):
-                rq_f = rq.to(device=gpu, dtype=torch.float32)
-                diff_f = rf.to(device=gpu, dtype=torch.float32) - rq_f
-                tmp.addmm_(diff_f.T, rq_f)
-            c_acc.add_(tmp.cpu())
-            del tmp
-            return
-        except torch.cuda.OutOfMemoryError:
-            torch.cuda.empty_cache()
+    h_done = False
+    c_done = False
+    gpu = x_q.device if x_q.is_cuda else (torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else None)
+    if gpu is not None and gpu.type == "cuda":
+        free, _ = torch.cuda.mem_get_info(gpu)
+        if k * k * 4 + (384 << 20) <= free:
+            tmp = None
+            try:
+                tmp = torch.zeros((k, k), dtype=torch.float32, device=gpu)
+                for rq in xq.split(batch_rows):
+                    rq_f = rq.to(device=gpu, dtype=torch.float32)
+                    tmp.addmm_(rq_f.T, rq_f)
+                h_acc.add_(tmp.cpu())
+                h_done = True
+                tmp.zero_()
+                for rf, rq in zip(xf.split(batch_rows), xq.split(batch_rows)):
+                    rq_f = rq.to(device=gpu, dtype=torch.float32)
+                    diff_f = rf.to(device=gpu, dtype=torch.float32) - rq_f
+                    tmp.addmm_(diff_f.T, rq_f)
+                c_acc.add_(tmp.cpu())
+                c_done = True
+            except torch.cuda.OutOfMemoryError:
+                pass
+            finally:
+                del tmp
+                if not (h_done and c_done):
+                    torch.cuda.empty_cache()
 
+    if h_done and c_done:
+        return
     for rf, rq in zip(xf.split(batch_rows), xq.split(batch_rows)):
         rq_f = rq.to(device="cpu", dtype=torch.float32)
-        diff_f = rf.to(device="cpu", dtype=torch.float32) - rq_f
-        h_acc.addmm_(rq_f.T, rq_f)
-        c_acc.addmm_(diff_f.T, rq_f)
+        if not h_done:
+            h_acc.addmm_(rq_f.T, rq_f)
+        if not c_done:
+            diff_f = rf.to(device="cpu", dtype=torch.float32) - rq_f
+            c_acc.addmm_(diff_f.T, rq_f)
 
 
 def _alloc_hc(k: int, gpu: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
     free, _ = torch.cuda.mem_get_info(gpu)
     # Two [K, K] FP32 accumulators + generous headroom for co-resident workloads on 4GB VRAM.
-    use_gpu = (2 * k * k * 4 + (768 << 20)) <= free
-    dev = gpu if use_gpu else torch.device("cpu")
+    if (2 * k * k * 4 + (768 << 20)) <= free:
+        try:
+            return (
+                torch.zeros((k, k), dtype=torch.float32, device=gpu),
+                torch.zeros((k, k), dtype=torch.float32, device=gpu),
+            )
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
     return (
-        torch.zeros((k, k), dtype=torch.float32, device=dev),
-        torch.zeros((k, k), dtype=torch.float32, device=dev),
+        torch.zeros((k, k), dtype=torch.float32, device="cpu"),
+        torch.zeros((k, k), dtype=torch.float32, device="cpu"),
     )
 
 
@@ -240,13 +263,51 @@ def main():
 
     source = Path(args.source)
     dest = Path(args.out)
-    if args.max_blocks == 0 and source.resolve() == dest.resolve():
+    if args.max_blocks < 0:
+        raise ValueError(f"--max-blocks must be >= 0, got {args.max_blocks}")
+    if args.prompts < 1 or args.steps < 1 or args.width < 16 or args.height < 16:
+        raise ValueError("--prompts, --steps, --width, and --height must be positive")
+    if args.rot_in_max < 1:
+        raise ValueError(f"--rot-in-max must be >= 1, got {args.rot_in_max}")
+    if not (0.0 <= args.alpha <= 1.0):
+        raise ValueError(f"--alpha must be in [0, 1], got {args.alpha}")
+    if source.resolve() == dest.resolve():
         raise ValueError("Source and destination must differ")
+    protected_paths = {source.resolve(), dest.resolve()}
+    if args.calib_model:
+        protected_paths.add(Path(args.calib_model).resolve())
+    if args.save_samples and Path(args.save_samples).resolve() in protected_paths:
+        raise ValueError("--save-samples must not alias --source, --out, or --calib-model")
+
+    # Validate checkpoint architecture & layout BEFORE expensive calibration.
+    with safe_open(source, framework="pt", device="cpu") as ckpt_check:
+        check_keys = set(ckpt_check.keys())
+        arch = detect_architecture(check_keys)
+        if arch != "moss":
+            raise ValueError(f"Expected MOSS-Image checkpoint, detected {arch!r}")
+        num_blocks = count_blocks(check_keys, arch)
+        if num_blocks < 1 or "layers.0.proj.qkv.weight" not in check_keys or "layers.0.proj.o.weight" not in check_keys:
+            raise ValueError("Unsupported MOSS checkpoint layout (expected unprefixed layers.<i>.proj.{qkv,o}.weight)")
+        qkv0_shape = tuple(ckpt_check.get_slice("layers.0.proj.qkv.weight").get_shape())
+        o0_shape = tuple(ckpt_check.get_slice("layers.0.proj.o.weight").get_shape())
+        hidden_dim = o0_shape[1]
+        if qkv0_shape != (3 * hidden_dim, hidden_dim) or hidden_dim % 128 != 0:
+            raise ValueError(f"Unsupported MOSS QKV/O shapes: qkv={qkv0_shape}, o={o0_shape}")
+        heads = hidden_dim // 128
 
     t0 = time.perf_counter()
     if args.load_samples and os.path.isfile(args.load_samples):
         logging.info("Loading cached layers[0] samples from %s...", args.load_samples)
-        samples = torch.load(args.load_samples, map_location="cpu", weights_only=True)
+        loaded = torch.load(args.load_samples, map_location="cpu", weights_only=True)
+        if isinstance(loaded, dict) and "samples" in loaded:
+            meta_env = loaded.get("meta", {})
+            if meta_env.get("hidden_dim") not in (None, hidden_dim):
+                raise ValueError(f"Sample cache hidden_dim={meta_env.get('hidden_dim')} != model hidden_dim={hidden_dim}")
+            if meta_env.get("num_blocks") not in (None, num_blocks):
+                raise ValueError(f"Sample cache num_blocks={meta_env.get('num_blocks')} != model num_blocks={num_blocks}")
+            samples = loaded["samples"]
+        else:
+            samples = loaded
     else:
         calib_path = args.calib_model or str(source)
         logging.info("Capturing layers[0] entry samples from %s (%d prompts x %d steps @ %dx%d)...",
@@ -257,9 +318,28 @@ def main():
         )
         if args.save_samples:
             Path(args.save_samples).parent.mkdir(parents=True, exist_ok=True)
-            torch.save(samples, args.save_samples)
+            envelope = {
+                "meta": {
+                    "version": 1,
+                    "source_name": source.name,
+                    "hidden_dim": hidden_dim,
+                    "num_blocks": num_blocks,
+                },
+                "samples": samples,
+            }
+            torch.save(envelope, args.save_samples)
             logging.info("Saved captured samples to %s", args.save_samples)
-    total_tokens = sum(s["x_fp"].shape[0] * s["x_fp"].shape[1] for s in samples)
+    if not isinstance(samples, list) or not samples:
+        raise ValueError("GPTAQ requires non-empty calibration samples")
+    total_tokens = 0
+    for idx_s, s in enumerate(samples):
+        if not isinstance(s, dict) or "x_fp" not in s or "x_q" not in s:
+            raise ValueError(f"Invalid calibration sample at index {idx_s}")
+        if s["x_fp"].ndim != 3 or s["x_fp"].shape != s["x_q"].shape or s["x_fp"].shape[-1] != hidden_dim:
+            raise ValueError(f"Calibration sample {idx_s} shape {tuple(s['x_fp'].shape)} incompatible with hidden_dim={hidden_dim}")
+        total_tokens += s["x_fp"].shape[0] * s["x_fp"].shape[1]
+    if total_tokens <= 0:
+        raise ValueError("GPTAQ calibration samples contain zero tokens")
     logging.info("Captured %d forward samples (%d tokens) in %.1fs", len(samples), total_tokens, time.perf_counter() - t0)
 
     gpu = torch.device("cuda", torch.cuda.current_device())
@@ -268,16 +348,11 @@ def main():
 
     with safe_open(source, framework="pt", device="cpu") as ckpt:
         keys = set(ckpt.keys())
-        arch = detect_architecture(keys)
-        if arch != "moss":
-            raise ValueError(f"Expected MOSS-Image checkpoint, detected {arch!r}")
-        num_blocks = count_blocks(keys, arch)
         blocks_to_run = min(num_blocks, args.max_blocks) if args.max_blocks > 0 else num_blocks
         metadata = dict(ckpt.metadata() or {})
-        heads = 24
         logging.info(
-            "MOSS-Image GPTAQ: %d/%d blocks, preset=%s, alpha=%.2f, damp=%.3f, gptaq_damp=%.3f, max_rel_shift=%s",
-            blocks_to_run, num_blocks, args.preset, args.alpha, args.damp, args.gptaq_damp, max_rel,
+            "MOSS-Image GPTAQ: %d/%d blocks (dim=%d, heads=%d), preset=%s, alpha=%.2f, damp=%.3f, gptaq_damp=%.3f, max_rel_shift=%s",
+            blocks_to_run, num_blocks, hidden_dim, heads, args.preset, args.alpha, args.damp, args.gptaq_damp, max_rel,
         )
 
         def quantize_one(prefix: str, sub: str, w_cpu: torch.Tensor, h_mat: torch.Tensor, c_mat: torch.Tensor) -> FitqQuantizedMatrix:
@@ -285,10 +360,13 @@ def main():
             code = select_code(key, tuple(w_cpu.shape), arch, preset=args.preset, num_blocks=num_blocks)
             if code is None:
                 raise RuntimeError(f"Expected quantized code for {key}")
+            if float(h_mat.diagonal().sum().item()) <= 0.0:
+                raise ValueError(f"Zero activation energy in Hessian for {key}")
             k = w_cpu.shape[1]
             rot_in = min(k & -k, rot_cap)
+            # Keep W on CPU so asymmetric_target_shift & work buffers stay VRAM-safe for K=8192.
             qm = quantize_matrix(
-                w_cpu.to(device=gpu, dtype=torch.float32),
+                w_cpu.to(dtype=torch.float32),
                 code,
                 H=h_mat,
                 C=c_mat if args.alpha > 0.0 else None,
@@ -300,7 +378,14 @@ def main():
                 gptaq_damp=args.gptaq_damp,
                 gptaq_max_rel_shift=max_rel,
             )
-            return qm
+            return FitqQuantizedMatrix(
+                streams=qm.streams.to(gpu),
+                s_row=qm.s_row.to(gpu),
+                sign_in=None if qm.sign_in is None else qm.sign_in.to(gpu),
+                sign_out=None if qm.sign_out is None else qm.sign_out.to(gpu),
+                code=qm.code, unit=qm.unit, rot_in=qm.rot_in, rot_out=qm.rot_out,
+                sqnr_db=qm.sqnr_db, rel_err=qm.rel_err,
+            )
 
         def run_blocks(writer: _StreamWriter | None):
             consumed: set[str] = set()
@@ -378,7 +463,7 @@ def main():
                     y2_fp = _modulate(x_mid_fp, norm2_w, mod3, mod4)
                     y2_q = _modulate(x_mid_q, norm2_w, mod3, mod4)
                     _accum_hc(h_up, c_up, y2_fp, y2_q)
-                    del x_mid_fp, x_mid_q, y2_fp, y2_q
+                    del a_fp, a_q, x_mid_fp, x_mid_q, y2_fp, y2_q
                 attn_cache.clear()
                 del w_o_gpu
                 q_up = quantize_one(prefix, "ffn_up_gate", w_up, h_up, c_up)
