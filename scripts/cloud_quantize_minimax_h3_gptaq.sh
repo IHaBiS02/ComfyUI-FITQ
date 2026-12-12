@@ -24,7 +24,7 @@
 #   MAX_REL_SHIFT=0.35                      # Per-row L2 cap on ||delta_W||/||W||
 #   PROMPTS=4                               # Calibration prompts (1..4)
 #   STEPS=4                                 # Calibration denoising steps per prompt
-#   IMG_RES=768                             # H3-Image calibration width & height (768 fits 48GB w/o offload)
+#   IMG_RES=1536                            # H3-Image calibration resolution (~37k tokens for K=14336 ffn)
 #   VID_RES=512                             # H3-Video calibration width & height
 #   VID_FRAMES=22                           # H3-Video calibration frames (17k+5 grid)
 #   CLIP_FILE="text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
@@ -32,12 +32,14 @@
 #   UPLOAD_HF=1                             # 1 = auto-upload each checkpoint to HF (default ON)
 #   ASYNC_UPLOAD=1                          # 1 = overlap HF upload in background while GPU quantizes next preset
 #   RUN_EVAL=1                              # 1 = generate sample MP4(video+audio)/WebP + PSNR/WinSSIM vs BF16 & upload to HF
-#   EVAL_IMG_RES=1024                       # Sample image resolution for H3-Image eval
-#   EVAL_IMG_STEPS=12                       # Sample steps for H3-Image eval
+#   EVAL_IMG_RES=2048                       # Official MiniMax-H3-Image native resolution
+#   EVAL_IMG_STEPS=6                        # Official MiniMax-H3-Image PDD steps (6 steps, CFG 1.0)
+#   EVAL_IMG_CFG=1.0                        # Official MiniMax-H3-Image CFG
 #   EVAL_VID_W=768                          # Sample video width for H3-Video eval
 #   EVAL_VID_H=512                          # Sample video height for H3-Video eval
 #   EVAL_VID_FRAMES=73                      # Sample video frames (17k+5 grid at 24fps; 73 ~= 3.0s)
-#   EVAL_VID_STEPS=16                       # Sample steps for H3-Video eval
+#   EVAL_VID_STEPS=20                       # Sample steps for H3-Video base model eval
+#   EVAL_VID_CFG=4.0                        # Sample CFG for H3-Video base model eval
 #   HF_REPO_VIDEO=""                        # Default: "<hf_user>/MiniMax-H3-FITQ"
 #   HF_REPO_IMAGE=""                        # Default: "<hf_user>/MiniMax-H3-Image-FITQ"
 #   CLEANUP_SRC=0                           # 1 = delete 40GB BF16 source after each model finishes
@@ -56,7 +58,7 @@ GPTAQ_DAMP="${GPTAQ_DAMP:-0.05}"
 MAX_REL_SHIFT="${MAX_REL_SHIFT:-0.35}"
 PROMPTS="${PROMPTS:-4}"
 STEPS="${STEPS:-4}"
-IMG_RES="${IMG_RES:-768}"
+IMG_RES="${IMG_RES:-1536}"
 VID_RES="${VID_RES:-512}"
 VID_FRAMES="${VID_FRAMES:-22}"
 CLIP_REPO="${CLIP_REPO:-Comfy-Org/MiniMax-H3}"
@@ -65,12 +67,14 @@ WORK_DIR="${WORK_DIR:-/workspace/minimax_h3_gptaq}"
 UPLOAD_HF="${UPLOAD_HF:-1}"
 ASYNC_UPLOAD="${ASYNC_UPLOAD:-1}"
 RUN_EVAL="${RUN_EVAL:-1}"
-EVAL_IMG_RES="${EVAL_IMG_RES:-1024}"
-EVAL_IMG_STEPS="${EVAL_IMG_STEPS:-12}"
+EVAL_IMG_RES="${EVAL_IMG_RES:-2048}"
+EVAL_IMG_STEPS="${EVAL_IMG_STEPS:-6}"
+EVAL_IMG_CFG="${EVAL_IMG_CFG:-1.0}"
 EVAL_VID_W="${EVAL_VID_W:-768}"
 EVAL_VID_H="${EVAL_VID_H:-512}"
 EVAL_VID_FRAMES="${EVAL_VID_FRAMES:-73}"
-EVAL_VID_STEPS="${EVAL_VID_STEPS:-16}"
+EVAL_VID_STEPS="${EVAL_VID_STEPS:-20}"
+EVAL_VID_CFG="${EVAL_VID_CFG:-4.0}"
 HF_REPO_VIDEO="${HF_REPO_VIDEO:-}"
 HF_REPO_IMAGE="${HF_REPO_IMAGE:-}"
 CLEANUP_SRC="${CLEANUP_SRC:-0}"
@@ -261,9 +265,9 @@ run_sample_eval() {
     fi
     local extra=()
     if [[ "${kind}" == "image" ]]; then
-        extra+=(--vae "${IMG_VAE_LOCAL}" --width "${EVAL_IMG_RES}" --height "${EVAL_IMG_RES}" --steps "${EVAL_IMG_STEPS}")
+        extra+=(--vae "${IMG_VAE_LOCAL}" --width "${EVAL_IMG_RES}" --height "${EVAL_IMG_RES}" --steps "${EVAL_IMG_STEPS}" --cfg "${EVAL_IMG_CFG}")
     else
-        extra+=(--vae "${VID_VAE_LOCAL}" --audio-vae "${AUD_VAE_LOCAL}" --width "${EVAL_VID_W}" --height "${EVAL_VID_H}" --frames "${EVAL_VID_FRAMES}" --steps "${EVAL_VID_STEPS}")
+        extra+=(--vae "${VID_VAE_LOCAL}" --audio-vae "${AUD_VAE_LOCAL}" --width "${EVAL_VID_W}" --height "${EVAL_VID_H}" --frames "${EVAL_VID_FRAMES}" --steps "${EVAL_VID_STEPS}" --cfg "${EVAL_VID_CFG}")
     fi
     if [[ "${is_ref}" == "1" ]]; then
         extra+=(--save-ref-frames)

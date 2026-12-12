@@ -139,9 +139,12 @@ def _apply_split_half_rope(x: torch.Tensor, rope_freqs: torch.Tensor) -> torch.T
 
 def _adaln_mod(t_emb: torch.Tensor, w: torch.Tensor, b: torch.Tensor | None,
                *, apply_silu: bool, hidden: int) -> tuple[torch.Tensor, ...]:
-    x = F.silu(t_emb) if apply_silu else t_emb
-    x = x.to(dtype=w.dtype)
-    y = F.linear(x, w, b)
+    # Run AdaLN modulation in FP32 to match ComfyUI curve-form precision and handle
+    # checkpoints where adaln_proj weight/bias mix FP16/BF16/FP32 dtypes.
+    x = t_emb.float()
+    if apply_silu:
+        x = F.silu(x)
+    y = F.linear(x, w.float(), None if b is None else b.float())
     y = y.view(y.shape[0] * 3, 6 * hidden)
     return y.chunk(6, dim=-1)
 

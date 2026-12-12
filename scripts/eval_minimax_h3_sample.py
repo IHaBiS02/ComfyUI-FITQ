@@ -158,7 +158,7 @@ def main() -> None:
     ap.add_argument("--height", type=int, default=0)
     ap.add_argument("--frames", type=int, default=73, help="Video frames (17k+5 grid at 24fps; 73 ~= 3s)")
     ap.add_argument("--steps", type=int, default=0)
-    ap.add_argument("--cfg", type=float, default=1.0)
+    ap.add_argument("--cfg", type=float, default=0.0, help="CFG scale (0 = arch default: 1.0 image, 4.0 video)")
     ap.add_argument("--seed", type=int, default=20261212)
     args = ap.parse_args()
 
@@ -171,9 +171,10 @@ def main() -> None:
     import comfy.utils
 
     prompt = args.prompt or (DEFAULT_VIDEO_PROMPT if args.kind == "video" else DEFAULT_IMAGE_PROMPT)
-    width = args.width or (768 if args.kind == "video" else 1024)
-    height = args.height or (512 if args.kind == "video" else 1024)
-    steps = args.steps or (16 if args.kind == "video" else 12)
+    width = args.width or (768 if args.kind == "video" else 2048)
+    height = args.height or (512 if args.kind == "video" else 2048)
+    steps = args.steps or (20 if args.kind == "video" else 6)
+    cfg = args.cfg if args.cfg > 0 else (4.0 if args.kind == "video" else 1.0)
 
     # 1. Encode or load cached conditioning
     if args.cond_cache is not None and args.cond_cache.is_file():
@@ -210,7 +211,7 @@ def main() -> None:
     ts0 = time.perf_counter()
     with torch.inference_mode():
         samples = comfy.sample.sample(
-            model, noise, steps, args.cfg, "euler", "simple",
+            model, noise, steps, cfg, "euler", "simple",
             positive, negative, latent_img,
             denoise=1.0, disable_noise=False, disable_pbar=True, seed=args.seed,
         )
