@@ -1,4 +1,4 @@
-# comfyui-fitq
+# ComfyUI-FITQ
 
 [English](README.md) | 한국어
 
@@ -42,10 +42,10 @@ Diffusion Transformer(DiT) 모델을 위한 **FITQ 1.0**(Fewest-Instruction Trel
 
 ## 설치 방법
 
-이 저장소를 `ComfyUI/custom_nodes/comfyui-fitq`에 클론하거나 심볼릭 링크로 연결합니다:
+이 저장소를 `ComfyUI/custom_nodes/ComfyUI-FITQ`에 클론하거나 심볼릭 링크로 연결합니다:
 
 ```bash
-ln -s /path/to/comfyui-fitq /path/to/ComfyUI/custom_nodes/comfyui-fitq
+git clone https://github.com/IHaBiS02/ComfyUI-FITQ.git ComfyUI/custom_nodes/ComfyUI-FITQ
 ```
 
 ComfyUI를 재시작하면 별도 전용 노드 없이 기존 표준 **Load Diffusion Model (`UNETLoader`)** 노드로 FITQ `.safetensors` 모델을 바로 불러올 수 있습니다.
@@ -108,4 +108,4 @@ python -m unittest discover -s tests -v
 
 ## 라이선스
 
-Apache-2.0. FITQ 1.0 포맷 사양(CC BY 4.0) 및 참조 구현(Apache-2.0) 출처 표기는 [NOTICE](NOTICE)를 참고하세요.
+Apache-2.0 ([LICENSE](LICENSE)). FITQ 1.0 포맷 사양(CC BY 4.0) 및 참조 구현(Apache-2.0) 출처 표기는 [NOTICE](NOTICE)를 참고하세요.

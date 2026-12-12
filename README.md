@@ -1,4 +1,4 @@
-# comfyui-fitq
+# ComfyUI-FITQ
 
 English | [한국어](README-ko.md)
 
@@ -44,10 +44,10 @@ Standalone ComfyUI custom node, SM80/SM86+ CUDA inference kernels, GPU tail-biti
 
 ## Installation
 
-Symlink or clone this repository into `ComfyUI/custom_nodes/comfyui-fitq`:
+Symlink or clone this repository into `ComfyUI/custom_nodes/ComfyUI-FITQ`:
 
 ```bash
-ln -s /path/to/comfyui-fitq /path/to/ComfyUI/custom_nodes/comfyui-fitq
+git clone https://github.com/IHaBiS02/ComfyUI-FITQ.git ComfyUI/custom_nodes/ComfyUI-FITQ
 ```
 
 Restart ComfyUI — FITQ checkpoints load directly through the standard **Load Diffusion Model** node.
@@ -104,4 +104,4 @@ python -m unittest discover -s tests -v
 
 ## License
 
-Apache-2.0. See [NOTICE](NOTICE) for FITQ 1.0 format specification attribution.
+Apache-2.0 ([LICENSE](LICENSE)). See [NOTICE](NOTICE) for FITQ 1.0 format specification (CC BY 4.0) and reference implementation (Apache-2.0) attribution.
