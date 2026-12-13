@@ -11,9 +11,12 @@ Apache-2.0 / CC-BY-4.0:
   Adaptations: Codec constants, ring/tile layout rules, and section 6.8
   conformance vectors adapted for ComfyUI / PyTorch.
 
-- FITQ Reference Decoder & Kernel Implementation:
+- FITQ Reference Decoder, Converter & Kernel Implementation:
   Copyright (c) 2026 Morrowmake.
   License: Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0)
   Source: https://github.com/Morrowmake/fitq
   Adaptations: Standalone ComfyUI custom node, NVRTC SM80/SM86+ CUDA kernels,
-  GPU tail-biting trellis encoder, Block LDLQ DiT quantizer, and SnapRef bridge.
+  GPU tail-biting trellis encoders (including high-beam histogram Top-K & Pass-1
+  ancestor forward-propagation), Triton lower-triangle SYRK (syrk.py), batched
+  reverse Cholesky, one- and two-sided wavefront Block LDLQ, 2-point sensitivity
+  bit-budget allocator, and SnapRef bridge.

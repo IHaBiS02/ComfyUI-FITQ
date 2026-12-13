@@ -19,6 +19,7 @@ def prepare_hessian(H, damp=0.01, *, device=None):
     h = H.to(device=device, dtype=torch.float64, copy=True)
     if not torch.isfinite(h).all():
         raise ValueError("H must be finite")
+    h = (h + h.T).mul_(0.5)
     diagonal = h.diagonal()
     dead = diagonal <= 0
     live = ~dead
@@ -349,11 +350,151 @@ def asymmetric_target_shift(W, H, C, *, damp=0.01, alpha=1.0, max_rel_shift=None
     return out
 
 
+def _diag_block_inv(U: torch.Tensor, b: int = 16) -> torch.Tensor:
+    """Batched inverses of the b x b upper-triangular diagonal blocks of U -> [n//b, b, b]."""
+    n = U.shape[0]
+    if n % b != 0:
+        raise ValueError(f"Matrix dimension {n} must be a multiple of block size {b}")
+    nb = n // b
+    Ub = U.view(nb, b, nb, b).diagonal(dim1=0, dim2=2).permute(2, 0, 1).contiguous()
+    eye = torch.eye(b, device=U.device, dtype=U.dtype).expand_as(Ub).contiguous()
+    return torch.linalg.solve_triangular(Ub, eye, upper=True)
+
+
+def prepare_hout(H_out: torch.Tensor, damp_out: float = 0.01, *, device=None) -> tuple[torch.Tensor, torch.Tensor]:
+    """Prepare dense output Hessian H_out (symmetrize, decouple dead rows, normalize live diag to 1, add damp_out*I)."""
+    if H_out.ndim != 2 or H_out.shape[0] != H_out.shape[1] or H_out.shape[0] == 0:
+        raise ValueError("H_out must be a nonempty square matrix")
+    if not math.isfinite(damp_out) or damp_out < 0:
+        raise ValueError("damp_out must be finite and nonnegative")
+    ho = H_out.to(device=device, dtype=torch.float64, copy=True)
+    if not torch.isfinite(ho).all():
+        raise ValueError("H_out must be finite")
+    ho = (ho + ho.T).mul_(0.5)
+    diag = ho.diagonal()
+    dead = diag <= 0
+    live = ~dead
+    if bool(dead.any()):
+        ho.masked_fill_(dead[:, None], 0.0)
+        ho.masked_fill_(dead[None, :], 0.0)
+    if bool(live.any()):
+        mean_live = diag[live].mean()
+        if float(mean_live.item()) > 0.0:
+            ho.div_(mean_live)
+    if bool(dead.any()):
+        ho.diagonal().masked_fill_(dead, 1.0)
+    ho.diagonal().add_(float(damp_out))
+    return ho, dead
+
+
+@torch.no_grad()
+def reverse_cholesky_batch(
+    Hs,
+    damp: float = 0.01,
+    *,
+    device=None,
+    rot_in: int = 1,
+    sign_ins=None,
+    cholesky_dtype: str = "auto",
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Memory-chunked batched reverse Cholesky across same-shape Hessians (adapted from Morrowmake/fitq).
+
+    Falls back per-item cleanly on OOM or non-PD matrices so individual error reporting and
+    FP64 recovery are preserved.
+    """
+    Hs = list(Hs)
+    B = len(Hs)
+    if B == 0:
+        return []
+    if sign_ins is None:
+        sign_ins = [None] * B
+    if len(sign_ins) != B:
+        raise ValueError(f"sign_ins length ({len(sign_ins)}) must match Hs length ({B})")
+    k = int(Hs[0].shape[0])
+    if any(h.ndim != 2 or tuple(h.shape) != (k, k) for h in Hs):
+        raise ValueError("All Hessians in reverse_cholesky_batch must have identical square shape")
+    dev = torch.device(device if device is not None else Hs[0].device)
+    if B == 1 or dev.type != "cuda" or rot_in != 1:
+        return [
+            reverse_cholesky(h, damp, device=dev, rot_in=rot_in, sign_in=s, cholesky_dtype=cholesky_dtype)
+            for h, s in zip(Hs, sign_ins)
+        ]
+
+    use_fp32 = (
+        cholesky_dtype == "fp32"
+        or (cholesky_dtype == "auto" and not _is_fast_fp64_gpu(dev) and float(damp) >= 1e-3)
+    )
+    solve_dtype = torch.float32 if use_fp32 else torch.float64
+    elem_b = 4 if solve_dtype == torch.float32 else 8
+    free, _ = torch.cuda.mem_get_info(dev)
+    per_mat_bytes = max(1, k * k * elem_b * 5)
+    chunk_b = max(1, min(B, (max(0, free - (256 << 20))) // per_mat_bytes))
+
+    results: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for s0 in range(0, B, chunk_b):
+        s1 = min(B, s0 + chunk_b)
+        sub = Hs[s0:s1]
+        sub_s = sign_ins[s0:s1]
+        if len(sub) == 1:
+            results.append(
+                reverse_cholesky(sub[0], damp, device=dev, rot_in=1, sign_in=sub_s[0], cholesky_dtype=cholesky_dtype)
+            )
+            continue
+        try:
+            ctx = _no_tf32_ctx() if solve_dtype == torch.float32 else None
+            if ctx is not None:
+                ctx.__enter__()
+            try:
+                hc = torch.empty((len(sub), k, k), dtype=torch.float64, device=dev)
+                for i, h in enumerate(sub):
+                    hc[i].copy_(h)
+                if not torch.isfinite(hc).all():
+                    raise ValueError("Batch Hessian contains non-finite values")
+                hc = (hc + hc.transpose(-1, -2)).mul_(0.5)
+                diag = hc.diagonal(dim1=-2, dim2=-1)
+                dead = diag <= 0
+                live = ~dead
+                if bool(dead.any()):
+                    hc.masked_fill_(dead.unsqueeze(1) | dead.unsqueeze(2), 0.0)
+                mean_live = torch.where(live, diag, 0.0).sum(dim=1) / live.sum(dim=1).clamp_min(1)
+                diag.add_((float(damp) * mean_live).unsqueeze(1))
+                if bool(dead.any()):
+                    diag.masked_fill_(dead, 1.0)
+                h_work = hc.to(dtype=solve_dtype) if solve_dtype != torch.float64 else hc
+                del hc
+                h_flip = h_work.flip(-2, -1)
+                del h_work
+                chol, info = torch.linalg.cholesky_ex(h_flip, check_errors=False)
+                if bool((info != 0).any()):
+                    raise torch.linalg.LinAlgError("Batched Cholesky failed on one or more matrices")
+                del h_flip
+                eye = torch.eye(k, dtype=solve_dtype, device=dev).expand_as(chol)
+                inv = torch.linalg.solve_triangular(chol, eye, upper=False)
+                del chol, eye
+                out = inv.flip(-2, -1)
+                del inv
+                if not torch.isfinite(out).all():
+                    raise torch.linalg.LinAlgError("Batched reverse_cholesky produced non-finite values")
+                for i in range(len(sub)):
+                    results.append((out[i].contiguous(), dead[i].contiguous()))
+                del out, dead
+            finally:
+                if ctx is not None:
+                    ctx.__exit__(None, None, None)
+        except (torch.cuda.OutOfMemoryError, torch.linalg.LinAlgError, ValueError):
+            torch.cuda.empty_cache()
+            for h, s in zip(sub, sub_s):
+                results.append(
+                    reverse_cholesky(h, damp, device=dev, rot_in=1, sign_in=s, cholesky_dtype=cholesky_dtype)
+                )
+    return results
+
+
 def block_ldlq(work, U, encode_block, *, panel_size=128, row_batch=1024):
     """Quantize 16 columns at a time, updating distant columns once per panel.
 
-    The callback stores the encoded block and returns its reconstructed weights.
-    The working matrix is modified in place.
+    Precomputes batched 16x16 diagonal block inverses per panel to eliminate sequential
+    triangular solves inside the inner loop. The working matrix is modified in place.
     """
     if panel_size < 16 or panel_size % 16 or row_batch < 1:
         raise ValueError("panel_size must be a positive multiple of 16 and row_batch must be positive")
@@ -361,15 +502,14 @@ def block_ldlq(work, U, encode_block, *, panel_size=128, row_batch=1024):
     for first in range(0, k, panel_size):
         end = min(first + panel_size, k)
         coefficients = U[first:end, first:end].to(work, copy=True)
+        diag_inv = _diag_block_inv(coefficients, 16)
         errors = work.new_empty((n, end - first))
-        for col in range(first, end, 16):
+        for b_idx, col in enumerate(range(first, end, 16)):
             j = col - first
             block = work[:, col:col + 16]
             residual = block - encode_block(col, block)
-            # For row-vector weights, E U_bb = W_b - Q_b.
-            error = torch.linalg.solve_triangular(
-                coefficients[j:j + 16, j:j + 16], residual, upper=True, left=False
-            )
+            # For row-vector weights, E U_bb = W_b - Q_b  =>  E = (W_b - Q_b) U_bb^-1.
+            error = residual @ diag_inv[b_idx]
             errors[:, j:j + 16] = error
             if col + 16 < end:
                 work[:, col + 16:end].addmm_(error, coefficients[j:j + 16, j + 16:], alpha=-1)
@@ -387,3 +527,53 @@ def block_ldlq(work, U, encode_block, *, panel_size=128, row_batch=1024):
                 for row in range(0, n, row_batch):
                     rows = slice(row, row + row_batch)
                     work[rows, dest:stop].addmm_(errors[rows], cross, alpha=-1)
+
+
+def two_sided_block_ldlq(work, U_in, U_out, encode_tile_batch, *, block_size=16):
+    """Wavefront two-sided Block LDLQ minimizing tr(H_out Delta H_in Delta^T).
+
+    Given upper-triangular reverse Cholesky factors U_in (H_in^-1 = U_in^T U_in) and
+    U_out (H_out^-1 = U_out^T U_out), processes tiles (r, c) in anti-diagonal wavefronts
+    w = r + c so all independent tiles on a wavefront are encoded in a single batched call.
+
+    ``encode_tile_batch(coords, tiles_bhw)`` receives ``coords = list[(r, c)]`` and
+    ``tiles_bhw`` of shape ``[B, block_size, block_size]``, stores encoded streams for
+    each tile ``(r, c)``, and returns reconstructed FP32 tiles ``[B, block_size, block_size]``.
+    """
+    b = int(block_size)
+    n, k = work.shape
+    if n % b != 0 or k % b != 0:
+        raise ValueError(f"work shape {(n, k)} must be divisible by block_size={b}")
+    nr, nc = n // b, k // b
+    ui = U_in.to(work)
+    uo = U_out.to(work)
+    ui_binv = _diag_block_inv(ui, b)                        # [nc, b, b]
+    uo_binv_t = _diag_block_inv(uo, b).transpose(-1, -2).contiguous()  # [nr, b, b] = U_o[r,r]^{-T}
+
+    for wave in range(nr + nc - 1):
+        r_start = max(0, wave - (nc - 1))
+        r_end = min(nr - 1, wave)
+        coords = [(r, wave - r) for r in range(r_start, r_end + 1)]
+        tiles = torch.stack(
+            [work[r * b:(r + 1) * b, c * b:(c + 1) * b] for r, c in coords], dim=0
+        )
+        q_tiles = encode_tile_batch(coords, tiles)
+        res = tiles - q_tiles.to(tiles)  # [B, b, b]
+
+        r_idx = torch.tensor([r for r, _ in coords], device=work.device, dtype=torch.long)
+        c_idx = torch.tensor([c for _, c in coords], device=work.device, dtype=torch.long)
+        # E_rc = U_o[r,r]^{-T} @ (X_rc - Q_rc) @ U_i[c,c]^{-1}
+        e_batch = torch.bmm(torch.bmm(uo_binv_t.index_select(0, r_idx), res), ui_binv.index_select(0, c_idx))
+
+        for i, (r, c) in enumerate(coords):
+            e_rc = e_batch[i]
+            r0, r1 = r * b, (r + 1) * b
+            c0, c1 = c * b, (c + 1) * b
+            # G = E_rc @ U_i[c, c:]  -> shape [b, k - c0]
+            g_tail = e_rc @ ui[c0:c1, c0:]
+            if c1 < k:
+                # Same row block r, later column blocks c' > c
+                work[r0:r1, c1:].addmm_(uo[r0:r1, r0:r1].T, g_tail[:, b:], alpha=-1.0)
+            if r1 < n:
+                # Strictly later row blocks r' > r, column blocks c' >= c
+                work[r1:, c0:].addmm_(uo[r0:r1, r1:].T, g_tail, alpha=-1.0)

@@ -9,7 +9,7 @@ Diffusion Transformer(DiT) 모델을 위한 **FITQ 1.0**(Fewest-Instruction Trel
 - **표준 FITQ 1.0 코덱 (`t2`, `t2p5`, `t3`, `t3p5`, `t4`, `t5`, `t6`)**: 공식 FITQ 1.0 §6.8 테스트 벡터 19종 100% 일치.
 - **`nvcc` 없는 Linux · Windows 네이티브 SM80/SM86+ CUDA 런타임**: PyTorch 내장 `libnvrtc`로 `.cu` 커널을 직접 CUBIN으로 컴파일하고 순수 Python `ctypes` CUDA Driver API로 실행합니다(**Windows에서 Visual Studio·`g++`·`nvcc` 불필요**, Linux에서는 `ptxas`/C++ 확장 경로도 지원, 그 외 플랫폼은 PyTorch eager 폴백). **Zero-Centre SWAR INT8 디코드(`t3p5`/`t4`) + `comfy_kitchen` CUTLASS INT8 직결(`cutlass_int8_dequant` / `cutlass_int8_dequant_residual` / `cutlass_int8_dequant_rank1(_residual)`)**, 벡터화 `uint4` BF16 residual 에필로그(`v8`), 그리고 3-stage `cp.async` `128×256` 1×8-워프 `fitq_gemm_sm86_*_wide` 폴백(`214–215` 레지스터, 0바이트 스필, `M=256`에서 하이브리드 대비 `2.38×`, MOSS FFNdn `t5`/`t6`에서 `1.30–1.38×` 빠르며 `W_s8` 버퍼 0바이트)으로 RTX 3050 4GB 노트북 GPU에서 **32~40.7 TOPS**를 달성하고, **MOSS-Image(`75.84s` vs `76.00s`), Krea2 Turbo(`56.56s` vs `64.89s`, `-12.8%`), MOSS SnapRef(`103.31s` vs `106.17s`)에서 INT8-ConvRot과 동등하거나 더 빠른 속도로 파일 크기를 40~51% 절감**했습니다.
 - **ComfyUI 네이티브 `W3A8 / W4A8 / W5A8 / W6A8 + ConvRot-LDLQ` 양자화기 (`scripts/quantize_w4a8_ldlq.py`)**: 순정 ComfyUI의 `AsymW4A8Int8Layout` 포맷(추론 시 커스텀 노드 불필요!)을 100% 그대로 유지하면서 Regular-Hadamard ConvRot 기저 패널-블록 LDLQ 및 선택적 GPTAQ 시프트를 적용해, 속도 손실 0%로 RTN 대비 화질을 대폭 끌어올립니다(**MOSS-Image W4A8 `+4.49 dB` / MAE `-50.2%`**, **Krea2 Turbo W4A8 `+1.40 dB` / MAE `-25.4%`**).
-- **GPU Tail-Biting Trellis 인코더 + Block LDLQ (`d=16`)**: 2-패스 QTIP Alg. 4 비터비 인코더(RTX 3050 기준 최대 25k tiles/s) + 저RAM 스트리밍 헤시안 수집(`HessianDir`, RAM 3 GiB 미만) + FP64 역방향 Cholesky Block LDLQ.
+- **고빔 GPU Tail-Biting Trellis 인코더 (`beam 1..2048`) + 단/양방향 Wavefront Block LDLQ (`d=16`)**: 워프 비토닉 인코더(`beam <= 128`, 최대 25k tiles/s) + 256-bin 히스토그램 Top-K Fused 2-Pass NVRTC 인코더(`beam 256..2048`, Pass-1 `anc[K]` 조기 종료로 파일 크기·추론 속도 변화 없이 `t3p5..t6` SQNR `+1.1~6.9 dB` 향상) + Triton 하삼각 SYRK(`~0.5×` FLOPs 헤시안 수집) + 배치 FP64 Cholesky + 양방향 Wavefront LDLQ(`H_in`+`H_out`) + DiT 2-Point FP32 민감도 자동 비트 배정(`--auto-budget --target-bpw`).
 - **무수정 ComfyUI · SnapRef · LoRA 통합**: 커스텀 노드 로드 시 `FITQLayout`과 `QUANT_ALGOS["fitq"]`를 동적 등록하고, **SnapRef Anima / SnapRef Moss**의 PyTorch forward hook을 보존하며, `linear_input_act`에서 `gelu_tanh`/`situ`/`swiglu`/residual 퓨전 및 일반 LoRA(임시 float 패치 / 저VRAM 패치) 폴백을 지원합니다.
 - **클라우드 / Vast.ai 33B DiT 양자화기**: **MiniMax-H3** 및 **MiniMax-H3-Image**용 샤딩 safetensors 스트리밍 양자화 스크립트 포함([docs/VASTAI_MINIMAX_H3.md](docs/VASTAI_MINIMAX_H3.md)).
 
@@ -71,6 +71,12 @@ ComfyUI를 재시작하면 별도 전용 노드 없이 기존 표준 **Load Diff
 python scripts/quantize_model.py \
     ../ComfyUI/models/diffusion_models/anima-aesthetic-v1.1.safetensors \
     models_out/anima-fitq-balanced-ldlq.safetensors
+
+# 2-Point 민감도 자동 비트 배정 + 고빔(256..2048) NVRTC 인코더
+python scripts/quantize_model.py \
+    ../ComfyUI/models/diffusion_models/moss_image_sft_bf16.safetensors \
+    models_out/moss-fitq-auto4p0-b512.safetensors \
+    --auto-budget --target-bpw 4.0 --beam 512
 
 # 대형 모델(Krea2 등)용 compact 프리셋
 python scripts/quantize_model.py \

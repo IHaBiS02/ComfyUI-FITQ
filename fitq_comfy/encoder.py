@@ -10,7 +10,13 @@ import torch
 
 from . import cuda_rt
 from .hadamard import rotate_weight
-from .quantizer.ldlq import asymmetric_target_shift, block_ldlq, reverse_cholesky
+from .quantizer.ldlq import (
+    asymmetric_target_shift,
+    block_ldlq,
+    prepare_hout,
+    reverse_cholesky,
+    two_sided_block_ldlq,
+)
 from .spec import _spec, pack_sign_bits, unpack_sign_bits
 
 
@@ -39,8 +45,8 @@ def _settings(code, unit, beam):
     if beam is None:
         beam = 128 if spec.name == "t6" else 64
     beam = operator.index(beam)
-    if not 1 <= beam <= 128:
-        raise ValueError("beam must be between 1 and 128")
+    if not 1 <= beam <= 2048:
+        raise ValueError("beam must be between 1 and 2048")
     return spec, unit, beam
 
 
@@ -48,7 +54,9 @@ def _settings(code, unit, beam):
 def encode_tiles(code, tiles_f32, unit=None, beam=None):
     """Encode contiguous CUDA fp32 targets [B,256], returning streams and winning q.
 
-    The default beam is 64, with 128 for t6.
+    Supports beam widths 1..2048: widths <= 128 use the warp-bitonic SMEM kernel
+    (`fitq_encoder.cu`), while widths 129..2048 dispatch to the 256-bin histogram Top-K
+    fused 2-pass kernel (`fitq_encoder_hibeam.cu`) with bounded 64 MiB backtrace scratch.
     """
     spec, unit, beam = _settings(code, unit, beam)
     if tiles_f32.ndim != 2 or tiles_f32.shape[1] != 256:
@@ -57,15 +65,38 @@ def encode_tiles(code, tiles_f32, unit=None, beam=None):
     streams = torch.empty((len(tiles_f32), spec.W), device=tiles_f32.device, dtype=torch.int32)
     q = torch.empty(tiles_f32.shape, device=tiles_f32.device, dtype=torch.uint8)
     if len(tiles_f32):
-        capacity = 32 if beam <= 32 else 64 if beam <= 64 else 128
         # A contiguous view can have a nonzero, unaligned storage offset.
         if tiles_f32.data_ptr() % 16:
             tiles_f32 = tiles_f32.clone()
-        cuda_rt.launch_kernel(
-            f"fitq_encode_{spec.name}_{capacity}", tiles_f32.device, (len(tiles_f32), 1, 1),
-            (256, 1, 1), (tiles_f32, streams, q, struct.pack("=f", unit), struct.pack("=i", beam)),
-            source_name="fitq_encoder.cu",
-        )
+        if beam <= 128:
+            capacity = 32 if beam <= 32 else 64 if beam <= 64 else 128
+            cuda_rt.launch_kernel(
+                f"fitq_encode_{spec.name}_{capacity}", tiles_f32.device, (len(tiles_f32), 1, 1),
+                (256, 1, 1), (tiles_f32, streams, q, struct.pack("=f", unit), struct.pack("=i", beam)),
+                source_name="fitq_encoder.cu",
+            )
+        else:
+            capacity = 256 if beam <= 256 else 512 if beam <= 512 else 1024 if beam <= 1024 else 2048
+            shared_bytes = 40 * capacity + 4096
+            max_chunk = max(1, (64 << 20) // (64 * capacity * 4))
+            bt_pool = torch.empty((min(len(tiles_f32), max_chunk), 64, capacity),
+                                  device=tiles_f32.device, dtype=torch.int32)
+            for start in range(0, len(tiles_f32), max_chunk):
+                stop = min(start + max_chunk, len(tiles_f32))
+                t_chunk = tiles_f32[start:stop]
+                if t_chunk.data_ptr() % 16:
+                    t_chunk = t_chunk.clone()
+                s_chunk = streams[start:stop]
+                q_chunk = q[start:stop]
+                cuda_rt.launch_kernel(
+                    f"fitq_encode_hibeam_{spec.name}_{capacity}",
+                    tiles_f32.device,
+                    (stop - start, 1, 1),
+                    (256, 1, 1),
+                    (t_chunk, s_chunk, q_chunk, bt_pool, struct.pack("=f", unit), struct.pack("=i", beam)),
+                    shared_bytes=shared_bytes,
+                    source_name="fitq_encoder_hibeam.cu",
+                )
     return streams, q
 
 
@@ -92,8 +123,8 @@ def _tiles(matrix):
 
 
 @torch.no_grad()
-def quantize_matrix(W, code, *, H=None, C=None, rot_in=None, rot_out=1, sign_in=None, sign_out=None,
-                    unit=None, beam=None, damp=0.01, gptaq_alpha=1.0, gptaq_damp=None,
+def quantize_matrix(W, code, *, H=None, H_out=None, C=None, rot_in=None, rot_out=1, sign_in=None, sign_out=None,
+                    unit=None, beam=None, damp=0.01, damp_out=0.01, gptaq_alpha=1.0, gptaq_damp=None,
                     gptaq_max_rel_shift=None, seed=0, compute_device=None, output_device=None,
                     cholesky_dtype="auto"):
     """Quantize [N,K] weights, returning streams and packed signs on W.device.
@@ -116,6 +147,11 @@ def quantize_matrix(W, code, *, H=None, C=None, rot_in=None, rot_out=1, sign_in=
         raise ValueError("W must be on CPU or CUDA")
     if H is not None and H.shape != (k, k):
         raise ValueError("H must have shape [K,K]")
+    if H_out is not None:
+        if H is None:
+            raise ValueError("H_out (two-sided LDLQ) requires input Hessian H")
+        if H_out.shape != (n, n):
+            raise ValueError("H_out must have shape [N,N]")
     if C is not None:
         if H is None:
             raise ValueError("C (asymmetric cross-error) requires H")
@@ -163,7 +199,7 @@ def quantize_matrix(W, code, *, H=None, C=None, rot_in=None, rot_out=1, sign_in=
                 max_rel_shift=gptaq_max_rel_shift,
                 device=gpu,
             )
-    U = dead_gpu = None
+    U = U_out = dead_gpu = None
     work = None
     if H is not None:
         U, dead = reverse_cholesky(
@@ -173,6 +209,13 @@ def quantize_matrix(W, code, *, H=None, C=None, rot_in=None, rot_out=1, sign_in=
             raise ValueError("Hessian has zero activation energy across all channels (empty or invalid calibration)")
         dead_gpu = dead.to(gpu)
         del dead
+        if H_out is not None:
+            ho_prep, _ = prepare_hout(H_out, damp_out, device=gpu)
+            # Apply the exact same output Hadamard rotation to H_out if rot_out > 1
+            U_out, _ = reverse_cholesky(
+                ho_prep, damp=0.0, device=gpu, rot_in=rot_out, sign_in=sign_out, cholesky_dtype=cholesky_dtype,
+            )
+            del ho_prep
 
     packed_bytes = (n // 16) * (k // 16) * spec.W * 4
     free, _ = torch.cuda.mem_get_info(gpu)
@@ -245,19 +288,38 @@ def quantize_matrix(W, code, *, H=None, C=None, rot_in=None, rot_out=1, sign_in=
 
     s_row_f32_gpu = s_row_gpu.float()[:, None]
     if H is not None:
-        ldlq_rows = min(n, 4096 * 16)
-        def encode_block(col, block):
-            if n <= ldlq_rows:
-                return encode_region(block, 0, n, col, col + 16, reconstruct=True)
-            q = torch.empty_like(block)
-            for start in range(0, n, ldlq_rows):
-                stop = min(start + ldlq_rows, n)
-                q[start:stop] = encode_region(block[start:stop], start, stop, col, col + 16,
-                                               reconstruct=True)
-            return q
+        if U_out is not None:
+            def encode_wavefront(coords, tiles_bhw):
+                # Scale each [16, 16] tile by its corresponding output-row scales s_row[r*16:(r+1)*16]
+                r_starts = [r * 16 for r, _ in coords]
+                scales_b = torch.stack(
+                    [s_row_f32_gpu[r0:r0 + 16] for r0 in r_starts], dim=0
+                )  # [B, 16, 1]
+                t_gpu = tiles_bhw if tiles_bhw.is_cuda else tiles_bhw.to(gpu)
+                norm_tiles = (t_gpu / scales_b).reshape(len(coords), 256).contiguous()
+                streams_b, q_b = encode_tiles(spec, norm_tiles, unit, beam)
+                s_store = streams_b if packed.device == streams_b.device else streams_b.to(packed.device)
+                for idx, (r, c) in enumerate(coords):
+                    packed[r, c] = s_store[idx]
+                rec = (q_b.reshape(len(coords), 16, 16).float() - spec.centre) * unit * scales_b
+                return rec if tiles_bhw.device == rec.device else rec.to(tiles_bhw.device)
 
-        block_ldlq(work, U, encode_block)
-        del work, U
+            two_sided_block_ldlq(work, U, U_out, encode_wavefront, block_size=16)
+            del work, U, U_out
+        else:
+            ldlq_rows = min(n, 4096 * 16)
+            def encode_block(col, block):
+                if n <= ldlq_rows:
+                    return encode_region(block, 0, n, col, col + 16, reconstruct=True)
+                q = torch.empty_like(block)
+                for start in range(0, n, ldlq_rows):
+                    stop = min(start + ldlq_rows, n)
+                    q[start:stop] = encode_region(block[start:stop], start, stop, col, col + 16,
+                                                   reconstruct=True)
+                return q
+
+            block_ldlq(work, U, encode_block)
+            del work, U
 
     sig_gpu = torch.zeros((), device=gpu, dtype=torch.float64)
     err_gpu = torch.zeros((), device=gpu, dtype=torch.float64)

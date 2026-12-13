@@ -77,7 +77,13 @@ def main() -> None:
     sel = ap.add_mutually_exclusive_group()
     sel.add_argument("--preset", choices=PRESETS, default="balanced", help="FITQ quality preset (default: balanced)")
     sel.add_argument("--code", choices=sorted(CODE_SPECS), help="Override all FITQ layers with a single code")
-    ap.add_argument("--beam", type=int, default=32, help="FITQ Viterbi beam width (default: 32)")
+    sel.add_argument("--auto-budget", action="store_true",
+                     help="Allocate per-layer FITQ codes via 2-point sensitivity to hit --target-bpw")
+    ap.add_argument("--target-bpw", type=float, default=4.0,
+                    help="Target average FITQ bpw when --auto-budget is set (default: 4.0)")
+    ap.add_argument("--beam", type=int, default=32, help="FITQ Viterbi beam width 1..2048 (default: 32; 256..1024 for higher quality)")
+    ap.add_argument("--h-outs", type=Path, default=None,
+                    help="Optional output Hessian dir/dict for two-sided wavefront LDLQ")
     ap.add_argument("--rot-in-max", type=int, default=1024, help="Max FITQ input Hadamard block size (default: 1024)")
     ap.add_argument("--rot-out", type=int, default=1, help="FITQ output Hadamard block size (default: 1)")
     ap.add_argument("--hessians", type=Path, default=None, help="Hessian directory (auto-created/reused when LDLQ enabled)")
@@ -195,10 +201,14 @@ def main() -> None:
         ]
         if args.code:
             cmd += ["--code", args.code]
+        elif args.auto_budget:
+            cmd += ["--auto-budget", "--target-bpw", str(args.target_bpw)]
         else:
             cmd += ["--preset", args.preset]
         if hessian_dir is not None:
             cmd += ["--hessians", str(hessian_dir)]
+        if args.h_outs is not None:
+            cmd += ["--h-outs", str(args.h_outs.resolve())]
         if args.strict_ldlq:
             cmd.append("--strict-ldlq")
         if args.sharded:
@@ -216,10 +226,14 @@ def main() -> None:
         ]
         if args.code:
             cmd += ["--code", args.code]
+        elif args.auto_budget:
+            cmd += ["--auto-budget", "--target-bpw", str(args.target_bpw)]
         else:
             cmd += ["--preset", args.preset]
         if hessian_dir is not None:
             cmd += ["--hessians", str(hessian_dir)]
+        if args.h_outs is not None:
+            cmd += ["--h-outs", str(args.h_outs.resolve())]
         if args.strict_ldlq:
             cmd.append("--strict-ldlq")
     elif args.format == "int8_convrot":

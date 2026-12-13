@@ -116,9 +116,10 @@ def _hessian_for(hessians, key, expected_k=None):
 
 
 @torch.no_grad()
-def convert_checkpoint(source, destination, *, preset="balanced", code=None, rot_in_max=1024,
-                       rot_out=1, beam=None, hessians=None, strict_ldlq=False,
-                       cholesky_dtype="auto"):
+def convert_checkpoint(source, destination, *, preset="balanced", code=None, code_map=None,
+                       auto_budget=False, target_bpw=4.0, allowed_codes=("t3", "t3p5", "t4", "t5", "t6"),
+                       rot_in_max=1024, rot_out=1, beam=None, hessians=None, h_outs=None,
+                       damp_out=0.01, strict_ldlq=False, cholesky_dtype="auto"):
     """Write a ComfyUI mixed-precision safetensors checkpoint atomically."""
     source, destination = Path(source), Path(destination)
     if source.resolve() == destination.resolve():
@@ -129,12 +130,27 @@ def convert_checkpoint(source, destination, *, preset="balanced", code=None, rot
         raise ValueError("rot_out must be a power of two up to 128")
     if preset not in PRESETS or (code is not None and code not in CODE_SPECS):
         raise ValueError("Unknown FITQ preset or code")
-    if beam is not None and not 1 <= beam <= 128:
-        raise ValueError("beam must be between 1 and 128")
+    if beam is not None and not 1 <= beam <= 2048:
+        raise ValueError("beam must be between 1 and 2048")
     if strict_ldlq and not hessians:
         raise ValueError("strict_ldlq=True requires non-empty hessians")
+    if auto_budget and code_map is None and code is None:
+        from .sensitivity import allocate_checkpoint_codes
+        code_map, _ = allocate_checkpoint_codes(
+            source,
+            hessians=hessians,
+            target_bpw=target_bpw,
+            allowed_codes=allowed_codes,
+            rot_in_max=rot_in_max,
+            beam=32 if beam is None else min(beam, 64),
+        )
+    if code_map is not None:
+        for k_cm, c_cm in code_map.items():
+            if c_cm not in CODE_SPECS:
+                raise ValueError(f"Unknown FITQ code {c_cm!r} in code_map for {k_cm!r}")
     rot_cap = 1 << (rot_in_max.bit_length() - 1)
     hessians = {} if hessians is None else hessians
+    h_outs = {} if h_outs is None else h_outs
     started = time.perf_counter()
     quantized = ldlq_layers = rtn_fallback = weight_count = fitq_bytes = 0
 
@@ -168,8 +184,11 @@ def convert_checkpoint(source, destination, *, preset="balanced", code=None, rot
                     continue
 
                 view = checkpoint.get_slice(key)
-                selected = select_code(key, view.get_shape(), architecture, preset=preset,
-                                       code=code, num_blocks=num_blocks)
+                if code_map is not None and (key in code_map or layer in code_map):
+                    selected = code_map.get(key, code_map.get(layer))
+                else:
+                    selected = select_code(key, view.get_shape(), architecture, preset=preset,
+                                           code=code, num_blocks=num_blocks)
                 if selected is None and conf is not None:
                     foreign_layers.add(layer)
                     if meta_key not in keys:
@@ -203,7 +222,11 @@ def convert_checkpoint(source, destination, *, preset="balanced", code=None, rot
                     rtn_fallback += 1
                 else:
                     ldlq_layers += 1
+                h_out = _hessian_for(h_outs, key, expected_k=n) if h_outs else None
                 qm_kwargs = {} if cholesky_dtype == "auto" else {"cholesky_dtype": cholesky_dtype}
+                if h_out is not None and hessian is not None:
+                    qm_kwargs["H_out"] = h_out
+                    qm_kwargs["damp_out"] = damp_out
                 q = quantize_matrix(weight, selected, H=hessian, rot_in=min(k & -k, rot_cap),
                                     rot_out=rot_out, beam=beam, **qm_kwargs)
                 start = writer.offset

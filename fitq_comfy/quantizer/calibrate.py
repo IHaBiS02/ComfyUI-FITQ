@@ -254,11 +254,16 @@ def collect_hessians(model, *, select=None, batch_rows=512, accum_dtype=torch.fl
                 use_gpu = (k * k * 4 + (256 << 20)) <= free_vram
             if use_gpu:
                 try:
-                    # Keep temporary GPU Hessian in FP32 only for this single layer call.
-                    acc = torch.zeros((k, k), dtype=torch.float32, device=flat.device)
-                    for rows in flat.split(batch_rows):
-                        rf = rows.float()
-                        acc.addmm_(rf.T, rf)
+                    # Prefer lower-triangle Triton SYRK when beneficial (~0.5x FLOPs, zero transpose copy).
+                    from .syrk import syrk_gram
+
+                    if flat.dtype in (torch.float32, torch.bfloat16) and flat.shape[0] <= max(batch_rows * 4, 2048):
+                        acc = syrk_gram(flat, psd_tol=None, out_dtype=torch.float32)
+                    else:
+                        acc = torch.zeros((k, k), dtype=torch.float32, device=flat.device)
+                        for rows in flat.split(batch_rows):
+                            acc.add_(syrk_gram(rows if rows.dtype in (torch.float32, torch.bfloat16) else rows.float(),
+                                               psd_tol=None, out_dtype=torch.float32))
                     hessian.add_(acc.to(device="cpu", dtype=accum_dtype))
                     del acc
                     return
@@ -283,3 +288,62 @@ def collect_hessians(model, *, select=None, batch_rows=512, accum_dtype=torch.fl
             handle.remove()
         for module, previous in forced:
             module.comfy_force_forward = previous
+
+
+@contextmanager
+def collect_output_hessians(model, *, select=None, batch_rows=512, accum_dtype=torch.float32):
+    """Yield a dict of CPU output-gradient Gram matrices ``G^T G`` ([N, N]) for two-sided LDLQ.
+
+    Run forward + backward passes inside the context (e.g. MSE or velocity loss wrt output).
+    Uses lower-triangle Triton SYRK on CUDA when beneficial and immediately frees GPU buffers.
+    """
+    if batch_rows < 1:
+        raise ValueError("batch_rows must be positive")
+    h_outs: dict[str, torch.Tensor] = {}
+    handles = []
+
+    def register(name, module):
+        @torch.no_grad()
+        def accumulate_grad(_, __, grad_output):
+            if not grad_output or grad_output[0] is None:
+                return
+            g = grad_output[0].detach()
+            n = g.shape[-1]
+            ho = h_outs.get(name)
+            if ho is None:
+                ho = h_outs[name] = torch.zeros((n, n), dtype=accum_dtype, device="cpu")
+            flat = g.reshape(-1, n)
+            use_gpu = False
+            if flat.is_cuda:
+                free_vram, _ = torch.cuda.mem_get_info(flat.device)
+                use_gpu = (n * n * 4 + (256 << 20)) <= free_vram
+            if use_gpu:
+                try:
+                    from .syrk import syrk_gram
+
+                    if flat.dtype in (torch.float32, torch.bfloat16) and flat.shape[0] <= max(batch_rows * 4, 2048):
+                        acc = syrk_gram(flat, psd_tol=None, out_dtype=torch.float32)
+                    else:
+                        acc = torch.zeros((n, n), dtype=torch.float32, device=flat.device)
+                        for rows in flat.split(batch_rows):
+                            acc.add_(syrk_gram(rows if rows.dtype in (torch.float32, torch.bfloat16) else rows.float(),
+                                               psd_tol=None, out_dtype=torch.float32))
+                    ho.add_(acc.to(device="cpu", dtype=accum_dtype))
+                    del acc
+                    return
+                except torch.cuda.OutOfMemoryError:
+                    torch.cuda.empty_cache()
+            for rows in flat.split(batch_rows):
+                rf = rows.to(device="cpu", dtype=accum_dtype)
+                ho.addmm_(rf.T, rf)
+
+        handles.append(module.register_full_backward_hook(accumulate_grad))
+
+    try:
+        for name, module in model.named_modules():
+            if _is_linear_like(module) and (select is None or select(name, module)):
+                register(name, module)
+        yield h_outs
+    finally:
+        for handle in handles:
+            handle.remove()

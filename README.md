@@ -9,7 +9,7 @@ Standalone ComfyUI custom node, SM80/SM86+ CUDA inference kernels, GPU tail-biti
 - **Normative FITQ 1.0 Codec (`t2`, `t2p5`, `t3`, `t3p5`, `t4`, `t5`, `t6`)**: 100% conformant against all 19 published FITQ 1.0 section 6.8 test vectors.
 - **Zero-`nvcc` Cross-Platform SM80/SM86+ CUDA Runtime (Linux & Windows)**: Compiles `.cu` kernels via PyTorch's bundled `libnvrtc` directly to CUBIN via pure-Python `ctypes` CUDA Driver API (or `ptxas` + C++ extension on Linux) — **zero Visual Studio, `g++`, or `nvcc` required on Windows**, with automatic PyTorch eager fallback on older/non-CUDA hosts. Features **Zero-Centre SWAR INT8 decoding (`t3p5`/`t4`)** directly feeding **`comfy_kitchen` CUTLASS INT8 (`cutlass_int8_dequant` / `cutlass_int8_dequant_residual` / `cutlass_int8_dequant_rank1(_residual)`)**, vectorized `uint4` BF16 residual epilogue (`fitq_bf16_rank1_epilogue_v8`), and a 3-stage `cp.async` `128×256` 1×8-warp `fitq_gemm_sm86_*_wide` fallback (`214–215` regs, 0 bytes spill, `2.38×` faster than hybrid at `M=256` and `1.30–1.38×` faster on MOSS FFNdn `t5`/`t6` with zero `W_s8` buffer). Achieves **32–40.7 TOPS** on RTX 3050 4GB Laptop, **matching INT8-ConvRot end-to-end speed on MOSS-Image (`75.84s` vs `76.00s`) and beating INT8-ConvRot on Krea2 Turbo (`56.56s` vs `64.89s`, `-12.8%`) and MOSS SnapRef (`103.31s` vs `106.17s`) at 40–51% smaller checkpoint size**.
 - **Native ComfyUI `W3A8 / W4A8 / W5A8 / W6A8 + ConvRot-LDLQ` Quantizer (`scripts/quantize_w4a8_ldlq.py`)**: Produces 100% stock ComfyUI `AsymW4A8Int8Layout` checkpoints (zero custom node required at inference!) while applying Regular-Hadamard ConvRot-basis panel-blocked LDLQ & optional GPTAQ shift — boosting MOSS-Image W4A8 by **`+4.49 dB` PSNR (`-50.2%` MAE)** and Krea2 Turbo W4A8 by **`+1.40 dB` PSNR (`-25.4%` MAE)** over RTN with zero speed overhead.
-- **GPU Tail-Biting Trellis Encoder + Block LDLQ (`d=16`)**: 2-pass QTIP Alg. 4 Viterbi encoder (up to 25k tiles/s on RTX 3050) + RAM-safe streaming Hessian calibration (`HessianDir`, < 3 GiB RAM) + FP64 reverse-Cholesky Block LDLQ.
+- **High-Beam GPU Tail-Biting Trellis Encoder (`beam 1..2048`) + One-/Two-Sided Wavefront Block LDLQ (`d=16`)**: Warp-bitonic SMEM encoder (`beam <= 128`, up to 25k tiles/s) + 256-bin histogram Top-K fused 2-pass NVRTC encoder (`beam 256..2048` with Pass-1 `anc[K]` early-exit, adding `+1.1–6.9 dB` tile SQNR on `t3p5..t6` at zero file-size/inference-speed cost) + Triton lower-triangle SYRK (`~0.5×` FLOPs Hessian capture) + batched FP64 reverse-Cholesky + two-sided wavefront LDLQ (`H_in` + `H_out`) + DiT 2-point FP32 sensitivity bit-budget allocator (`--auto-budget --target-bpw`).
 - **Zero-Edit ComfyUI & SnapRef Integration**: Registers `FITQLayout` and `QUANT_ALGOS["fitq"]` dynamically at custom-node load time, preserves PyTorch forward hooks for **SnapRef Anima** and **SnapRef Moss**, and fuses `gelu_tanh`/`situ`/`swiglu`/residual via `linear_input_act`.
 - **Cloud / Vast.ai 33B DiT Quantizer**: Streaming sharded-safetensors quantizer for **MiniMax-H3** & **MiniMax-H3-Image** ([docs/VASTAI_MINIMAX_H3.md](docs/VASTAI_MINIMAX_H3.md)).
 
@@ -73,6 +73,12 @@ Auto-detects architecture (`anima`, `moss`, `krea2`, `minimax_h3`, `minimax_h3_i
 python scripts/quantize_model.py \
     ../ComfyUI/models/diffusion_models/anima-aesthetic-v1.1.safetensors \
     models_out/anima-fitq-balanced-ldlq.safetensors
+
+# Sensitivity-guided mixed-precision auto-budget + high-beam (256..2048) NVRTC encoder
+python scripts/quantize_model.py \
+    ../ComfyUI/models/diffusion_models/moss_image_sft_bf16.safetensors \
+    models_out/moss-fitq-auto4p0-b512.safetensors \
+    --auto-budget --target-bpw 4.0 --beam 512
 
 # Krea2 / large DiT with compact preset
 python scripts/quantize_model.py \
