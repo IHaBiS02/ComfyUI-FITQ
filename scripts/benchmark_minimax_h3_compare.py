@@ -330,6 +330,25 @@ def _compute_lpips(frames_a: np.ndarray, frames_b: np.ndarray) -> float | None:
     return float(np.mean(vals)) if vals else None
 
 
+def _peak_ram_gib() -> float:
+    """Return process peak resident set size (VmHWM / ru_maxrss) in GiB."""
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmHWM:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1]) / (1024.0 * 1024.0)
+    except OSError:
+        pass
+    try:
+        import resource
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return rss / (1024.0 ** 3) if sys.platform == "darwin" else rss / (1024.0 * 1024.0)
+    except Exception:
+        return 0.0
+
+
 def _run_worker(args: argparse.Namespace) -> None:
     comfy_dir = _resolve_comfy_dir(args.comfy_dir)
     _load_comfy_and_fitq(comfy_dir)
@@ -397,6 +416,7 @@ def _run_worker(args: argparse.Namespace) -> None:
         torch.cuda.synchronize()
     ksampler_s = time.perf_counter() - ts0
     peak_vram_gib = (torch.cuda.max_memory_allocated() / 2**30) if use_cuda else 0.0
+    peak_ram_gib = _peak_ram_gib()
 
     del model, noise, latent_img
     mm.unload_all_models()
@@ -502,6 +522,8 @@ def _run_worker(args: argparse.Namespace) -> None:
         "s_per_it": round(ksampler_s / max(1, steps), 3),
         "vae_s": round(vae_s, 2),
         "peak_vram_gib": round(peak_vram_gib, 2),
+        "peak_ram_gib": round(peak_ram_gib, 2),
+        "peak_ram_e2e_gib": round(_peak_ram_gib(), 2),
         "psnr_db": psnr_db,
         "win_ssim": win_ssim,
         "mae_255": mae_255,
@@ -531,7 +553,8 @@ def _build_compare_grid(results: list[dict], out_dir: Path, ref_frames_path: Pat
         if not img_p.is_file():
             continue
         im = Image.open(img_p).convert("RGB")
-        sub = f"{r['file_gib']:.2f} GiB | {r['s_per_it']:.2f} s/it | {r['peak_vram_gib']:.1f}G"
+        ram_txt = f" / {r['peak_ram_gib']:.1f}G RAM" if r.get("peak_ram_gib") is not None else ""
+        sub = f"{r['file_gib']:.2f} GiB | {r['s_per_it']:.2f} s/it | {r['peak_vram_gib']:.1f}G VRAM{ram_txt}"
         if r.get("psnr_db") is not None:
             sub += f" | {r['psnr_db']:.2f} dB / SSIM {r['win_ssim']:.4f}"
         elif r.get("is_ref"):
@@ -593,8 +616,14 @@ def _write_markdown_report(results: list[dict], out_dir: Path, grid_path: Path |
         "",
     ]
 
-    header = "| Label | Loader | File Size | Load | KSampler (`s/it`) | Peak VRAM | PSNR vs BF16 | WinSSIM | MAE/255 |"
-    sep = "|---|---|---:|---:|---:|---:|---:|---:|---:|"
+    has_ram = any(r.get("peak_ram_gib") is not None for r in results)
+    header = "| Label | Loader | File Size | Load | KSampler (`s/it`) | Peak VRAM |"
+    sep = "|---|---|---:|---:|---:|---:|"
+    if has_ram:
+        header += " Peak RAM |"
+        sep += "---:|"
+    header += " PSNR vs BF16 | WinSSIM | MAE/255 |"
+    sep += "---:|---:|---:|"
     if has_lpips:
         header += " LPIPS ↓ |"
         sep += "---:|"
@@ -606,9 +635,12 @@ def _write_markdown_report(results: list[dict], out_dir: Path, grid_path: Path |
         mae_s = "ref" if r.get("is_ref") else (f"{r['mae_255']:.2f}" if r.get("mae_255") is not None else "—")
         row = (
             f"| **{r['label']}** | `{r['loader']}` | {r['file_gib']:.2f} GiB | {r['model_load_s']:.1f}s | "
-            f"`{r['ksampler_s']:.2f}s` (`{r['s_per_it']:.2f} s/it`) | {r['peak_vram_gib']:.2f} GiB | "
-            f"{psnr_s} | {ssim_s} | {mae_s} |"
+            f"`{r['ksampler_s']:.2f}s` (`{r['s_per_it']:.2f} s/it`) | {r['peak_vram_gib']:.2f} GiB |"
         )
+        if has_ram:
+            ram_s = f"{r['peak_ram_gib']:.2f} GiB" if r.get("peak_ram_gib") is not None else "—"
+            row += f" {ram_s} |"
+        row += f" {psnr_s} | {ssim_s} | {mae_s} |"
         if has_lpips:
             lp_s = "ref" if r.get("is_ref") else (f"{r['lpips']:.4f}" if r.get("lpips") is not None else "—")
             row += f" {lp_s} |"
