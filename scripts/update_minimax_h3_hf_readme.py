@@ -19,9 +19,10 @@ _PRESET_DESC = {
     "quality": ("FITQ `quality` GPTAQ", "Attn `t6` / MLP `t5` (edges BF16)"),
     "balanced": ("FITQ `balanced` GPTAQ", "Attn `t5` / MLP `t4` (edges BF16)"),
     "compact": ("FITQ `compact` GPTAQ", "Attn `t4` / MLP `t3p5` (edges BF16)"),
-    "ultra": ("FITQ `ultra` GPTAQ", "Attn `t3p5` / MLP `t3` (edges BF16)"),
+    "ultra": ("FITQ `ultra` GPTAQ", "Attn `t3p5` / MLP `t2p5` (edges BF16)"),
+    "extreme": ("FITQ `extreme` GPTAQ", "Attn `t3p5` / MLP `t2` (edges BF16)"),
 }
-_SORT_ORDER = {"bf16": -1, "int8_convrot": 0, "quality": 1, "balanced": 2, "compact": 3, "ultra": 4}
+_SORT_ORDER = {"bf16": -1, "int8_convrot": 0, "quality": 1, "balanced": 2, "compact": 3, "ultra": 4, "extreme": 5}
 
 
 def _fmt_time(sec: float | None) -> str:
@@ -40,7 +41,7 @@ def _infer_key_id(fname: str, st: dict) -> str:
         return "bf16"
     if st.get("format") == "int8_convrot" or "int8convrot" in fname:
         return "int8_convrot"
-    for p in ("quality", "balanced", "compact", "ultra"):
+    for p in ("quality", "balanced", "compact", "ultra", "extreme"):
         if st.get("preset") == p or f"-fitq-{p}-" in fname:
             return p
     return st.get("preset", "zzz")

@@ -58,7 +58,8 @@ All scripts (`quantize_model.py`, `quantize_dit.py`, `quantize_minimax_h3.py`) s
 | **`quality`** | `t6` (6.0 bit) | `t5` (5.0 bit) | ~5.3 bpw | Maximum fidelity, strong CFG / SnapRef composition matching |
 | **`balanced`** *(default)* | `t5` (5.0 bit; Krea-2: `t4`) | `t4` (4.0 bit) | ~4.3–4.5 bpw | Best quality-to-size trade-off for 2B–12B DiTs |
 | **`compact`** | `t4` (4.0 bit) | `t3p5` (3.5 bit) | ~3.65 bpw | Large 12B–33B DiTs (Krea-2, MiniMax-H3) on 4–12 GB GPUs |
-| **`ultra`** | `t3p5` (3.5 bit) | `t3` (3.0 bit) | ~3.1–3.2 bpw | Extreme VRAM/RAM savings |
+| **`ultra`** | `t3p5` (3.5 bit) | `t2p5` (2.5 bit) | ~2.8 bpw | Ultra-low VRAM/RAM footprint (4× faster encoding than `t3`) |
+| **`extreme`** | `t3p5` (3.5 bit) | `t2` (2.0 bit) | ~2.45 bpw | Extreme compression / 2-bit MLP experiment (16× faster encoding than `t3`) |
 
 ### Estimated Checkpoint Sizes
 

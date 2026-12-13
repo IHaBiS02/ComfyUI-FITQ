@@ -3,7 +3,7 @@ import re
 
 from ..spec import CODE_SPECS
 
-PRESETS = ("quality", "balanced", "compact", "ultra")
+PRESETS = ("quality", "balanced", "compact", "ultra", "extreme")
 _BLOCKS = {
     "anima": {"blocks"},
     "moss": {"layers"},
@@ -100,6 +100,7 @@ def select_code(key, shape, architecture, *, preset="balanced", code=None,
         "quality": ("t6", "t5"),
         "balanced": ("t4" if architecture == "krea2" else "t5", "t4"),
         "compact": ("t4", "t3p5"),
-        "ultra": ("t3p5", "t3"),
+        "ultra": ("t3p5", "t2p5"),
+        "extreme": ("t3p5", "t2"),
     }[preset]
     return mlp if is_mlp else attention

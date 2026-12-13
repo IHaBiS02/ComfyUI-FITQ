@@ -281,6 +281,26 @@ def fitq_dequantize(streams, s_row, code, unit, rot_in, rot_out, sign_in, sign_o
     k = streams.shape[1] // spec.W * 16
     if n == 0 or k == 0 or n % 16 or streams.shape != (n // 16, k // 16 * spec.W):
         raise ValueError("Packed streams and row scales do not describe an FITQ matrix")
+    if _can_use_cuda(streams) and rot_out == 1:
+        streams_c = streams.contiguous()
+        s_row_f = s_row.float()
+        sign_in_b = _sign_bytes(sign_in) if rot_in > 1 else None
+        # Bound FP32 dequant + FWHT scratch to ~32 MiB instead of O(N*K*16B) so large
+        # text-encoder weights (e.g. 25600x5120 under full_precision_mm) never OOM on 4 GB GPUs.
+        chunk_rows = min(n, max(16, (((8 * 1024 * 1024) // (4 * k)) // 16) * 16))
+        out = torch.empty((n, k), dtype=out_dtype, device=streams.device)
+        offset = 128.0 - spec.centre
+        for start in range(0, n, chunk_rows):
+            stop = min(start + chunk_rows, n)
+            q_s8 = cuda_rt.dequant_s8(spec, streams_c, n, k, start, stop - start)
+            w = q_s8.float()
+            del q_s8
+            w.add_(offset).mul_(unit).mul_(s_row_f[start:stop, None])
+            if rot_in > 1:
+                w = inv_rotate_out(w, sign_in_b, rot_in)
+            out[start:stop].copy_(w)
+            del w
+        return out
     if _can_use_cuda(streams):
         q = cuda_rt.dequant_u8(spec, streams.contiguous(), n, k)
     else:

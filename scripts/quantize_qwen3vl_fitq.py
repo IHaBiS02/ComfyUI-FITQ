@@ -23,7 +23,8 @@ Expected output sizes (MiniMax-H3 Qwen3-VL 32B, 50 layers, 24.38B linear params)
   - `quality`  (Attn t6 / MLP t5, edges BF16): ~16.5 GiB
   - `balanced` (Attn t5 / MLP t4, edges BF16): ~13.8 GiB
   - `compact`  (Attn t4 / MLP t3p5, edges BF16): ~12.4 GiB (smaller than nvfp4_awq 14.61 GiB!)
-  - `ultra`    (Attn t3p5 / MLP t3, edges BF16): ~11.0 GiB
+  - `ultra`    (Attn t3p5 / MLP t2p5, edges BF16): ~9.8 GiB (4x faster encoding than t3)
+  - `extreme`  (Attn t3p5 / MLP t2, edges BF16): ~8.5 GiB (16x faster encoding than t3)
 
 Examples:
   # Fast RTN from existing INT8-ConvRot or BF16 checkpoint:
@@ -75,7 +76,8 @@ _PRESET_CODES = {
     "quality": ("t6", "t5"),
     "balanced": ("t5", "t4"),
     "compact": ("t4", "t3p5"),
-    "ultra": ("t3p5", "t3"),
+    "ultra": ("t3p5", "t2p5"),
+    "extreme": ("t3p5", "t2"),
 }
 
 # Diverse image/video/audio conditioning prompts for GPTAQ calibration (32 prompts).

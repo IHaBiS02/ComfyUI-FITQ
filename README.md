@@ -90,7 +90,8 @@ Supported built-in architectures (auto-detected, including automatic LDLQ calibr
   - `quality`: Attention `t6` / MLP `t5` (~5.3 bpw, highest fidelity)
   - `balanced` *(default)*: Attention `t5` (Krea2 `t4`) / MLP `t4` (~4.3–4.5 bpw)
   - `compact`: Attention `t4` / MLP `t3p5` (~3.65 bpw)
-  - `ultra`: Attention `t3p5` / MLP `t3` (~3.1–3.2 bpw)
+  - `ultra`: Attention `t3p5` / MLP `t2p5` (~2.8 bpw, 4× faster encoding than `t3`)
+  - `extreme`: Attention `t3p5` / MLP `t2` (~2.45 bpw, 16× faster encoding than `t3`)
   - Single-code override: `--code t4` etc. (add `--no-ldlq` for fast RTN without Hessians)
 
 ### Step-by-Step Scripts

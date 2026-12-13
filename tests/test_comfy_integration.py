@@ -55,7 +55,9 @@ class ProfilesAndCalibration(unittest.TestCase):
         self.assertEqual(select_code("layers.0.proj.ffn_up_gate.weight", (64, 32), "moss",
                                      preset="compact"), "t3p5")
         self.assertEqual(select_code("blocks.0.mlp.layer1.weight", (64, 32), "anima",
-                                     preset="ultra"), "t3")
+                                     preset="ultra"), "t2p5")
+        self.assertEqual(select_code("blocks.0.mlp.layer1.weight", (64, 32), "anima",
+                                     preset="extreme"), "t2")
         for key in ("llm_adapter.blocks.0.mlp.0.weight", "blocks.0.adaln_modulation_mlp.1.weight",
                     "blocks.0.q_norm.weight", "blocks.0.mlp.layer1.bias", "final_layer.linear.weight"):
             self.assertIsNone(select_code(key, (64, 32), "anima", code="t2"))
@@ -91,7 +93,8 @@ class ProfilesAndCalibration(unittest.TestCase):
             self.assertEqual(select_code("blocks.0.attn.qkv_proj.weight", (96, 64), arch, preset="balanced"), "t5")
             self.assertEqual(select_code("blocks.0.attn.to_gate_compress.weight", (64, 64), arch, preset="compact"), "t4")
             self.assertEqual(select_code("blocks.0.mlp.fc1.weight", (128, 64), arch, preset="compact"), "t3p5")
-            self.assertEqual(select_code("blocks.0.mlp.fc2.weight", (64, 64), arch, preset="ultra"), "t3")
+            self.assertEqual(select_code("blocks.0.mlp.fc2.weight", (64, 64), arch, preset="ultra"), "t2p5")
+            self.assertEqual(select_code("blocks.0.mlp.fc2.weight", (64, 64), arch, preset="extreme"), "t2")
             for keep in (
                 "token_refiner.blocks.0.attn.qkv_proj.weight",
                 "token_refiner.blocks.0.mlp.fc1.weight",
