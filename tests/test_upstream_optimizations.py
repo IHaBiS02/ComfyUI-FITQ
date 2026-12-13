@@ -121,6 +121,18 @@ class TestHighBeamNVRTC(unittest.TestCase):
         q_dec = cuda_rt.dequant_u8(sp, streams.reshape(1, -1), 16, 4 * 16).reshape(16, 4, 16).transpose(0, 1).reshape(4, 256)
         self.assertTrue(torch.equal(q, q_dec))
 
+    def test_hibeam_two_sided_bin_zoom_high_cut_regression(self) -> None:
+        # Regression test for 2-sided cutoff-bin zoom when cut == 254 (high-cost cluster).
+        sp = spec._spec("t4")
+        tiles = torch.full((4, 256), 227.5, device="cuda", dtype=torch.float32)
+        streams, q = encode_tiles("t4", tiles, beam=129, unit=1.0)
+        q_dec = cuda_rt.dequant_u8(sp, streams.reshape(1, -1), 16, 4 * 16).reshape(16, 4, 16).transpose(0, 1).reshape(4, 256)
+        self.assertTrue(torch.equal(q, q_dec))
+        err_hi = float((tiles - (q.float() - sp.centre)).pow(2).mean().item())
+        _, q_lo = encode_tiles("t4", tiles, beam=128, unit=1.0)
+        err_lo = float((tiles - (q_lo.float() - sp.centre)).pow(2).mean().item())
+        self.assertLessEqual(err_hi, err_lo + 1e-4)
+
 
 @unittest.skipUnless(_HAS_CUDA, "SM80+ CUDA encoder required")
 class TestTwoSidedWavefrontLDLQ(unittest.TestCase):

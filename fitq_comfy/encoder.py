@@ -77,7 +77,7 @@ def encode_tiles(code, tiles_f32, unit=None, beam=None):
             )
         else:
             capacity = 256 if beam <= 256 else 512 if beam <= 512 else 1024 if beam <= 1024 else 2048
-            shared_bytes = 40 * capacity + 4096
+            shared_bytes = 48 * capacity + 2112
             max_chunk = max(1, (64 << 20) // (64 * capacity * 4))
             bt_pool = torch.empty((min(len(tiles_f32), max_chunk), 64, capacity),
                                   device=tiles_f32.device, dtype=torch.int32)
