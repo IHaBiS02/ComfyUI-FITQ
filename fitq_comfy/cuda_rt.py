@@ -16,6 +16,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import threading
 
 import torch
 
@@ -186,6 +187,9 @@ def cutlass_int8_dequant(a, b, x_scale, w_scale, out, *, bias=None, residual=Non
                     _dlpack(bias_arg), _dlpack(out), col_offset, dtype_code, stream_ptr,
                 ))
             return False
+        except TypeError:
+            _CUTLASS_UNSUPPORTED.add((dev_idx, op_name))
+            return False
         except RuntimeError as exc:
             if _is_cutlass_unsupported_error(exc):
                 _CUTLASS_UNSUPPORTED.add((dev_idx, op_name))
@@ -316,6 +320,9 @@ def cutlass_int8_dequant_rank1(a, b, x_scale, c_row, w_scale, out, *, bias=None,
                     _dlpack(bias_arg), _dlpack(out), col_offset, dtype_code, stream_ptr,
                 ))
             return False
+        except TypeError:
+            _CUTLASS_UNSUPPORTED.add((dev_idx, op_name))
+            return False
         except RuntimeError as exc:
             if _is_cutlass_unsupported_error(exc):
                 _CUTLASS_UNSUPPORTED.add((dev_idx, op_name))
@@ -421,42 +428,193 @@ def _find_cuda_lib(sonames: tuple[str, ...]) -> Path:
                 return p
     raise FileNotFoundError(
         f"Could not locate any of {sonames} in {_cuda_lib_dirs()}. "
-        "ComfyUI-FITQ CUDA runtime currently requires Linux with CUDA 12 or CUDA 13 libraries."
+        "Install PyTorch with CUDA or CUDA 12/13 libraries."
+    )
+
+
+_DLL_DIRECTORY_HANDLES: list[object] = []
+_DLL_DIRECTORY_PATHS: set[str] = set()
+_DLL_DIRECTORY_LOCK = threading.Lock()
+_NVRTC_BUILTIN_HANDLES: list[object] = []
+_NVRTC_DLL_RE = re.compile(r"^nvrtc64_(\d+)_(\d+)\.dll$", re.IGNORECASE)
+_NVRTC_BUILTINS_RE = re.compile(r"^nvrtc-builtins64_(\d+).*\.dll$", re.IGNORECASE)
+
+
+def _clean_env_path(val: str) -> str:
+    return val.strip().strip('"').strip()
+
+
+def _register_dll_directory(directory: Path) -> None:
+    """Register a DLL search directory on Windows and retain the handle for process lifetime."""
+    add_dir = getattr(os, "add_dll_directory", None)
+    if add_dir is None:
+        return
+    try:
+        resolved = directory.resolve()
+    except OSError:
+        resolved = directory
+    key = os.path.normcase(str(resolved))
+    with _DLL_DIRECTORY_LOCK:
+        if key in _DLL_DIRECTORY_PATHS:
+            return
+        handle = add_dir(str(resolved))
+        _DLL_DIRECTORY_HANDLES.append(handle)
+        _DLL_DIRECTORY_PATHS.add(key)
+
+
+def _windows_nvrtc_dirs() -> list[Path]:
+    torch_dir = Path(torch.__file__).resolve().parent
+    site = torch_dir.parent
+    cu13 = [site / "nvidia" / "cu13" / "bin", site / "nvidia" / "cu13" / "bin" / "x64"]
+    cu12 = [site / "nvidia" / "cuda_nvrtc" / "bin", site / "nvidia" / "cuda_nvrtc" / "bin" / "x64"]
+    candidates: list[Path] = [torch_dir / "lib"]
+    candidates.extend((cu12 + cu13) if _preferred_cuda_major() == 12 else (cu13 + cu12))
+    candidates.append(Path(sys.prefix) / "Library" / "bin")
+    for env_var in ("CUDA_PATH", "CUDA_HOME"):
+        raw = os.environ.get(env_var)
+        if raw:
+            cleaned = _clean_env_path(raw)
+            if cleaned:
+                base = Path(cleaned)
+                candidates.extend((base / "bin", base / "bin" / "x64"))
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        cleaned = _clean_env_path(entry)
+        if cleaned:
+            candidates.append(Path(cleaned))
+    seen: set[str] = set()
+    out: list[Path] = []
+    for d in candidates:
+        try:
+            resolved = d.resolve()
+            if not resolved.is_dir():
+                continue
+        except OSError:
+            continue
+        key = os.path.normcase(str(resolved))
+        if key not in seen:
+            seen.add(key)
+            out.append(resolved)
+    return out
+
+
+def _parse_windows_nvrtc_version(name: str) -> tuple[int, int]:
+    m = _NVRTC_DLL_RE.match(name)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    return 0, 0
+
+
+def _matching_windows_builtins(nvrtc_path: Path) -> list[Path]:
+    ver_num, _ = _parse_windows_nvrtc_version(nvrtc_path.name)
+    ver_major = ver_num // 10 if ver_num >= 10 else 0
+    matched: list[Path] = []
+    fallback: list[Path] = []
+    try:
+        entries = list(nvrtc_path.parent.iterdir())
+    except OSError:
+        return []
+    for p in entries:
+        if not p.is_file():
+            continue
+        m = _NVRTC_BUILTINS_RE.match(p.name)
+        if not m:
+            continue
+        b_ver = int(m.group(1))
+        if ver_major and b_ver // 10 == ver_major:
+            matched.append(p)
+        else:
+            fallback.append(p)
+    return sorted(matched or fallback, key=lambda p: p.name.lower(), reverse=True)
+
+
+def _windows_nvrtc_candidates() -> list[Path]:
+    pref_major = _preferred_cuda_major()
+    dirs = _windows_nvrtc_dirs()
+    ranked: list[tuple[tuple[bool, bool, int, int, int], Path]] = []
+    seen_files: set[str] = set()
+    for dir_idx, d in enumerate(dirs):
+        try:
+            entries = list(d.iterdir())
+        except OSError:
+            continue
+        for p in entries:
+            if not p.is_file():
+                continue
+            low = p.name.lower()
+            if not (low.startswith("nvrtc64_") and low.endswith(".dll")):
+                continue
+            key = os.path.normcase(str(p))
+            if key in seen_files:
+                continue
+            seen_files.add(key)
+            ver_num, patch_num = _parse_windows_nvrtc_version(p.name)
+            matches_major = (ver_num // 10 == pref_major) if ver_num >= 10 else False
+            has_builtins = bool(_matching_windows_builtins(p))
+            ranked.append(((matches_major, has_builtins, ver_num, patch_num, -dir_idx), p))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    return [p for _, p in ranked]
+
+
+def _find_windows_nvrtc() -> Path:
+    cands = _windows_nvrtc_candidates()
+    if cands:
+        return cands[0]
+    raise FileNotFoundError(
+        f"Could not locate nvrtc64_*.dll in {_windows_nvrtc_dirs()}. "
+        "Install PyTorch with CUDA or the NVIDIA CUDA NVRTC package."
     )
 
 
 def _ptxas_candidates() -> list[Path]:
+    is_win = sys.platform == "win32"
+    exe = "ptxas.exe" if is_win else "ptxas"
+    bw_exe = "ptxas-blackwell.exe" if is_win else "ptxas-blackwell"
     candidates: list[Path] = []
     for env_var in ("CUDA_HOME", "CUDA_PATH"):
-        val = os.environ.get(env_var)
-        if val:
-            p = Path(val) / "bin" / "ptxas"
-            if p.is_file():
-                candidates.append(p)
-    default_sys = Path("/usr/local/cuda/bin/ptxas")
-    if default_sys.is_file():
-        candidates.append(default_sys)
-    found = shutil.which("ptxas")
+        raw = os.environ.get(env_var)
+        if raw:
+            cleaned = _clean_env_path(raw)
+            if cleaned:
+                base = Path(cleaned)
+                sub_dirs = (base / "bin", base / "bin" / "x64") if is_win else (base / "bin",)
+                for sub in sub_dirs:
+                    p = sub / exe
+                    if p.is_file():
+                        candidates.append(p)
+    if not is_win:
+        default_sys = Path("/usr/local/cuda/bin/ptxas")
+        if default_sys.is_file():
+            candidates.append(default_sys)
+    found = shutil.which(exe)
     if found:
         candidates.append(Path(found))
     site = Path(torch.__file__).resolve().parent.parent
-    for rel in ("nvidia/cu13/bin/ptxas", "nvidia/cuda_nvcc/bin/ptxas"):
-        p = site / rel
+    wheel_rels = (
+        ("nvidia/cu13/bin", "nvidia/cu13/bin/x64", "nvidia/cuda_nvcc/bin", "nvidia/cuda_nvcc/bin/x64")
+        if is_win
+        else ("nvidia/cu13/bin", "nvidia/cuda_nvcc/bin")
+    )
+    for rel in wheel_rels:
+        p = site / rel / exe
         if p.is_file():
             candidates.append(p)
     triton = importlib.util.find_spec("triton")
     if triton is not None and triton.origin:
         triton_bin = Path(triton.origin).parent / "backends" / "nvidia" / "bin"
-        for name in ("ptxas-blackwell", "ptxas"):
+        for name in (bw_exe, exe):
             p = triton_bin / name
             if p.is_file():
                 candidates.append(p)
-    seen: set[Path] = set()
+    seen: set[str] = set()
     out: list[Path] = []
     for p in candidates:
-        rp = p.resolve()
-        if rp not in seen:
-            seen.add(rp)
+        try:
+            rp = p.resolve()
+        except OSError:
+            rp = p
+        key = os.path.normcase(str(rp))
+        if key not in seen:
+            seen.add(key)
             out.append(p)
     return out
 
@@ -509,45 +667,503 @@ def _ptxas(nvrtc_major: int = 0, nvrtc_minor: int = 0) -> tuple[Path, str]:
     return parsed[0][0], parsed[0][3]
 
 
-_DEVICE_RUNTIME_STATUS: dict[int, tuple[bool, str | None]] = {}
+_CDLL_TYPE = ct.CDLL
+_CUDA_SUCCESS = 0
+_CUDA_ERROR_OUT_OF_MEMORY = 2
+_CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8
+_CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT = 9
+_DEFAULT_DYNAMIC_SHARED_LIMIT = 48 * 1024 - 256
+_WIDE_WORDS = {"t2": 16, "t2p5": 20, "t3": 24, "t3p5": 28, "t4": 32, "t5": 40, "t6": 48}
+
+
+class CtypesCudaOomError(RuntimeError):
+    """Raised when the ctypes CUDA driver backend reports CUDA_ERROR_OUT_OF_MEMORY."""
+
+
+def _load_cuda_driver_lib():
+    if sys.platform == "win32":
+        return ct.WinDLL("nvcuda.dll")
+    return ct.CDLL("libcuda.so.1")
+
+
+class _CtypesDriver:
+    """Minimal ctypes wrapper around the CUDA Driver API functions."""
+
+    def __init__(self, lib=None):
+        if lib is None:
+            lib = _load_cuda_driver_lib()
+        self._lib = lib
+        c_void_p = ct.c_void_p
+        c_uint = ct.c_uint
+        c_int = ct.c_int
+        c_char_p = ct.c_char_p
+
+        def _bind(name: str, argtypes: list, restype=c_int):
+            try:
+                fn = getattr(lib, name)
+            except AttributeError as exc:
+                raise RuntimeError(f"Missing CUDA driver symbol {name}") from exc
+            fn.argtypes = argtypes
+            fn.restype = restype
+            return fn
+
+        self.cuCtxGetCurrent = _bind("cuCtxGetCurrent", [ct.POINTER(c_void_p)])
+        self.cuCtxGetDevice = _bind("cuCtxGetDevice", [ct.POINTER(c_int)])
+        self.cuModuleLoadDataEx = _bind(
+            "cuModuleLoadDataEx",
+            [ct.POINTER(c_void_p), c_void_p, c_uint, c_void_p, c_void_p],
+        )
+        self.cuModuleGetFunction = _bind(
+            "cuModuleGetFunction",
+            [ct.POINTER(c_void_p), c_void_p, c_char_p],
+        )
+        self.cuFuncSetAttribute = _bind(
+            "cuFuncSetAttribute",
+            [c_void_p, c_int, c_int],
+        )
+        self.cuLaunchKernel = _bind(
+            "cuLaunchKernel",
+            [
+                c_void_p,
+                c_uint, c_uint, c_uint,
+                c_uint, c_uint, c_uint,
+                c_uint, c_void_p,
+                ct.POINTER(c_void_p), c_void_p,
+            ],
+        )
+        self.cuGetErrorString = _bind(
+            "cuGetErrorString",
+            [c_int, ct.POINTER(c_char_p)],
+        )
+
+    def check(self, result: int, operation: str) -> None:
+        if result == _CUDA_SUCCESS:
+            return
+        msg_ptr = ct.c_char_p()
+        try:
+            self.cuGetErrorString(int(result), ct.byref(msg_ptr))
+        except Exception:
+            msg_ptr = ct.c_char_p(None)
+        msg = msg_ptr.value.decode("utf-8", errors="replace") if msg_ptr.value else "unknown CUDA error"
+        text = f"{operation} failed ({result}): {msg}"
+        if result == _CUDA_ERROR_OUT_OF_MEMORY:
+            raise CtypesCudaOomError(text)
+        raise RuntimeError(text)
+
+
+_CTYPES_DRIVER: _CtypesDriver | None = None
+_CTYPES_DRIVER_LOCK = threading.Lock()
+
+
+def _get_ctypes_driver() -> _CtypesDriver:
+    global _CTYPES_DRIVER
+    drv = _CTYPES_DRIVER
+    if drv is not None:
+        return drv
+    with _CTYPES_DRIVER_LOCK:
+        if _CTYPES_DRIVER is None:
+            _CTYPES_DRIVER = _CtypesDriver()
+        return _CTYPES_DRIVER
+
+
+class _CtypesRuntime:
+    """Pure-Python ctypes CUDA Driver runtime matching C++ fitq_rt_ext.Runtime 1:1."""
+
+    def __init__(self, image: bytes, *, driver: _CtypesDriver | None = None):
+        if isinstance(image, memoryview):
+            image = image.tobytes()
+        elif isinstance(image, bytearray):
+            image = bytes(image)
+        elif not isinstance(image, bytes):
+            raise TypeError(f"Expected bytes image, got {type(image).__name__}")
+        # create_string_buffer(bytes) preserves all bytes including embedded NULs AND appends
+        # a trailing NUL so both ELF cubins and text PTX images are valid for cuModuleLoadDataEx.
+        self._image_buf = ct.create_string_buffer(image)
+        self._driver = driver
+        self._contexts: dict[int, tuple[ct.c_void_p, dict[str, list]]] = {}
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _grid_size(blocks: int) -> int:
+        if blocks < 0 or blocks > 0x7FFFFFFF:
+            raise ValueError("FITQ CUDA grid is too large")
+        return int(blocks)
+
+    def _api(self) -> _CtypesDriver:
+        return self._driver if self._driver is not None else _get_ctypes_driver()
+
+    def _resolve(self, device: int, name: str, shared: int) -> ct.c_void_p:
+        api = self._api()
+        ctx = ct.c_void_p()
+        bound_dev = ct.c_int(-1)
+        api.check(api.cuCtxGetCurrent(ct.byref(ctx)), "cuCtxGetCurrent")
+        if (
+            not ctx.value
+            or api.cuCtxGetDevice(ct.byref(bound_dev)) != _CUDA_SUCCESS
+            or bound_dev.value != device
+        ):
+            # A newly spawned OS thread (e.g. ComfyUI's prompt worker) or a thread whose
+            # driver context belongs to another GPU needs a non-blocking, zero-VRAM Runtime
+            # API call to materialize and bind `device`'s primary context on this thread.
+            torch.cuda.init()
+            torch.cuda.set_device(device)
+            torch.cuda.current_stream(device).query()
+            api.check(api.cuCtxGetCurrent(ct.byref(ctx)), "cuCtxGetCurrent")
+            dev_rc = api.cuCtxGetDevice(ct.byref(bound_dev))
+            if not ctx.value or dev_rc != _CUDA_SUCCESS or bound_dev.value != device:
+                raise RuntimeError(
+                    f"Failed to bind CUDA driver context for device {device} "
+                    f"(ctx={ctx.value}, cuCtxGetDevice rc={dev_rc}, bound_device={bound_dev.value})"
+                )
+        ctx_key = int(ctx.value)
+        with self._lock:
+            entry = self._contexts.get(ctx_key)
+            if entry is None:
+                mod = ct.c_void_p()
+                api.check(
+                    api.cuModuleLoadDataEx(
+                        ct.byref(mod),
+                        ct.cast(self._image_buf, ct.c_void_p),
+                        0,
+                        None,
+                        None,
+                    ),
+                    "cuModuleLoadDataEx",
+                )
+                entry = (mod, {})
+                self._contexts[ctx_key] = entry
+            mod, funcs = entry
+            fn_entry = funcs.get(name)
+            if fn_entry is None:
+                kernel = ct.c_void_p()
+                api.check(
+                    api.cuModuleGetFunction(ct.byref(kernel), mod, name.encode("utf-8")),
+                    name,
+                )
+                if name.startswith("fitq_gemm_sm86_"):
+                    api.cuFuncSetAttribute(
+                        kernel,
+                        _CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                        100,
+                    )
+                fn_entry = [kernel, 0]
+                funcs[name] = fn_entry
+            kernel, opted_in = fn_entry
+            if shared > _DEFAULT_DYNAMIC_SHARED_LIMIT and shared > opted_in:
+                api.check(
+                    api.cuFuncSetAttribute(
+                        kernel,
+                        _CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                        int(shared),
+                    ),
+                    "cuFuncSetAttribute",
+                )
+                fn_entry[1] = int(shared)
+            return kernel
+
+    def _launch(self, name: str, device: int, grid, block, shared: int, params) -> None:
+        with torch.cuda.device(device):
+            stream_ptr = torch.cuda.current_stream(device).cuda_stream
+            kernel = self._resolve(device, name, shared)
+            api = self._api()
+            api.check(
+                api.cuLaunchKernel(
+                    kernel,
+                    int(grid[0]), int(grid[1]), int(grid[2]),
+                    int(block[0]), int(block[1]), int(block[2]),
+                    int(shared),
+                    ct.c_void_p(stream_ptr),
+                    params,
+                    None,
+                ),
+                name,
+            )
+
+    def _launch_args(self, name: str, device: int, grid, block, shared: int, c_args: tuple) -> None:
+        params = (ct.c_void_p * len(c_args))(*(ct.addressof(a) for a in c_args)) if c_args else None
+        self._launch(name, device, grid, block, shared, params)
+
+    def init_device(self, device: int, probe_symbol: str) -> None:
+        with torch.cuda.device(device):
+            _ = torch.cuda.current_stream(device).cuda_stream
+            self._resolve(device, probe_symbol, 0)
+
+    def launch_kernel(self, name: str, device: int, grid, block, shared: int, values) -> None:
+        bufs = [(ct.c_char * len(v)).from_buffer_copy(v) for v in values]
+        params = (ct.c_void_p * len(bufs))(*(ct.addressof(b) for b in bufs)) if bufs else None
+        self._launch(name, device, grid, block, shared, params)
+
+    def dequant_u8(self, device: int, words: int, out: int, tiles: int,
+                   cols: int, code: int, nvals: int) -> None:
+        c_args = (
+            ct.c_size_t(words), ct.c_size_t(out),
+            ct.c_int32(cols), ct.c_int32(code), ct.c_int32(nvals),
+        )
+        self._launch_args("fitq_dequant_tiles_u8", device, (tiles, 1, 1), (64, 1, 1), 0, c_args)
+
+    def dequant_s8(self, device: int, words: int, out: int, cols: int, code: int,
+                   n_start: int, n_chunk: int, words_per_row: int) -> None:
+        words = int(words) + (int(n_start) // 16) * int(words_per_row) * 4
+        c_args = (ct.c_size_t(words), ct.c_size_t(out), ct.c_int32(cols), ct.c_int32(code))
+        if cols % 64 == 0:
+            groups = self._grid_size((n_chunk // 16) * (cols // 64))
+            self._launch_args("fitq_dequant_tiles_s8_c4", device, (groups, 1, 1), (256, 1, 1), 0, c_args)
+        else:
+            tiles = self._grid_size((n_chunk // 16) * (cols // 16))
+            self._launch_args("fitq_dequant_tiles_s8", device, (tiles, 1, 1), (64, 1, 1), 0, c_args)
+
+    def dequant_s8_centered(self, device: int, words: int, out: int, cols: int, code: int,
+                            n_start: int, n_chunk: int, words_per_row: int) -> None:
+        words = int(words) + (int(n_start) // 16) * int(words_per_row) * 4
+        c_args = (ct.c_size_t(words), ct.c_size_t(out), ct.c_int32(cols), ct.c_int32(code))
+        if cols % 64 == 0:
+            groups = self._grid_size((n_chunk // 16) * (cols // 64))
+            self._launch_args("fitq_dequant_tiles_s8_centered_c4", device, (groups, 1, 1), (256, 1, 1), 0, c_args)
+        else:
+            tiles = self._grid_size((n_chunk // 16) * (cols // 16))
+            self._launch_args("fitq_dequant_tiles_s8_centered", device, (tiles, 1, 1), (64, 1, 1), 0, c_args)
+
+    def bf16_rank1_epilogue(self, device: int, src: int, xscale: int, sum_: int,
+                            effscale: int, bias: int, residual: int, out: int,
+                            m: int, n: int, chunk: int, offset: int, residual_stride: int,
+                            neg_rem_centre: float, res_scale: float, res_scales: int,
+                            res_scale_stride: int) -> None:
+        c_args = (
+            ct.c_size_t(src), ct.c_size_t(xscale), ct.c_size_t(sum_), ct.c_size_t(effscale),
+            ct.c_size_t(bias), ct.c_size_t(residual), ct.c_size_t(out),
+            ct.c_int32(n), ct.c_int32(chunk), ct.c_int32(offset), ct.c_int64(residual_stride),
+            ct.c_float(neg_rem_centre), ct.c_float(res_scale), ct.c_size_t(res_scales),
+            ct.c_int32(res_scale_stride),
+        )
+        vec8 = (
+            chunk % 8 == 0 and offset % 8 == 0 and n % 8 == 0
+            and (src % 16 == 0) and (out % 16 == 0) and (effscale % 16 == 0)
+            and (bias == 0 or bias % 16 == 0)
+            and (residual == 0 or (residual % 16 == 0 and residual_stride % 8 == 0))
+            and (res_scales == 0 or res_scale_stride == 0 or res_scales % 16 == 0)
+        )
+        if vec8:
+            col_blocks = ((chunk // 8) + 255) // 256
+            self._launch_args("fitq_bf16_rank1_epilogue_v8", device, (m, col_blocks, 1), (256, 1, 1), 0, c_args)
+            return
+        col_blocks = ((chunk // 4) + 255) // 256
+        self._launch_args("fitq_bf16_rank1_epilogue_v4", device, (m, col_blocks, 1), (256, 1, 1), 0, c_args)
+
+    def int32_epilogue(self, device: int, acc: int, xscale: int, sum_: int,
+                       effscale: int, bias: int, residual: int, out: int,
+                       m: int, n: int, chunk: int, offset: int, residual_stride: int,
+                       dtype: int, bias_dtype: int, residual_dtype: int, shifted_centre: float,
+                       res_scale: float, res_scales: int, res_scale_stride: int) -> None:
+        vec4_bf16 = (
+            dtype == 2
+            and (bias == 0 or (bias_dtype == 2 and bias % 8 == 0))
+            and (residual == 0 or (residual_dtype == 2 and residual % 8 == 0 and residual_stride % 4 == 0))
+            and (res_scales == 0 or res_scale_stride == 0 or res_scales % 16 == 0)
+            and chunk % 4 == 0 and offset % 4 == 0 and n % 4 == 0
+            and (acc % 16 == 0) and (effscale % 16 == 0) and (out % 8 == 0)
+        )
+        if vec4_bf16:
+            c_args = (
+                ct.c_size_t(acc), ct.c_size_t(xscale), ct.c_size_t(sum_), ct.c_size_t(effscale),
+                ct.c_size_t(bias), ct.c_size_t(residual), ct.c_size_t(out),
+                ct.c_int32(n), ct.c_int32(chunk), ct.c_int32(offset), ct.c_int64(residual_stride),
+                ct.c_float(shifted_centre), ct.c_float(res_scale), ct.c_size_t(res_scales),
+                ct.c_int32(res_scale_stride),
+            )
+            col_blocks = ((chunk // 4) + 255) // 256
+            self._launch_args("fitq_int32_epilogue_bf16_v4", device, (m, col_blocks, 1), (256, 1, 1), 0, c_args)
+            return
+        c_args = (
+            ct.c_size_t(acc), ct.c_size_t(xscale), ct.c_size_t(sum_), ct.c_size_t(effscale),
+            ct.c_size_t(bias), ct.c_size_t(residual), ct.c_size_t(out),
+            ct.c_int32(n), ct.c_int32(chunk), ct.c_int32(offset), ct.c_int64(residual_stride),
+            ct.c_int32(dtype), ct.c_int32(bias_dtype), ct.c_int32(residual_dtype),
+            ct.c_float(shifted_centre), ct.c_float(res_scale), ct.c_size_t(res_scales),
+            ct.c_int32(res_scale_stride),
+        )
+        col_blocks = (chunk + 255) // 256
+        self._launch_args("fitq_int32_epilogue", device, (m, col_blocks, 1), (256, 1, 1), 0, c_args)
+
+    def fwht_quant_i8(self, device: int, x: int, signs: int, out: int,
+                      scale: int, sum_: int, scratch: int, rows: int,
+                      cols: int, rot: int, norm: float, dtype: int, act: int) -> None:
+        c_args = (
+            ct.c_size_t(x), ct.c_size_t(signs), ct.c_size_t(out),
+            ct.c_size_t(scale), ct.c_size_t(sum_), ct.c_size_t(scratch),
+            ct.c_int32(cols), ct.c_int32(rot), ct.c_float(norm),
+            ct.c_int32(dtype), ct.c_int32(act),
+        )
+        batch = min(cols, max(rot, 1024)) if scratch else cols
+        shared = (batch + (batch >> 5)) * 4
+        threads = 1024 if batch >= 8192 else (512 if batch >= 4096 else 256)
+        self._launch_args("fitq_fwht_quant_i8", device, (rows, 1, 1), (threads, 1, 1), shared, c_args)
+
+    def gemm_sm86(self, name: str, device: int, x: int, words: int,
+                  xscale: int, sum_: int, effscale: int, bias: int,
+                  residual: int, out: int, m: int, n: int, k: int, dtype: int,
+                  bias_dtype: int, residual_dtype: int, res_scale: float,
+                  res_scales: int, res_scale_stride: int) -> None:
+        c_args = (
+            ct.c_size_t(x), ct.c_size_t(words), ct.c_size_t(xscale), ct.c_size_t(sum_),
+            ct.c_size_t(effscale), ct.c_size_t(bias), ct.c_size_t(residual), ct.c_size_t(out),
+            ct.c_int32(m), ct.c_int32(n), ct.c_int32(k),
+            ct.c_int32(dtype), ct.c_int32(bias_dtype), ct.c_int32(residual_dtype),
+            ct.c_float(res_scale), ct.c_size_t(res_scales), ct.c_int32(res_scale_stride),
+        )
+        small = m <= 64 or k % 64 != 0
+        if not small and n >= 256 and m >= 256 and (dtype != 2 or (out & 3) == 0):
+            words_w = _WIDE_WORDS.get(name.rsplit("_", 1)[-1], 32)
+            smem = 3 * (128 * 16 + 16 * 4 * words_w) * 4
+            tiles = self._grid_size(((n + 255) // 256) * ((m + 127) // 128))
+            self._launch_args(f"{name}_wide", device, (tiles, 1, 1), (256, 1, 1), smem, c_args)
+            return
+        bm = 64 if small else 128
+        tiles = self._grid_size(((n + 63) // 64) * ((m + bm - 1) // bm))
+        self._launch_args(f"{name}_small" if small else name, device, (tiles, 1, 1), (2 * bm, 1, 1), 0, c_args)
+
+    def inv_hadamard(self, device: int, inp: int, signs: int, bias: int,
+                     residual: int, out: int, rows: int, cols: int, rot: int,
+                     norm: float, in_dtype: int, out_dtype: int, bias_dtype: int,
+                     residual_dtype: int, res_scale: float, res_scales: int,
+                     res_scale_stride: int) -> None:
+        c_args = (
+            ct.c_size_t(inp), ct.c_size_t(signs), ct.c_size_t(bias), ct.c_size_t(residual),
+            ct.c_size_t(out), ct.c_int32(cols), ct.c_int32(rot), ct.c_float(norm),
+            ct.c_int32(in_dtype), ct.c_int32(out_dtype), ct.c_int32(bias_dtype),
+            ct.c_int32(residual_dtype), ct.c_float(res_scale), ct.c_size_t(res_scales),
+            ct.c_int32(res_scale_stride),
+        )
+        tiles = self._grid_size((cols // rot) * rows)
+        self._launch_args("fitq_inv_hadamard", device, (tiles, 1, 1), (rot, 1, 1), rot * 4, c_args)
+
+
+class _CtypesExtension:
+    Runtime = _CtypesRuntime
+    CudaOomError = CtypesCudaOomError
+
+
+_CTYPES_EXT = _CtypesExtension()
+
+
+_CPP_EXT_FAILED = False
+_OOM_ERROR_TYPES_CACHE: tuple[type[BaseException], ...] | None = None
+_NVRTC_LIB = None
+_NVRTC_LOCK = threading.Lock()
+
+
+def _force_ctypes_env() -> bool:
+    return os.environ.get("FITQ_USE_CTYPES", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+@lru_cache(maxsize=1)
+def _cpp_toolchain_available() -> bool:
+    if sys.platform != "linux" or shutil.which("g++") is None:
+        return False
+    py_inc = sysconfig.get_path("include")
+    if not py_inc or not (Path(py_inc) / "Python.h").is_file():
+        return False
+    try:
+        _find_cuda_lib(_cuda_sonames("libcudart"))
+    except FileNotFoundError:
+        return False
+    return any((d / "cuda_runtime.h").is_file() for d in _cuda_include_dirs())
+
+
+def _use_ctypes_backend() -> bool:
+    if sys.platform == "win32":
+        return True
+    if _force_ctypes_env():
+        return True
+    if _CPP_EXT_FAILED:
+        return True
+    return not _cpp_toolchain_available()
+
+
+def _nvrtc_supports_cubin(lib) -> bool:
+    """Return True when the NVRTC library genuinely exposes direct CUBIN emission."""
+    if isinstance(lib, _CDLL_TYPE):
+        return hasattr(lib, "nvrtcGetCUBINSize") and hasattr(lib, "nvrtcGetCUBIN")
+    for sym in ("nvrtcGetCUBINSize", "nvrtcGetCUBIN"):
+        if sym in getattr(lib, "__dict__", {}):
+            val = lib.__dict__[sym]
+        elif any(sym in cls.__dict__ for cls in type(lib).__mro__):
+            val = getattr(lib, sym)
+        else:
+            return False
+        if not callable(val):
+            return False
+    return True
+
+
+_DEVICE_RUNTIME_STATUS: dict[tuple[int, str], tuple[bool, str | None]] = {}
 
 
 def oom_error_types() -> tuple[type[BaseException], ...]:
-    """Return PyTorch and FITQ CUDA driver OOM exception classes."""
+    """Return PyTorch and FITQ CUDA driver OOM exception classes (O(1) hot path)."""
+    global _OOM_ERROR_TYPES_CACHE
+    if _use_ctypes_backend():
+        return (torch.OutOfMemoryError, CtypesCudaOomError)
+    cached = _OOM_ERROR_TYPES_CACHE
+    if cached is not None:
+        return cached
+    types: list[type[BaseException]] = [torch.OutOfMemoryError, CtypesCudaOomError]
     try:
         ext = _extension()
         drv_oom = getattr(ext, "CudaOomError", None)
-        if drv_oom is not None:
-            return (torch.OutOfMemoryError, drv_oom)
+        if drv_oom is not None and drv_oom not in types:
+            types.append(drv_oom)
     except Exception:
         pass
-    return (torch.OutOfMemoryError,)
+    result = tuple(types)
+    _OOM_ERROR_TYPES_CACHE = result
+    return result
 
 
 _VERIFIED_RUNTIMES: dict[tuple[int, str], object] = {}
+_VERIFIED_RUNTIME_LOCKS: dict[tuple[int, str], threading.Lock] = {}
+_VERIFIED_RUNTIME_LOCKS_GUARD = threading.Lock()
+
+
+def _get_verified_runtime_lock(cache_key: tuple[int, str]) -> threading.Lock:
+    with _VERIFIED_RUNTIME_LOCKS_GUARD:
+        lock = _VERIFIED_RUNTIME_LOCKS.get(cache_key)
+        if lock is None:
+            lock = threading.Lock()
+            _VERIFIED_RUNTIME_LOCKS[cache_key] = lock
+        return lock
 
 
 @lru_cache(maxsize=1)
 def _toolchain_available() -> bool:
-    """Return True when a coherent, NVRTC-compatible Linux JIT toolchain is available."""
-    if sys.platform != "linux" or shutil.which("g++") is None:
+    """Return True when a usable FITQ CUDA JIT toolchain (Linux or Windows) is available."""
+    if sys.platform == "win32":
+        try:
+            _cache()
+            _get_ctypes_driver()
+            lib = _nvrtc()
+            major, minor = ct.c_int(), ct.c_int()
+            _check_nvrtc(lib, lib.nvrtcVersion(ct.byref(major), ct.byref(minor)))
+        except (FileNotFoundError, OSError, RuntimeError):
+            return False
+        return True
+    if sys.platform != "linux":
         return False
     try:
         _cache()
-        _find_cuda_lib(_cuda_sonames("libcudart"))
-        if not any((d / "cuda_runtime.h").is_file() for d in _cuda_include_dirs()):
-            return False
+        if _force_ctypes_env() or not _cpp_toolchain_available():
+            _get_ctypes_driver()
         lib = _nvrtc()
         major, minor = ct.c_int(), ct.c_int()
         _check_nvrtc(lib, lib.nvrtcVersion(ct.byref(major), ct.byref(minor)))
-        _ptxas(major.value, minor.value)
+        if not _nvrtc_supports_cubin(lib):
+            _ptxas(major.value, minor.value)
     except (FileNotFoundError, OSError, RuntimeError, subprocess.SubprocessError):
         return False
     return True
 
 
 def is_toolchain_available() -> bool:
-    """Return True when the Linux NVRTC/g++ JIT toolchain is present."""
+    """Return True when the FITQ CUDA JIT toolchain is present (Linux or Windows)."""
     return _toolchain_available()
 
 
@@ -605,10 +1221,22 @@ def is_runtime_available(device: torch.device | None = None) -> bool:
 
 
 def _clear_runtime_available_cache() -> None:
+    global _CTYPES_DRIVER, _NVRTC_LIB, _CPP_EXT_FAILED, _OOM_ERROR_TYPES_CACHE
     _toolchain_available.cache_clear()
+    _cpp_toolchain_available.cache_clear()
     _DEVICE_RUNTIME_STATUS.clear()
     _VERIFIED_RUNTIMES.clear()
+    with _VERIFIED_RUNTIME_LOCKS_GUARD:
+        _VERIFIED_RUNTIME_LOCKS.clear()
     _CUTLASS_UNSUPPORTED.clear()
+    _runtime.cache_clear()
+    _source_runtime.cache_clear()
+    _CPP_EXT_FAILED = False
+    _OOM_ERROR_TYPES_CACHE = None
+    with _CTYPES_DRIVER_LOCK:
+        _CTYPES_DRIVER = None
+    with _NVRTC_LOCK:
+        _NVRTC_LIB = None
 
 
 is_runtime_available.cache_clear = _clear_runtime_available_cache
@@ -621,6 +1249,19 @@ def _key(source, *settings):
     return digest.hexdigest()[:32]
 
 
+def _write_cached_bytes(target: Path, data: bytes) -> None:
+    if target.is_file():
+        return
+    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+        out = Path(temp) / target.name
+        out.write_bytes(data)
+        try:
+            os.replace(out, target)
+        except PermissionError:
+            if not target.is_file():
+                raise
+
+
 def _build_cached(target, command, files=None):
     if target.is_file():
         return
@@ -630,15 +1271,19 @@ def _build_cached(target, command, files=None):
             (directory / name).write_bytes(data)
         output = directory / target.name
         subprocess.run([*command, "-o", str(output)], cwd=directory, check=True)
-        os.replace(output, target)
+        try:
+            os.replace(output, target)
+        except PermissionError:
+            if not target.is_file():
+                raise
 
 
 @lru_cache(maxsize=1)
-def _extension():
+def _cpp_extension():
     if os.name != "posix":
         raise RuntimeError(
-            "ComfyUI-FITQ NVRTC/g++ runtime builder currently supports Linux (POSIX) only; "
-            "CPU/PyTorch eager fallback remains available."
+            "C++ fitq_rt_ext builder supports Linux (POSIX) only; "
+            "use the pure-Python ctypes CUDA driver runtime on Windows."
         )
     if shutil.which("g++") is None:
         raise FileNotFoundError("g++ not found on PATH; install g++ to compile the FITQ CUDA runtime wrapper.")
@@ -665,9 +1310,25 @@ def _extension():
     return module
 
 
-def _nvrtc():
-    nvrtc_path = _find_cuda_lib(_cuda_sonames("libnvrtc"))
-    lib = ct.CDLL(str(nvrtc_path))
+def _extension():
+    """Return the active CUDA runtime backend (C++ fitq_rt_ext on Linux, ctypes on Windows/fallback)."""
+    global _CPP_EXT_FAILED, _OOM_ERROR_TYPES_CACHE
+    if _use_ctypes_backend():
+        return _CTYPES_EXT
+    try:
+        return _cpp_extension()
+    except (FileNotFoundError, OSError, ImportError, subprocess.SubprocessError):
+        _CPP_EXT_FAILED = True
+        _OOM_ERROR_TYPES_CACHE = None
+        try:
+            _get_ctypes_driver()
+            return _CTYPES_EXT
+        except Exception:
+            pass
+        raise
+
+
+def _bind_nvrtc_symbols(lib):
     ptr, string, size = ct.c_void_p, ct.c_char_p, ct.c_size_t
     signatures = {
         "nvrtcVersion": [ct.POINTER(ct.c_int), ct.POINTER(ct.c_int)],
@@ -682,14 +1343,79 @@ def _nvrtc():
         "nvrtcGetErrorString": [ct.c_int],
     }
     for name, args in signatures.items():
-        getattr(lib, name).argtypes = args
+        try:
+            fn = getattr(lib, name)
+        except AttributeError as exc:
+            raise RuntimeError(f"Missing NVRTC symbol {name}") from exc
+        fn.argtypes = args
+        if name != "nvrtcGetErrorString":
+            fn.restype = ct.c_int
     lib.nvrtcGetErrorString.restype = string
+    for opt_name, opt_args in (
+        ("nvrtcGetCUBINSize", [ptr, ct.POINTER(size)]),
+        ("nvrtcGetCUBIN", [ptr, ptr]),
+    ):
+        fn = getattr(lib, opt_name, None)
+        if fn is not None:
+            fn.argtypes = opt_args
+            fn.restype = ct.c_int
     return lib
+
+
+def _probe_nvrtc_compile(lib) -> None:
+    """Verify NVRTC and its builtins DLL can compile a minimal 1-line kernel."""
+    _nvrtc_ptx(
+        lib,
+        b'extern "C" __global__ void _fitq_probe(){}',
+        (b"--gpu-architecture=compute_80",),
+        "_fitq_probe.cu",
+    )
+
+
+def _nvrtc():
+    global _NVRTC_LIB
+    cached = _NVRTC_LIB
+    if cached is not None:
+        return cached
+    with _NVRTC_LOCK:
+        if _NVRTC_LIB is not None:
+            return _NVRTC_LIB
+        if sys.platform == "win32":
+            cands = _windows_nvrtc_candidates()
+            if not cands:
+                raise FileNotFoundError(
+                    f"Could not locate nvrtc64_*.dll in {_windows_nvrtc_dirs()}. "
+                    "Install PyTorch with CUDA or the NVIDIA CUDA NVRTC package."
+                )
+            failures: list[str] = []
+            for nvrtc_path in cands:
+                try:
+                    _register_dll_directory(nvrtc_path.parent)
+                    for bpath in _matching_windows_builtins(nvrtc_path):
+                        try:
+                            _NVRTC_BUILTIN_HANDLES.append(ct.CDLL(str(bpath)))
+                        except OSError:
+                            pass
+                    lib = _bind_nvrtc_symbols(ct.CDLL(str(nvrtc_path)))
+                    _probe_nvrtc_compile(lib)
+                    _NVRTC_LIB = lib
+                    return lib
+                except (OSError, RuntimeError, FileNotFoundError) as exc:
+                    failures.append(f"{nvrtc_path}: {exc}")
+            raise RuntimeError(
+                "Failed to load a working Windows NVRTC DLL:\n  " + "\n  ".join(failures)
+            )
+        nvrtc_path = _find_cuda_lib(_cuda_sonames("libnvrtc"))
+        lib = _bind_nvrtc_symbols(ct.CDLL(str(nvrtc_path)))
+        _NVRTC_LIB = lib
+        return lib
 
 
 def _check_nvrtc(lib, result):
     if result:
-        raise RuntimeError(lib.nvrtcGetErrorString(result).decode())
+        raw = lib.nvrtcGetErrorString(int(result))
+        msg = raw.decode(errors="replace") if raw else f"unknown NVRTC error ({result})"
+        raise RuntimeError(msg)
 
 
 def _nvrtc_ptx(lib, source, options, source_name="fitq_kernels.cu"):
@@ -705,7 +1431,7 @@ def _nvrtc_ptx(lib, source, options, source_name="fitq_kernels.cu"):
             _check_nvrtc(lib, lib.nvrtcGetProgramLogSize(program, ct.byref(size)))
             log = ct.create_string_buffer(size.value)
             _check_nvrtc(lib, lib.nvrtcGetProgramLog(program, log))
-            raise RuntimeError(f"NVRTC compilation failed\n{log.value.decode()}")
+            raise RuntimeError(f"NVRTC compilation failed\n{log.value.decode(errors='replace')}")
         _check_nvrtc(lib, lib.nvrtcGetPTXSize(program, ct.byref(size)))
         ptx = ct.create_string_buffer(size.value)
         _check_nvrtc(lib, lib.nvrtcGetPTX(program, ptx))
@@ -714,16 +1440,64 @@ def _nvrtc_ptx(lib, source, options, source_name="fitq_kernels.cu"):
         lib.nvrtcDestroyProgram(ct.byref(program))
 
 
+def _nvrtc_cubin(lib, source, options, source_name="fitq_kernels.cu") -> bytes:
+    program = ct.c_void_p()
+    _check_nvrtc(lib, lib.nvrtcCreateProgram(
+        ct.byref(program), source, source_name.encode(), 0, None, None
+    ))
+    try:
+        flags = (ct.c_char_p * len(options))(*options)
+        result = lib.nvrtcCompileProgram(program, len(flags), flags)
+        size = ct.c_size_t()
+        if result:
+            _check_nvrtc(lib, lib.nvrtcGetProgramLogSize(program, ct.byref(size)))
+            log = ct.create_string_buffer(size.value)
+            _check_nvrtc(lib, lib.nvrtcGetProgramLog(program, log))
+            raise RuntimeError(f"NVRTC CUBIN compilation failed\n{log.value.decode(errors='replace')}")
+        _check_nvrtc(lib, lib.nvrtcGetCUBINSize(program, ct.byref(size)))
+        if size.value == 0:
+            raise RuntimeError("NVRTC returned an empty CUBIN")
+        cubin = ct.create_string_buffer(size.value)
+        _check_nvrtc(lib, lib.nvrtcGetCUBIN(program, cubin))
+        return cubin.raw
+    finally:
+        lib.nvrtcDestroyProgram(ct.byref(program))
+
+
 def build_cubin(source_name="fitq_kernels.cu", *, arch=86) -> Path:
-    """Compile a cubin, defaulting to SM86. This step can run without a GPU."""
+    """Compile a cubin, defaulting to SM86. Uses direct NVRTC CUBIN (no ptxas), falling back to ptxas."""
     source_path = _SOURCE / source_name
     source = source_path.read_bytes()
-    options = (f"--gpu-architecture=compute_{arch}".encode(), b"--std=c++17", b"--fmad=false",
-               b"--prec-div=true", b"--ftz=false")
     nvrtc = _nvrtc()
     major, minor = ct.c_int(), ct.c_int()
     _check_nvrtc(nvrtc, nvrtc.nvrtcVersion(ct.byref(major), ct.byref(minor)))
-    assembler, assembler_version = _ptxas(major.value, minor.value)
+
+    nvrtc_cubin_exc: Exception | None = None
+    if _nvrtc_supports_cubin(nvrtc):
+        sm_options = (
+            f"--gpu-architecture=sm_{arch}".encode(), b"--std=c++17", b"--fmad=false",
+            b"--prec-div=true", b"--ftz=false",
+        )
+        key = _key(source, major.value, minor.value, "nvrtc_cubin", *sm_options)
+        target = _cache() / f"{source_path.stem}-sm{arch}-{key}.cubin"
+        if target.is_file():
+            return target
+        try:
+            cubin = _nvrtc_cubin(nvrtc, source, sm_options, source_path.name)
+            _write_cached_bytes(target, cubin)
+            return target
+        except Exception as exc:
+            nvrtc_cubin_exc = exc
+
+    # Fallback: compile PTX with NVRTC and assemble with ptxas (e.g. older NVRTC or ptxas-blackwell).
+    options = (f"--gpu-architecture=compute_{arch}".encode(), b"--std=c++17", b"--fmad=false",
+               b"--prec-div=true", b"--ftz=false")
+    try:
+        assembler, assembler_version = _ptxas(major.value, minor.value)
+    except FileNotFoundError:
+        if nvrtc_cubin_exc is not None:
+            raise nvrtc_cubin_exc
+        raise
     # When falling back to a slightly older ptxas (>= 12.9) with NVRTC 13.x, clamp PTX 9.x
     # header to the highest PTX ISA that ptxas release accepts (kernels only use PTX <= 8.8 ops).
     ptx_version = None
@@ -756,10 +1530,7 @@ def build_ptx(source_name="fitq_kernels.cu", *, arch=80) -> Path:
     target = _cache() / f"{source_path.stem}-compute{arch}-{key}.ptx"
     if not target.is_file():
         ptx = _nvrtc_ptx(nvrtc, source, options, source_path.name)
-        with tempfile.TemporaryDirectory(dir=target.parent) as temp:
-            out = Path(temp) / target.name
-            out.write_bytes(ptx)
-            os.replace(out, target)
+        _write_cached_bytes(target, ptx)
     return target
 
 
@@ -799,44 +1570,58 @@ def _load_verified_runtime(
     cached = _VERIFIED_RUNTIMES.get(cache_key)
     if cached is not None:
         return cached
-    cap = torch.cuda.get_device_capability(dev)
-    if cap < (8, 0):
-        raise RuntimeError(f"FITQ CUDA kernels require SM80+, got SM{cap[0]}{cap[1]}")
-    arch = _device_arch(dev)
-    ext = _extension()
-    last_exc: Exception | None = None
-    # 1. Native / same-major cubin path (fast, pre-assembled by ptxas).
-    for target_arch in _compatible_cubin_arches(arch):
-        try:
-            rt = ext.Runtime(build_cubin(source_name, arch=target_arch).read_bytes())
-            rt.init_device(idx, probe_symbol)
-            _VERIFIED_RUNTIMES[cache_key] = rt
-            return rt
-        except Exception as exc:
-            last_exc = exc
-    # 2. Forward-compatible PTX driver-JIT path (e.g. SM90/SM120 when ptxas lacks native target).
-    for ptx_arch in _ptx_fallback_arches(arch):
-        try:
-            rt = ext.Runtime(build_ptx(source_name, arch=ptx_arch).read_bytes())
-            rt.init_device(idx, probe_symbol)
-            _VERIFIED_RUNTIMES[cache_key] = rt
-            return rt
-        except Exception as exc:
-            last_exc = exc
-    raise last_exc
+    with _get_verified_runtime_lock(cache_key):
+        cached = _VERIFIED_RUNTIMES.get(cache_key)
+        if cached is not None:
+            return cached
+        cap = torch.cuda.get_device_capability(dev)
+        if cap < (8, 0):
+            raise RuntimeError(f"FITQ CUDA kernels require SM80+, got SM{cap[0]}{cap[1]}")
+        arch = _device_arch(dev)
+        ext = _extension()
+        oom_types = oom_error_types()
+        last_exc: Exception | None = None
+        # 1. Native / same-major cubin path (direct NVRTC CUBIN or ptxas fallback).
+        for target_arch in _compatible_cubin_arches(arch):
+            try:
+                rt = ext.Runtime(build_cubin(source_name, arch=target_arch).read_bytes())
+                rt.init_device(idx, probe_symbol)
+                _VERIFIED_RUNTIMES[cache_key] = rt
+                return rt
+            except oom_types:
+                raise
+            except Exception as exc:
+                last_exc = exc
+        # 2. Forward-compatible PTX driver-JIT path (e.g. SM90/SM120 when NVRTC/ptxas lacks native target).
+        for ptx_arch in _ptx_fallback_arches(arch):
+            try:
+                rt = ext.Runtime(build_ptx(source_name, arch=ptx_arch).read_bytes())
+                rt.init_device(idx, probe_symbol)
+                _VERIFIED_RUNTIMES[cache_key] = rt
+                return rt
+            except oom_types:
+                raise
+            except Exception as exc:
+                last_exc = exc
+        raise last_exc
 
 
 @lru_cache(maxsize=None)
 def _runtime(arch=86):
+    oom_types = oom_error_types()
     last_exc = None
     for target_arch in _compatible_cubin_arches(arch):
         try:
             return _extension().Runtime(build_cubin(arch=target_arch).read_bytes())
+        except oom_types:
+            raise
         except Exception as exc:
             last_exc = exc
     for ptx_arch in _ptx_fallback_arches(arch):
         try:
             return _extension().Runtime(build_ptx(arch=ptx_arch).read_bytes())
+        except oom_types:
+            raise
         except Exception as exc:
             last_exc = exc
     raise last_exc

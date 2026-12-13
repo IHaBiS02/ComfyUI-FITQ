@@ -336,7 +336,7 @@ def fitq_dequantize(streams, s_row, code, unit, rot_in, rot_out, sign_in, sign_o
 
 def _eager_fitq_linear(x, streams, s_row, spec, unit, rot_in, rot_out, sign_in, sign_out,
                        bias, input_act, residual, residual_scale, out_dtype):
-    """Chunked eager FITQ linear for CPU, SM<80, Windows, or autograd (bounds FP32 scratch to ~8 MiB)."""
+    """Chunked eager FITQ linear for CPU, SM<80, unavailable CUDA JIT runtime, or autograd (bounds FP32 scratch to ~8 MiB)."""
     x_act = _eager_activation(x, input_act)
     n = s_row.numel()
     k = streams.shape[1] // spec.W * 16
