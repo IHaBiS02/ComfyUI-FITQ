@@ -53,6 +53,8 @@ INCLUDE_NVFP4="${INCLUDE_NVFP4:-1}"
 INSTALL_LPIPS="${INSTALL_LPIPS:-1}"
 CLEANUP_BENCH_MODELS="${CLEANUP_BENCH_MODELS:-1}"
 UPLOAD_REPORT="${UPLOAD_REPORT:-0}"
+UPLOAD_SAMPLES="${UPLOAD_SAMPLES:-0}"
+AUTO_STOP_POD="${AUTO_STOP_POD:-0}"
 EXTRA_HF_MODELS="${EXTRA_HF_MODELS:-}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 
@@ -337,16 +339,20 @@ for T in ${TARGETS}; do
         GPU_SLUG="$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n 1 | tr '[:upper:]' '[:lower:]' | sed -E 's/nvidia //g; s/geforce //g; s/[^a-z0-9]+/-/g; s/^-+|-+$//g')"
         GPU_SLUG="${GPU_SLUG:-gpu}"
         echo ">>> Uploading benchmark report & comparison grid to ${OUR_REPO}/benchmarks/${T}_${GPU_SLUG}..."
-        "${PYTHON_BIN}" - "${OUR_REPO}" "${T_OUT}" "${T}_${GPU_SLUG}" <<'PY'
+        "${PYTHON_BIN}" - "${OUR_REPO}" "${T_OUT}" "${T}_${GPU_SLUG}" "${UPLOAD_SAMPLES}" <<'PY'
 import sys
 from pathlib import Path
 from huggingface_hub import HfApi, CommitOperationAdd
-repo, out_dir, target = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
+repo, out_dir, target, upload_samples = sys.argv[1], Path(sys.argv[2]), sys.argv[3], sys.argv[4] == "1"
 ops = []
 for name in ("benchmark_report.md", "benchmark_results.json", "compare_grid.webp"):
     p = out_dir / name
     if p.is_file():
         ops.append(CommitOperationAdd(path_in_repo=f"benchmarks/{target}/{name}", path_or_fileobj=str(p)))
+if upload_samples:
+    for p in sorted(out_dir.iterdir()):
+        if p.is_file() and p.name != "compare_grid.webp" and p.suffix.lower() in (".webp", ".mp4"):
+            ops.append(CommitOperationAdd(path_in_repo=f"benchmarks/{target}/samples/{p.name}", path_or_fileobj=str(p)))
 if ops:
     HfApi().create_commit(repo_id=repo, repo_type="model", operations=ops, commit_message=f"Add {target} multi-format comparison benchmark")
     print(f"Uploaded {len(ops)} benchmark files to {repo}/benchmarks/{target}/")
@@ -366,3 +372,25 @@ echo ""
 echo "=== [3/3] ALL BENCHMARKS COMPLETE! ==="
 echo "Reports & comparison grids saved under: ${BENCH_OUT_ROOT}"
 ls -lh "${BENCH_OUT_ROOT}"/*/*.md "${BENCH_OUT_ROOT}"/*/*.webp 2>/dev/null || true
+
+if [[ "${AUTO_STOP_POD}" == "1" ]]; then
+    echo ">>> AUTO_STOP_POD=1: stopping cloud instance to avoid idle billing..."
+    if [[ -n "${RUNPOD_POD_ID:-}" ]] && command -v runpodctl >/dev/null 2>&1; then
+        runpodctl stop pod "${RUNPOD_POD_ID}" || true
+    elif [[ -n "${CONTAINER_ID:-}" ]]; then
+        if command -v vastai >/dev/null 2>&1; then
+            if [[ -n "${CONTAINER_API_KEY:-}" ]]; then
+                vastai --api-key "${CONTAINER_API_KEY}" stop instance "${CONTAINER_ID}" || true
+            else
+                vastai stop instance "${CONTAINER_ID}" || true
+            fi
+        elif [[ -n "${CONTAINER_API_KEY:-}" ]]; then
+            curl -fsSL -X PUT -H "Authorization: Bearer ${CONTAINER_API_KEY}" \
+                -H "Content-Type: application/json" \
+                "https://console.vast.ai/api/v1/instances/${CONTAINER_ID}/" \
+                -d '{"state":"stopped"}' || true
+        fi
+    else
+        echo "WARNING: Neither RUNPOD_POD_ID nor Vast.ai CONTAINER_ID detected; skipping auto-stop." >&2
+    fi
+fi
