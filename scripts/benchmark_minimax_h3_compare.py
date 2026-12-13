@@ -157,11 +157,41 @@ def _load_gguf_model(comfy_dir: Path, model_path: Path):
     nodes_mod = importlib.import_module(f"{pkg_name}.nodes")
 
     import inspect
+    import re
+    import types
     ops = ops_mod.GGMLOps()
     ops.Linear.dequant_dtype = None
     ops.Linear.patch_dtype = None
 
-    loaded = loader_mod.gguf_sd_loader(str(model_path))
+    # city96/ComfyUI-GGUF does not yet list MiniMax-H3 in IMG_ARCH_LIST or tools/convert.py detect_arch,
+    # even though ComfyUI's load_diffusion_model_state_dict natively detects MiniMaxH3 from tensor keys.
+    if hasattr(loader_mod, "IMG_ARCH_LIST") and isinstance(loader_mod.IMG_ARCH_LIST, set):
+        loader_mod.IMG_ARCH_LIST.update({"minimax_h3", "minimax", "minimax_h3_video", "minimax_h3_image"})
+    try:
+        convert_mod = importlib.import_module(f"{pkg_name}.tools.convert")
+        orig_detect_arch = getattr(convert_mod, "detect_arch", None)
+        if callable(orig_detect_arch):
+            def _patched_detect_arch(state_dict_keys):
+                try:
+                    return orig_detect_arch(state_dict_keys)
+                except Exception:
+                    if any("video_patch_proj" in k or "adaln_proj" in k for k in state_dict_keys):
+                        return types.SimpleNamespace(arch="minimax_h3")
+                    raise
+            convert_mod.detect_arch = _patched_detect_arch
+    except Exception:
+        pass
+
+    try:
+        loaded = loader_mod.gguf_sd_loader(str(model_path))
+    except ValueError as exc:
+        msg = str(exc)
+        m_arch = re.search(r"Unexpected architecture type in GGUF file:\s*'([^']+)'", msg)
+        if m_arch and hasattr(loader_mod, "IMG_ARCH_LIST") and isinstance(loader_mod.IMG_ARCH_LIST, set):
+            loader_mod.IMG_ARCH_LIST.add(m_arch.group(1))
+            loaded = loader_mod.gguf_sd_loader(str(model_path))
+        else:
+            raise
     if isinstance(loaded, tuple):
         sd, extra = loaded[0], (loaded[1] if len(loaded) > 1 and isinstance(loaded[1], dict) else {})
     else:
