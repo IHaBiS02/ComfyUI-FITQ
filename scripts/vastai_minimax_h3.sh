@@ -29,7 +29,7 @@ fi
 echo "=== [1/4] Checking GPU & installing lightweight deps ==="
 nvidia-smi --query-gpu=name,memory.total,compute_cap --format=csv,noheader
 pip install -q --upgrade "huggingface_hub[hf_transfer]" safetensors numpy
-export HF_HUB_ENABLE_HF_TRANSFER=1
+export HF_XET_HIGH_PERFORMANCE=1
 
 SRC_DIR="${WORK_DIR}/src/${MODEL}"
 OUT_DIR="${WORK_DIR}/out"

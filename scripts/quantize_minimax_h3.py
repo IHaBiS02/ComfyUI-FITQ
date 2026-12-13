@@ -92,16 +92,17 @@ def _select_h3_code(
 
 
 class _ShardedWriter:
-    """Streams output tensors into max_shard_bytes safetensors shards + index.json."""
+    """Streams output tensors into a staged sibling directory, then publishes shards atomically."""
 
     def __init__(self, out_dir: Path, max_shard_bytes: int, metadata: dict):
-        self.out_dir = out_dir
-        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.out_dir = out_dir.resolve()
+        self.out_dir.parent.mkdir(parents=True, exist_ok=True)
         self.max_shard_bytes = max_shard_bytes
         self.metadata = metadata
         self.weight_map: dict[str, str] = {}
         self.shard_files: list[Path] = []
-        self._tmp_dir = Path(tempfile.mkdtemp(dir=out_dir, prefix=".h3-work-"))
+        self._tmp_dir = Path(tempfile.mkdtemp(dir=self.out_dir.parent, prefix=".h3-work-"))
+        self._stage_dir = Path(tempfile.mkdtemp(dir=self.out_dir.parent, prefix=".h3-stage-"))
         self._payload = None
         self._writer = None
         self._open_new_shard()
@@ -134,8 +135,9 @@ class _ShardedWriter:
             self._payload.close()
             self._payload = None
         shutil.rmtree(self._tmp_dir, ignore_errors=True)
+        shutil.rmtree(self._stage_dir, ignore_errors=True)
 
-    def finish(self) -> int:
+    def finish(self, extra_files: list[tuple[Path, str]] | None = None) -> int:
         self._flush_shard()
         total = len(self.shard_files)
         total_bytes = 0
@@ -145,19 +147,56 @@ class _ShardedWriter:
                 "model.safetensors" if total == 1
                 else f"model-{i + 1:05d}-of-{total:05d}.safetensors"
             )
-            final_path = self.out_dir / final_name
-            os.replace(tmp_out, final_path)
-            total_bytes += final_path.stat().st_size
+            staged_path = self._stage_dir / final_name
+            os.replace(tmp_out, staged_path)
+            total_bytes += staged_path.stat().st_size
             rename_map[f"__SHARD_{i}__"] = final_name
 
         if total > 1:
             final_wmap = {k: rename_map[v] for k, v in self.weight_map.items()}
             index_obj = {"metadata": {"total_size": total_bytes}, "weight_map": final_wmap}
-            (self.out_dir / "model.safetensors.index.json").write_text(
+            (self._stage_dir / "model.safetensors.index.json").write_text(
                 json.dumps(index_obj, indent=2, sort_keys=True), encoding="utf-8"
             )
+        for src_file, dst_name in (extra_files or ()):
+            if src_file.is_file():
+                shutil.copy2(src_file, self._stage_dir / dst_name)
+
         shutil.rmtree(self._tmp_dir, ignore_errors=True)
+        backup_dir = None
+        try:
+            if self.out_dir.exists():
+                backup_dir = Path(tempfile.mkdtemp(dir=self.out_dir.parent, prefix=".h3-old-"))
+                backup_dir.rmdir()
+                os.replace(self.out_dir, backup_dir)
+            os.replace(self._stage_dir, self.out_dir)
+        except Exception:
+            if backup_dir is not None and backup_dir.exists() and not self.out_dir.exists():
+                os.replace(backup_dir, self.out_dir)
+            shutil.rmtree(self._stage_dir, ignore_errors=True)
+            raise
+        if backup_dir is not None:
+            shutil.rmtree(backup_dir, ignore_errors=True)
         return total_bytes
+
+
+def _validate_non_overlapping_paths(source: Path, shards: list[Path], destination: Path, *, sharded: bool) -> None:
+    """Reject destinations that would overwrite source files or overlap source directories."""
+    src_res = source.resolve()
+    dst_res = destination.resolve()
+    shard_res = [p.resolve() for p in shards]
+    if dst_res == src_res or dst_res in shard_res:
+        raise ValueError(f"Destination {destination} must not overwrite source {source}")
+    if sharded:
+        for sp in shard_res:
+            if dst_res == sp.parent or dst_res in sp.parents or sp in dst_res.parents:
+                raise ValueError(
+                    f"Sharded destination directory {destination} overlaps source checkpoint {sp}"
+                )
+        if src_res.is_dir() and (src_res in dst_res.parents or dst_res in src_res.parents):
+            raise ValueError(
+                f"Sharded destination directory {destination} overlaps source directory {source}"
+            )
 
 
 @torch.no_grad()
@@ -178,8 +217,11 @@ def quantize_minimax_h3(
     sharded: bool = False,
     max_shard_gb: float = 4.5,
     dry_run: bool = False,
+    cholesky_dtype: str = "auto",
 ) -> dict:
     shards, weight_map = _discover_shards(source)
+    if not dry_run:
+        _validate_non_overlapping_paths(source, shards, destination, sharded=sharded)
     all_keys = sorted(weight_map.keys())
     detected = detect_architecture(all_keys)
     arch = detected if detected in ("minimax_h3", "minimax_h3_image") else "minimax_h3"
@@ -284,7 +326,7 @@ def quantize_minimax_h3(
                     if fmt == "fitq":
                         q = quantize_matrix(
                             tensor, sel, H=h, rot_in=min(k & -k, rot_cap),
-                            rot_out=rot_out, beam=beam,
+                            rot_out=rot_out, beam=beam, cholesky_dtype=cholesky_dtype,
                         )
                         writer.write(key, q.streams)
                         writer.write(f"{layer}.weight_scale", q.s_row)
@@ -318,12 +360,10 @@ def quantize_minimax_h3(
                     del tensor, h
 
         if sharded:
-            total_bytes = writer.finish()
-            # Copy config.json if present
             src_root = source / "transformer" if (source / "transformer").is_dir() else source
             cfg_file = src_root / "config.json"
-            if cfg_file.is_file():
-                shutil.copy2(cfg_file, destination / "config.json")
+            extra = [(cfg_file, "config.json")] if cfg_file.is_file() else []
+            total_bytes = writer.finish(extra_files=extra)
         else:
             tmp_dir, payload = single_ctx
             out_tmp = tmp_dir / "checkpoint.safetensors"
@@ -374,13 +414,15 @@ def main():
                     help="Fail if any quantized layer is missing a matching Hessian")
     ap.add_argument("--sharded", action="store_true", help="Write HF sharded directory instead of single .safetensors")
     ap.add_argument("--max-shard-gb", type=float, default=4.5)
+    ap.add_argument("--cholesky-dtype", choices=["auto", "fp64", "fp32"], default="auto",
+                    help="Cholesky precision policy for LDLQ (default: auto)")
     ap.add_argument("--dry-run", action="store_true", help="Inspect layers and print exact size estimate without quantizing")
     args = ap.parse_args()
 
     hessians = None
     if args.hessians is not None:
         hessians = HessianDir(args.hessians) if args.hessians.is_dir() else torch.load(
-            args.hessians, map_location="cpu", weights_only=True
+            args.hessians, map_location="cpu", weights_only=True, mmap=True
         )
     quantize_minimax_h3(
         args.source, args.destination,
@@ -389,6 +431,7 @@ def main():
         group_size=args.group_size, protect_edges=not args.no_protect_edges,
         hessians=hessians, strict_ldlq=args.strict_ldlq, sharded=args.sharded,
         max_shard_gb=args.max_shard_gb, dry_run=args.dry_run,
+        cholesky_dtype=args.cholesky_dtype,
     )
 
 

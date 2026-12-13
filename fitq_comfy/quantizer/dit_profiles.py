@@ -76,7 +76,7 @@ def select_code(key, shape, architecture, *, preset="balanced", code=None,
     if not key.endswith(".weight") or len(shape) != 2:
         return None
     n, k = shape
-    if n <= 0 or k <= 0 or n % 16 or k % 32:
+    if n <= 0 or k <= 0 or n % 16 or k % 32 or k > 65536:
         return None
     parts = key.lower().split(".")
     if any(part in _KEEP or part.startswith(("adaln", "norm")) or part.endswith("norm")

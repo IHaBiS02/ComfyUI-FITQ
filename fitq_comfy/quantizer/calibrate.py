@@ -20,16 +20,67 @@ def _safe_filename(name: str) -> str:
     return f"{stem}__{digest}.pt"
 
 
+@contextmanager
+def _exclusive_file_lock(lock_path: Path):
+    """Cross-platform exclusive file lock (POSIX fcntl / Windows msvcrt)."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as lock_f:
+        if hasattr(lock_f, "fileno"):
+            try:
+                import fcntl
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+                return
+            except ImportError:
+                try:
+                    import msvcrt
+                    lock_f.seek(0)
+                    msvcrt.locking(lock_f.fileno(), msvcrt.LK_LOCK, 1)
+                    try:
+                        yield
+                    finally:
+                        lock_f.seek(0)
+                        msvcrt.locking(lock_f.fileno(), msvcrt.LK_UNLCK, 1)
+                    return
+                except ImportError:
+                    pass
+        yield
+
+
+def fingerprint_checkpoint(source: str | Path) -> str:
+    """Compute a fast, deterministic fingerprint of a checkpoint file or shard directory."""
+    import hashlib
+    src = Path(source)
+    h = hashlib.sha256()
+    files = sorted(src.glob("*.safetensors")) if src.is_dir() else [src]
+    for f in files:
+        st = f.stat()
+        h.update(f.name.encode("utf-8"))
+        h.update(str(st.st_size).encode("utf-8"))
+        with f.open("rb") as fh:
+            h.update(fh.read(65536))
+    return h.hexdigest()[:24]
+
+
 class HessianDir:
     """Lazy directory-backed Hessian store that loads one matrix at a time."""
 
     def __init__(self, directory: str | Path):
         self.directory = Path(directory)
         self._index: dict[str, Path] = {}
+        self.metadata: dict = {}
         manifest = self.directory / "manifest.json"
         if manifest.is_file():
             import json
-            for name, fname in json.loads(manifest.read_text(encoding="utf-8")).items():
+            raw = json.loads(manifest.read_text(encoding="utf-8"))
+            if isinstance(raw.get("__meta__"), dict):
+                self.metadata = dict(raw["__meta__"])
+            for name, fname in raw.items():
+                if name == "__meta__" or not isinstance(fname, str):
+                    continue
                 p = self.directory / fname
                 if p.is_file():
                     self._index[name] = p
@@ -40,6 +91,9 @@ class HessianDir:
     def __contains__(self, key: str) -> bool:
         return key in self._index
 
+    def __len__(self) -> int:
+        return len(self._index)
+
     def get(self, key: str, default=None):
         path = self._index.get(key)
         if path is None:
@@ -48,9 +102,9 @@ class HessianDir:
 
 
 def save_hessian_dir(hessians: dict[str, torch.Tensor], out_dir: str | Path, *,
-                     save_dtype: torch.dtype = torch.float32) -> Path:
+                     save_dtype: torch.dtype = torch.float32,
+                     metadata: dict | None = None) -> Path:
     """Write per-layer Hessians into out_dir, updating manifest.json atomically."""
-    import fcntl
     import json
     import os
     import uuid
@@ -68,14 +122,41 @@ def save_hessian_dir(hessians: dict[str, torch.Tensor], out_dir: str | Path, *,
         written[name] = fname
     manifest_path = out_path / "manifest.json"
     lock_path = out_path / ".manifest.lock"
-    with lock_path.open("w") as lock_f:
-        fcntl.flock(lock_f, fcntl.LOCK_EX)
+    with _exclusive_file_lock(lock_path):
         manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
         manifest.update(written)
+        if metadata is not None:
+            prev_meta = manifest.get("__meta__") if isinstance(manifest.get("__meta__"), dict) else {}
+            merged_meta = dict(prev_meta)
+            merged_meta.update(metadata)
+            manifest["__meta__"] = merged_meta
         manifest_tmp = out_path / f"manifest.json.{pid_tag}.tmp"
         manifest_tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
         manifest_tmp.replace(manifest_path)
     return out_path
+
+
+def validate_hessian_dir(directory: str | Path, *, expected_fingerprint: str | None = None,
+                         expected_architecture: str | None = None,
+                         require_complete: bool = True) -> tuple[bool, str]:
+    """Validate provenance and completion metadata of a HessianDir before reuse."""
+    hdir = HessianDir(directory)
+    if len(hdir) == 0:
+        return False, "no Hessian matrices found"
+    meta = hdir.metadata
+    if require_complete and not meta.get("complete", False):
+        return False, "manifest missing 'complete: true' marker (unverified or interrupted calibration)"
+    if expected_fingerprint and meta.get("fingerprint") != expected_fingerprint:
+        return False, (
+            f"checkpoint fingerprint mismatch (got {meta.get('fingerprint')!r}, "
+            f"expected {expected_fingerprint!r})"
+        )
+    if expected_architecture and meta.get("architecture") and meta.get("architecture") != expected_architecture:
+        return False, (
+            f"architecture mismatch (got {meta.get('architecture')!r}, "
+            f"expected {expected_architecture!r})"
+        )
+    return True, "ok"
 
 
 @contextmanager

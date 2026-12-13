@@ -3,6 +3,7 @@ from functools import wraps
 import json
 import logging
 import math
+import struct
 
 import torch
 
@@ -24,16 +25,37 @@ def install_comfy_fitq():
     resolve_vbar_original = getattr(ops, "resolve_cast_module_with_vbar", None)
 
     def _fitq_set_weight(module, weight, inplace_update=False, seed=None, return_weight=False, **kwargs):
+        cur = getattr(module, "weight", None)
         if isinstance(weight, quant_ops.QuantizedTensor):
             if return_weight:
                 return weight
-            assert inplace_update is False
+            if (
+                inplace_update
+                and isinstance(cur, quant_ops.QuantizedTensor)
+                and cur._qdata.shape == weight._qdata.shape
+                and cur._qdata.dtype == weight._qdata.dtype
+                and cur._qdata.device == weight._qdata.device
+                and type(cur.params) is type(weight.params)
+            ):
+                cur._qdata.copy_(weight._qdata)
+                if hasattr(cur.params, "copy_from"):
+                    cur.params.copy_from(weight.params)
+                return
             module.weight = torch.nn.Parameter(weight, requires_grad=False)
             return
-        weight = weight.to(module.weight.dtype)
+        target_dtype = getattr(cur, "dtype", weight.dtype)
+        weight = weight.to(target_dtype)
         if return_weight:
             return weight
-        assert inplace_update is False
+        if (
+            inplace_update
+            and isinstance(cur, torch.Tensor)
+            and not isinstance(cur, quant_ops.QuantizedTensor)
+            and cur.shape == weight.shape
+            and cur.dtype == weight.dtype
+        ):
+            cur.data.copy_(weight.to(device=cur.device))
+            return
         module.weight = torch.nn.Parameter(weight, requires_grad=False)
 
     @wraps(load_original)
@@ -53,6 +75,12 @@ def install_comfy_fitq():
                 _rotation(rot_out, n, 128)
                 if not math.isfinite(unit) or unit <= 0:
                     raise ValueError(f"{prefix}FITQ unit must be finite and positive")
+                try:
+                    unit_f32 = struct.unpack("=f", struct.pack("=f", unit))[0]
+                except OverflowError as exc:
+                    raise ValueError(f"{prefix}FITQ unit overflows FP32") from exc
+                if not math.isfinite(unit_f32) or unit_f32 <= 0:
+                    raise ValueError(f"{prefix}FITQ unit must remain finite and positive in FP32")
 
                 def pop(name, dtype, shape, required=True):
                     key = prefix + name
@@ -65,6 +93,8 @@ def install_comfy_fitq():
 
                 if n % 16 or k % 16:
                     raise ValueError(f"{prefix}FITQ dimensions must be multiples of 16")
+                if k > 65536:
+                    raise ValueError(f"{prefix}FITQ K={k} exceeds maximum supported width 65536")
                 weight = pop("weight", torch.int32, (n // 16, k // 16 * code.W))
                 scale = pop("weight_scale", torch.float16, (n,))
                 sign_in = pop("weight_sign_in", torch.int32, ((k + 31) // 32,), rot_in > 1)
@@ -156,7 +186,7 @@ def install_comfy_fitq():
 
     if resolve_vbar_original is not None:
         @wraps(resolve_vbar_original)
-        def resolve_vbar(s, dtype, device, bias_dtype, compute_dtype, want_requant=False):
+        def resolve_vbar(s, *args, **kwargs):
             prefetch = getattr(s, "_prefetch", None)
             if (
                 getattr(s, "quant_format", None) == "fitq"
@@ -164,13 +194,19 @@ def install_comfy_fitq():
                 and isinstance(prefetch, dict)
                 and not prefetch.get("resident", False)
             ):
+                new_args = list(args)
+                new_kwargs = dict(kwargs)
+                if len(new_args) >= 5:
+                    new_args[4] = False
+                else:
+                    new_kwargs["want_requant"] = False
                 saved_sig = prefetch.get("signature")
                 prefetch["signature"] = None
                 try:
-                    return resolve_vbar_original(s, dtype, device, bias_dtype, compute_dtype, want_requant=False)
+                    return resolve_vbar_original(s, *new_args, **new_kwargs)
                 finally:
                     prefetch["signature"] = saved_sig
-            return resolve_vbar_original(s, dtype, device, bias_dtype, compute_dtype, want_requant=want_requant)
+            return resolve_vbar_original(s, *args, **kwargs)
 
         ops.resolve_cast_module_with_vbar = resolve_vbar
 

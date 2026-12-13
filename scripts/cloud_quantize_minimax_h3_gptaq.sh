@@ -106,7 +106,7 @@ echo "=================================================================="
 
 echo "=== [1/5] Installing Python transfer/hub deps & checking HF auth ==="
 "${PYTHON_BIN}" -m pip install -q --upgrade "huggingface_hub[hf_transfer]" safetensors numpy imageio-ffmpeg pillow
-export HF_HUB_ENABLE_HF_TRANSFER=1
+export HF_XET_HIGH_PERFORMANCE=1
 # Redirect large HF model cache onto WORK_DIR (/workspace), and place Xet staging cache on local /tmp
 # when /tmp has >= 15 GiB free to avoid competing with /workspace network I/O during async uploads.
 export HF_HUB_CACHE="${HF_HUB_CACHE:-${WORK_DIR}/.hf_cache/hub}"

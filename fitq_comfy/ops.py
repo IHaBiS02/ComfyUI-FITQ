@@ -99,11 +99,18 @@ def _evict_half_scale(cache_key: tuple[int, float, int], token: int) -> None:
             _HALF_SCALE_CACHE.pop(cache_key, None)
 
 
+def _is_capturing(device: torch.device) -> bool:
+    if device.type != "cuda":
+        return False
+    with torch.cuda.device(device):
+        return torch.cuda.is_current_stream_capturing()
+
+
 def _scaled_eff_scale(eff_scale: torch.Tensor, scale_mult: float) -> torch.Tensor:
     global _HALF_SCALE_TOKEN
     if scale_mult == 1.0:
         return eff_scale
-    if eff_scale.is_inference():
+    if eff_scale.is_inference() or (eff_scale.is_cuda and _is_capturing(eff_scale.device)):
         _CACHE_STATS["scale_bypass_inference"] += 1
         return eff_scale * scale_mult
     if eff_scale.requires_grad:
@@ -190,6 +197,8 @@ def _evict_scoped_act_cache(scope_state, token):
 
 def _cached_fwht_quant_i8(x_orig, x_flat, sign_in, rot_in, act_code, sign_in_key):
     global _ACT_CACHE, _ACT_CACHE_TOKEN
+    if x_orig.is_cuda and _is_capturing(x_orig.device):
+        return cuda_rt.fwht_quant_i8(x_flat, _sign_bytes(sign_in), rot_in, act_code)
     is_inf = x_orig.is_inference()
     in_shared_scope = getattr(_ACT_SCOPE, "depth", 0) > 0
     if is_inf and not in_shared_scope:
@@ -238,7 +247,7 @@ def _sign_bytes(sign):
 def _can_use_cuda(x):
     return (x.is_cuda and torch.version.cuda is not None
             and torch.cuda.get_device_capability(x.device) >= (8, 0)
-            and cuda_rt.is_runtime_available())
+            and cuda_rt.is_runtime_available(x.device))
 
 
 def _eager_activation(x, input_act):
@@ -325,6 +334,80 @@ def fitq_dequantize(streams, s_row, code, unit, rot_in, rot_out, sign_in, sign_o
     return weight.to(out_dtype).contiguous()
 
 
+def _eager_fitq_linear(x, streams, s_row, spec, unit, rot_in, rot_out, sign_in, sign_out,
+                       bias, input_act, residual, residual_scale, out_dtype):
+    """Chunked eager FITQ linear for CPU, SM<80, Windows, or autograd (bounds FP32 scratch to ~8 MiB)."""
+    x_act = _eager_activation(x, input_act)
+    n = s_row.numel()
+    k = streams.shape[1] // spec.W * 16
+    if n == 0 or not x_act.numel():
+        y = torch.empty((*x_act.shape[:-1], n), device=x_act.device, dtype=out_dtype)
+        return _add_residual(y, residual, residual_scale)
+    align = max(16, rot_out)
+    target_rows = max(align, (((8 * 1024 * 1024) // max(1, 4 * k)) // align) * align)
+    if target_rows >= n:
+        weight = fitq_dequantize(streams, s_row, spec, unit, rot_in, rot_out, sign_in, sign_out, x_act.dtype)
+        y = F.linear(x_act, weight, bias).to(out_dtype)
+        return _add_residual(y, residual, residual_scale)
+    s_row_f32 = s_row.float()
+    sign_in_b = _sign_bytes(sign_in) if rot_in > 1 else None
+    sign_out_b = _sign_bytes(sign_out) if rot_out > 1 else None
+    use_cuda_deq = (
+        streams.is_cuda
+        and torch.cuda.get_device_capability(streams.device) >= (8, 0)
+        and cuda_rt.is_runtime_available(streams.device)
+    )
+    words_cpu = None if use_cuda_deq else streams.detach().cpu().contiguous().numpy().view("uint32")
+    tile_cols = k // 16
+    need_grad = torch.is_grad_enabled() and any(
+        isinstance(t, torch.Tensor) and t.requires_grad
+        for t in (x_act, bias, residual, residual_scale)
+    )
+    out_chunks = [] if need_grad else None
+    out = None if need_grad else torch.empty((*x_act.shape[:-1], n), device=x_act.device, dtype=out_dtype)
+    for start in range(0, n, target_rows):
+        stop = min(start + target_rows, n)
+        chunk = stop - start
+        if use_cuda_deq:
+            q_s8 = cuda_rt.dequant_s8(spec, streams.contiguous(), n, k, start, chunk)
+            w_f32 = (q_s8.float() + (128.0 - float(spec.centre))) * float(unit) * s_row_f32[start:stop, None]
+            del q_s8
+        else:
+            tiles = decode_tiles(spec, words_cpu[start // 16:stop // 16].reshape(-1, spec.W))
+            q_u8 = torch.from_numpy(tiles.reshape(chunk // 16, tile_cols, 16, 16).transpose(0, 2, 1, 3).reshape(chunk, k))
+            w_f32 = (q_u8.to(device=x_act.device, dtype=torch.float32) - float(spec.centre)) * float(unit) * s_row_f32[start:stop].to(x_act.device)[:, None]
+            del q_u8
+        if rot_out > 1:
+            s_out_chunk = sign_out_b[(start // 8):(stop // 8)] if sign_out_b is not None else None
+            w_f32 = inv_rotate_out(w_f32.T, s_out_chunk, rot_out).T
+        if rot_in > 1:
+            w_f32 = inv_rotate_out(w_f32, sign_in_b.to(x_act.device) if sign_in_b is not None else None, rot_in)
+        w_chunk = w_f32.to(x_act.dtype)
+        del w_f32
+        b_chunk = None if bias is None else bias[start:stop]
+        y_chunk = F.linear(x_act, w_chunk, b_chunk).to(out_dtype)
+        del w_chunk
+        if need_grad:
+            out_chunks.append(y_chunk)
+        else:
+            out[..., start:stop] = y_chunk
+    y = torch.cat(out_chunks, dim=-1) if need_grad else out
+    return _add_residual(y, residual, residual_scale)
+
+
+def _free_vram_budget(device: torch.device) -> int | None:
+    """Return conservative available VRAM (free + PyTorch cached reusable) outside graph capture."""
+    if device.type != "cuda" or _is_capturing(device):
+        return None
+    try:
+        with torch.cuda.device(device):
+            free_b, _ = torch.cuda.mem_get_info(device)
+            cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+            return free_b + cached_free
+    except Exception:
+        return None
+
+
 def _cutlass_w_cap(device: torch.device) -> int:
     """Choose the decoded-INT8 weight scratch cap for CUTLASS without strided-copy chunking on large GPUs."""
     if _CHUNK_BYTES != _DEFAULT_CHUNK_BYTES:
@@ -354,6 +437,10 @@ def _cutlass_w_cap(device: torch.device) -> int:
         else:
             cap = _DEFAULT_CUTLASS_W_BYTES
         _DEVICE_CUTLASS_W_CAPS[idx] = cap
+    avail = _free_vram_budget(device)
+    if avail is not None and cap > _DEFAULT_CUTLASS_W_BYTES:
+        # Never request a weight scratch larger than 25% of currently available VRAM.
+        cap = max(_DEFAULT_CUTLASS_W_BYTES, min(cap, avail // 4))
     return cap
 
 
@@ -471,7 +558,10 @@ def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
         return out if ok else None
 
     ranges = [(s, min(s + chunk_size, n)) for s in range(0, n, chunk_size)]
-    use_async_decode = len(ranges) > 1 and not torch.cuda.is_current_stream_capturing()
+    avail_vram = _free_vram_budget(a.device)
+    # Async double-buffering holds up to 2 decoded chunks simultaneously; fall back to sync decode under pressure.
+    async_fits = avail_vram is None or (2 * chunk_size * k <= avail_vram // 3)
+    use_async_decode = len(ranges) > 1 and async_fits and not _is_capturing(a.device)
     if use_async_decode:
         compute_stream = torch.cuda.current_stream(a.device)
         dec_stream = _decode_stream(a.device)
@@ -610,9 +700,16 @@ def _hybrid_attempt(code, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
     )
     if cutlass_out is not None:
         return cutlass_out
-    # Fallback: cap dequantized weight chunk to 16 MiB and int32 accumulator to 48 MiB.
+    # Fallback: cap dequantized weight chunk and int32 accumulator based on VRAM tier.
     max_n_w = _CHUNK_BYTES // k
-    max_n_acc = (48 * 1024 * 1024) // (4 * m)
+    acc_cap = 48 * 1024 * 1024
+    if a.device.type == "cuda" and _CHUNK_BYTES == _DEFAULT_CHUNK_BYTES:
+        w_tier = _cutlass_w_cap(a.device)
+        if w_tier >= 160 * 1024 * 1024:
+            acc_cap = 192 * 1024 * 1024
+        elif w_tier >= 96 * 1024 * 1024:
+            acc_cap = 96 * 1024 * 1024
+    max_n_acc = acc_cap // (4 * m)
     chunk_size = min(n, max(64, (min(max_n_w, max_n_acc) // 64) * 64))
     rotated = rot_out > 1
     out = torch.empty((m, n), device=a.device, dtype=torch.float32 if rotated else out_dtype)
@@ -643,6 +740,7 @@ def _hybrid_attempt(code, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
 def _hybrid(code, a, streams, x_scale, sum_a, eff_scale, *, bias, residual,
             res_scale, out_dtype, sign_out, rot_out, eff_scale_centered=None,
             res_scale_orig_dtype=None, eff_scale_version=None):
+    oom_types = cuda_rt.oom_error_types()
     oom = False
     try:
         return _hybrid_attempt(code, a, streams, x_scale, sum_a, eff_scale, bias=bias,
@@ -651,7 +749,7 @@ def _hybrid(code, a, streams, x_scale, sum_a, eff_scale, *, bias, residual,
                                eff_scale_centered=eff_scale_centered,
                                res_scale_orig_dtype=res_scale_orig_dtype,
                                eff_scale_version=eff_scale_version)
-    except torch.OutOfMemoryError as exc:
+    except oom_types as exc:
         exc.__traceback__ = None
         oom = True
     if oom:
@@ -668,7 +766,7 @@ def _hybrid(code, a, streams, x_scale, sum_a, eff_scale, *, bias, residual,
                     eff_scale_version=eff_scale_version,
                     max_w_bytes=_DEFAULT_CUTLASS_W_BYTES,
                 )
-            except torch.OutOfMemoryError as exc:
+            except oom_types as exc:
                 exc.__traceback__ = None
                 _clear_act_cache()
                 torch.cuda.empty_cache()
@@ -693,13 +791,14 @@ def fitq_linear(x, streams, s_row, code, unit, rot_in, rot_out, sign_in, sign_ou
     shape = (*x.shape[:-1], n)
     if (not _can_use_cuda(x) or x.dtype not in cuda_rt._DTYPE
             or out_dtype not in cuda_rt._DTYPE or not x.numel()
+            or k > 65536
             or (torch.is_grad_enabled() and any(
                 t.requires_grad for t in (x, bias, residual, residual_scale) if isinstance(t, torch.Tensor)
             ))):
-        weight = fitq_dequantize(streams, s_row, spec, unit, rot_in, rot_out,
-                                 sign_in, sign_out, x.dtype)
-        y = F.linear(_eager_activation(x, input_act), weight, bias).to(out_dtype)
-        return _add_residual(y, residual, residual_scale)
+        return _eager_fitq_linear(
+            x, streams, s_row, spec, unit, rot_in, rot_out, sign_in, sign_out,
+            bias, input_act, residual, residual_scale, out_dtype,
+        )
 
     x_orig = x
     x_flat = x.reshape(-1, width).contiguous()
@@ -726,7 +825,14 @@ def fitq_linear(x, streams, s_row, code, unit, rot_in, rot_out, sign_in, sign_ou
     a, x_scale, sum_a = _cached_fwht_quant_i8(x_orig, x_flat, sign_in, rot_in, act_code, sign_in_key)
     eff_scale = s_row.float() * unit if eff_scale is None else eff_scale.contiguous()
     m = a.shape[0]
-    use_fused = (m <= 128 or k % 32 or n % 16 or min(n, 64) * k > _CHUNK_BYTES)
+    fused_max_m = 128
+    env_fm = os.environ.get("FITQ_FUSED_MAX_M")
+    if env_fm:
+        try:
+            fused_max_m = max(0, int(env_fm))
+        except ValueError:
+            pass
+    use_fused = (m <= fused_max_m or k % 32 or n % 16 or min(n, 64) * k > _CHUNK_BYTES)
     if use_fused:
         y = cuda_rt.gemm_sm86(spec, a, streams.contiguous(), x_scale, sum_a, eff_scale, bias=bias,
                               residual=res, res_scale=res_scale, out_dtype=out_dtype,

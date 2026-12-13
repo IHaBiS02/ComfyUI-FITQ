@@ -17,6 +17,10 @@
 
 namespace py = pybind11;
 
+struct CudaOomError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 class Driver {
     void* library = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
 
@@ -43,8 +47,10 @@ public:
         if (result == CUDA_SUCCESS) return;
         const char* message = nullptr;
         error_string(result, &message);
-        throw std::runtime_error(std::string(operation) + " failed (" + std::to_string(result) +
-                                 "): " + (message ? message : "unknown CUDA error"));
+        std::string text = std::string(operation) + " failed (" + std::to_string(result) +
+                           "): " + (message ? message : "unknown CUDA error");
+        if (result == CUDA_ERROR_OUT_OF_MEMORY) throw CudaOomError(text);
+        throw std::runtime_error(text);
     }
 
 private:
@@ -256,6 +262,7 @@ public:
 };
 
 PYBIND11_MODULE(fitq_rt_ext, m) {
+    py::register_exception<CudaOomError>(m, "CudaOomError");
     py::class_<Runtime>(m, "Runtime")
         .def(py::init<std::string>())
         .def("launch_kernel", &Runtime::launch_kernel, py::call_guard<py::gil_scoped_release>())

@@ -741,8 +741,10 @@ def main() -> None:
     args = ap.parse_args()
 
     if args.load_samples is not None and args.load_samples.is_file():
-        obj = torch.load(args.load_samples, map_location="cpu", weights_only=False)
+        obj = torch.load(args.load_samples, map_location="cpu", weights_only=True)
         samples = obj["samples"] if isinstance(obj, dict) and "samples" in obj else obj
+        if not isinstance(samples, list) or not samples or not all(isinstance(s, dict) for s in samples):
+            raise ValueError(f"Invalid cached sample schema in {args.load_samples}")
         print(f"Loaded {len(samples)} cached samples from {args.load_samples}", flush=True)
     else:
         samples = capture_anima_block0_samples(

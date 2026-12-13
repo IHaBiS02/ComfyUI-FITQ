@@ -359,6 +359,7 @@ def convert_int8_convrot(
             metadata = dict(ckpt.metadata() or {})
             legacy = json.loads(metadata.pop("_quantization_metadata", "{}")).get("layers", {})
             consumed = set()
+            foreign_layers = set()
             logging.info("Detected %s checkpoint (%d blocks, protect_anima_edges=%s)", arch, num_blocks, protect_anima_edges)
 
             for key in sorted(keys):
@@ -368,6 +369,11 @@ def convert_int8_convrot(
                 meta_key = f"{layer}.comfy_quant"
                 conf = (json.loads(ckpt.get_tensor(meta_key).numpy().tobytes())
                         if meta_key in keys else legacy.get(layer))
+                if conf is not None and conf.get("format") != "int8_tensorwise":
+                    foreign_layers.add(layer)
+                    if meta_key not in keys:
+                        writer.write(meta_key, _json_tensor(conf))
+                    continue
                 view = ckpt.get_slice(key)
                 shape = tuple(view.get_shape())
                 selected = select_code(
@@ -375,17 +381,20 @@ def convert_int8_convrot(
                     protect_anima_edges=protect_anima_edges,
                 )
                 if selected is None or shape[1] % group_size != 0:
+                    if conf is not None:
+                        foreign_layers.add(layer)
+                        if meta_key not in keys:
+                            writer.write(meta_key, _json_tensor(conf))
                     continue
 
                 weight = ckpt.get_tensor(key)
                 if conf is not None:
-                    if conf.get("format") != "int8_tensorwise":
-                        del weight
-                        continue
                     scale_key = f"{layer}.weight_scale"
                     weight = _int8_weight(weight, ckpt.get_tensor(scale_key), conf)
                     consumed.update((scale_key, meta_key))
                 if weight.dtype not in _FLOAT_DTYPES:
+                    if conf is not None:
+                        foreign_layers.add(layer)
                     del weight
                     continue
                 consumed.add(key)
@@ -416,7 +425,7 @@ def convert_int8_convrot(
             for key in sorted(keys - consumed):
                 tensor = ckpt.get_tensor(key)
                 dtype_str = ckpt.get_slice(key).get_dtype()
-                if tensor.dtype in _FLOAT_DTYPES:
+                if tensor.dtype in _FLOAT_DTYPES and key.rpartition(".")[0] not in foreign_layers:
                     keep = tensor if (preserve_fp32 and tensor.dtype == torch.float32) else tensor.to(torch.bfloat16)
                     writer.write(key, keep)
                     del keep

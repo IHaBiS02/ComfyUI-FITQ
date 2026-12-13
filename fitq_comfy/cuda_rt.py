@@ -82,6 +82,15 @@ def _scale_exact_for_dtype(res_scale, out_dtype: torch.dtype, orig_dtype: torch.
     return float(torch.tensor(val, dtype=out_dtype).item()) == val
 
 
+def _same_cuda_device(device: torch.device, *tensors) -> bool:
+    if device.type != "cuda":
+        return False
+    for t in tensors:
+        if isinstance(t, torch.Tensor) and t.device != device:
+            return False
+    return True
+
+
 def cutlass_int8_dequant(a, b, x_scale, w_scale, out, *, bias=None, residual=None,
                          res_scale=None, res_scale_orig_dtype=None, col_offset=0) -> bool:
     """Run comfy_kitchen SM80+ CUTLASS INT8 GEMM with fused dequant, bias, and optional residual."""
@@ -96,47 +105,50 @@ def cutlass_int8_dequant(a, b, x_scale, w_scale, out, *, bias=None, residual=Non
     if dtype_code is None:
         return False
     device = a.device
-    stream_ptr = torch.cuda.current_stream(device).cuda_stream
-    if bias is None:
-        bias_arg = _empty_cuda(device, out.dtype)
-    else:
-        bias_arg = _aligned16_contiguous(bias, out.dtype)
-    ws_arg = _aligned16_contiguous(w_scale, torch.float32)
-    xs_2d = _aligned16_contiguous(x_scale, torch.float32).reshape(m, 1)
-    if residual is not None:
-        if (not hasattr(ck_c, "cutlass_int8_dequant_residual")
-                or not _scale_exact_for_dtype(res_scale, out.dtype, res_scale_orig_dtype)
-                or col_offset != 0 or out.shape[1] != n
-                or residual.dtype != out.dtype or residual.shape != out.shape
-                or not residual.is_contiguous()
-                or (residual.data_ptr() & 15) != 0 or (out.data_ptr() & 15) != 0):
-            return False
-        if isinstance(res_scale, torch.Tensor):
-            if res_scale.numel() == 1:
-                rscale_arg = _aligned16_contiguous(res_scale.to(out.dtype).reshape(1).expand(n))
-            else:
-                rscale_arg = _aligned16_contiguous(res_scale, out.dtype)
+    if not _same_cuda_device(device, b, x_scale, w_scale, out, bias, residual, res_scale):
+        return False
+    with torch.cuda.device(device):
+        stream_ptr = torch.cuda.current_stream(device).cuda_stream
+        if bias is None:
+            bias_arg = _empty_cuda(device, out.dtype)
         else:
-            rscale_arg = torch.full((n,), 1.0 if res_scale is None else float(res_scale),
-                                    device=device, dtype=out.dtype)
-        return bool(ck_c.cutlass_int8_dequant_residual(
-            _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(ws_arg),
-            _dlpack(bias_arg), _dlpack(rscale_arg), _dlpack(residual), _dlpack(out),
-            dtype_code, stream_ptr,
-        ))
-    if col_offset == 0 and out.shape[1] == n:
-        return bool(ck_c.cutlass_int8_dequant(
-            _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(ws_arg),
-            _dlpack(bias_arg), _dlpack(out), dtype_code, stream_ptr,
-        ))
-    if (hasattr(ck_c, "cutlass_int8_dequant_strided")
-            and out.is_contiguous() and (out.data_ptr() & 15) == 0
-            and (col_offset * out.element_size()) % 16 == 0):
-        return bool(ck_c.cutlass_int8_dequant_strided(
-            _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(ws_arg),
-            _dlpack(bias_arg), _dlpack(out), col_offset, dtype_code, stream_ptr,
-        ))
-    return False
+            bias_arg = _aligned16_contiguous(bias, out.dtype)
+        ws_arg = _aligned16_contiguous(w_scale, torch.float32)
+        xs_2d = _aligned16_contiguous(x_scale, torch.float32).reshape(m, 1)
+        if residual is not None:
+            if (not hasattr(ck_c, "cutlass_int8_dequant_residual")
+                    or not _scale_exact_for_dtype(res_scale, out.dtype, res_scale_orig_dtype)
+                    or col_offset != 0 or out.shape[1] != n
+                    or residual.dtype != out.dtype or residual.shape != out.shape
+                    or not residual.is_contiguous()
+                    or (residual.data_ptr() & 15) != 0 or (out.data_ptr() & 15) != 0):
+                return False
+            if isinstance(res_scale, torch.Tensor):
+                if res_scale.numel() == 1:
+                    rscale_arg = _aligned16_contiguous(res_scale.to(out.dtype).reshape(1).expand(n))
+                else:
+                    rscale_arg = _aligned16_contiguous(res_scale, out.dtype)
+            else:
+                rscale_arg = torch.full((n,), 1.0 if res_scale is None else float(res_scale),
+                                        device=device, dtype=out.dtype)
+            return bool(ck_c.cutlass_int8_dequant_residual(
+                _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(ws_arg),
+                _dlpack(bias_arg), _dlpack(rscale_arg), _dlpack(residual), _dlpack(out),
+                dtype_code, stream_ptr,
+            ))
+        if col_offset == 0 and out.shape[1] == n:
+            return bool(ck_c.cutlass_int8_dequant(
+                _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(ws_arg),
+                _dlpack(bias_arg), _dlpack(out), dtype_code, stream_ptr,
+            ))
+        if (hasattr(ck_c, "cutlass_int8_dequant_strided")
+                and out.is_contiguous() and (out.data_ptr() & 15) == 0
+                and (col_offset * out.element_size()) % 16 == 0):
+            return bool(ck_c.cutlass_int8_dequant_strided(
+                _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(ws_arg),
+                _dlpack(bias_arg), _dlpack(out), col_offset, dtype_code, stream_ptr,
+            ))
+        return False
 
 
 def has_cutlass_int8_strided(device) -> bool:
@@ -172,62 +184,91 @@ def cutlass_int8_dequant_rank1(a, b, x_scale, c_row, w_scale, out, *, bias=None,
     if dtype_code is None:
         return False
     device = a.device
-    stream_ptr = torch.cuda.current_stream(device).cuda_stream
-    if bias is None:
-        bias_arg = _empty_cuda(device, out.dtype)
-    else:
-        bias_arg = _aligned16_contiguous(bias, out.dtype)
-    ws_arg = _aligned16_contiguous(w_scale, torch.float32)
-    xs_2d = _aligned16_contiguous(x_scale, torch.float32).reshape(m, 1)
-    cr_2d = _aligned16_contiguous(c_row, torch.float32).reshape(m, 1)
-    if residual is not None:
-        if (not hasattr(ck_c, "cutlass_int8_dequant_rank1_residual")
-                or not _scale_exact_for_dtype(res_scale, out.dtype, res_scale_orig_dtype)
-                or residual.dtype != out.dtype or residual.shape != out.shape
-                or not residual.is_contiguous()
-                or (residual.data_ptr() & 15) != 0 or (out.data_ptr() & 15) != 0):
-            return False
-        if isinstance(res_scale, torch.Tensor):
-            if res_scale.numel() == 1:
-                rscale_arg = _aligned16_contiguous(res_scale.to(out.dtype).reshape(1).expand(n))
-            else:
-                rscale_arg = _aligned16_contiguous(res_scale, out.dtype)
+    if not _same_cuda_device(device, b, x_scale, c_row, w_scale, out, bias, residual, res_scale):
+        return False
+    with torch.cuda.device(device):
+        stream_ptr = torch.cuda.current_stream(device).cuda_stream
+        if bias is None:
+            bias_arg = _empty_cuda(device, out.dtype)
         else:
-            rscale_arg = torch.full((n,), 1.0 if res_scale is None else float(res_scale),
-                                    device=device, dtype=out.dtype)
+            bias_arg = _aligned16_contiguous(bias, out.dtype)
+        ws_arg = _aligned16_contiguous(w_scale, torch.float32)
+        xs_2d = _aligned16_contiguous(x_scale, torch.float32).reshape(m, 1)
+        cr_2d = _aligned16_contiguous(c_row, torch.float32).reshape(m, 1)
+        if residual is not None:
+            if (not hasattr(ck_c, "cutlass_int8_dequant_rank1_residual")
+                    or not _scale_exact_for_dtype(res_scale, out.dtype, res_scale_orig_dtype)
+                    or residual.dtype != out.dtype or residual.shape != out.shape
+                    or not residual.is_contiguous()
+                    or (residual.data_ptr() & 15) != 0 or (out.data_ptr() & 15) != 0):
+                return False
+            if isinstance(res_scale, torch.Tensor):
+                if res_scale.numel() == 1:
+                    rscale_arg = _aligned16_contiguous(res_scale.to(out.dtype).reshape(1).expand(n))
+                else:
+                    rscale_arg = _aligned16_contiguous(res_scale, out.dtype)
+            else:
+                rscale_arg = torch.full((n,), 1.0 if res_scale is None else float(res_scale),
+                                        device=device, dtype=out.dtype)
+            if col_offset == 0 and out.shape[1] == n:
+                return bool(ck_c.cutlass_int8_dequant_rank1_residual(
+                    _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(cr_2d), _dlpack(ws_arg),
+                    _dlpack(bias_arg), _dlpack(rscale_arg), _dlpack(residual), _dlpack(out),
+                    dtype_code, stream_ptr,
+                ))
+            if (hasattr(ck_c, "cutlass_int8_dequant_rank1_residual_strided")
+                    and (col_offset * out.element_size()) % 16 == 0):
+                return bool(ck_c.cutlass_int8_dequant_rank1_residual_strided(
+                    _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(cr_2d), _dlpack(ws_arg),
+                    _dlpack(bias_arg), _dlpack(rscale_arg), _dlpack(residual), _dlpack(out),
+                    col_offset, dtype_code, stream_ptr,
+                ))
+            return False
         if col_offset == 0 and out.shape[1] == n:
-            return bool(ck_c.cutlass_int8_dequant_rank1_residual(
+            return bool(ck_c.cutlass_int8_dequant_rank1(
                 _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(cr_2d), _dlpack(ws_arg),
-                _dlpack(bias_arg), _dlpack(rscale_arg), _dlpack(residual), _dlpack(out),
-                dtype_code, stream_ptr,
+                _dlpack(bias_arg), _dlpack(out), dtype_code, stream_ptr,
             ))
-        if (hasattr(ck_c, "cutlass_int8_dequant_rank1_residual_strided")
+        if (hasattr(ck_c, "cutlass_int8_dequant_rank1_strided")
+                and out.is_contiguous() and (out.data_ptr() & 15) == 0
                 and (col_offset * out.element_size()) % 16 == 0):
-            return bool(ck_c.cutlass_int8_dequant_rank1_residual_strided(
+            return bool(ck_c.cutlass_int8_dequant_rank1_strided(
                 _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(cr_2d), _dlpack(ws_arg),
-                _dlpack(bias_arg), _dlpack(rscale_arg), _dlpack(residual), _dlpack(out),
-                col_offset, dtype_code, stream_ptr,
+                _dlpack(bias_arg), _dlpack(out), col_offset, dtype_code, stream_ptr,
             ))
         return False
-    if col_offset == 0 and out.shape[1] == n:
-        return bool(ck_c.cutlass_int8_dequant_rank1(
-            _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(cr_2d), _dlpack(ws_arg),
-            _dlpack(bias_arg), _dlpack(out), dtype_code, stream_ptr,
-        ))
-    if (hasattr(ck_c, "cutlass_int8_dequant_rank1_strided")
-            and out.is_contiguous() and (out.data_ptr() & 15) == 0
-            and (col_offset * out.element_size()) % 16 == 0):
-        return bool(ck_c.cutlass_int8_dequant_rank1_strided(
-            _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(cr_2d), _dlpack(ws_arg),
-            _dlpack(bias_arg), _dlpack(out), col_offset, dtype_code, stream_ptr,
-        ))
-    return False
 
 
-def _cache():
-    directory = Path(os.environ.get("FITQ_CACHE_DIR", _CHECKOUT / ".cache" / "comfyui-fitq")).expanduser().resolve()
-    directory.mkdir(parents=True, exist_ok=True)
-    return directory
+def _try_writable_dir(path: Path) -> Path | None:
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / f".write_probe_{os.getpid()}"
+        probe.write_bytes(b"")
+        probe.unlink(missing_ok=True)
+        return path
+    except OSError:
+        return None
+
+
+@lru_cache(maxsize=1)
+def _cache() -> Path:
+    env_dir = os.environ.get("FITQ_CACHE_DIR")
+    if env_dir:
+        directory = Path(env_dir).expanduser().resolve()
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
+    candidates = [
+        _CHECKOUT / ".cache" / "comfyui-fitq",
+        Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "comfyui-fitq",
+        Path(tempfile.gettempdir()) / f"comfyui-fitq-{os.getuid() if hasattr(os, 'getuid') else 'cache'}",
+    ]
+    for cand in candidates:
+        resolved = _try_writable_dir(cand.expanduser().resolve())
+        if resolved is not None:
+            return resolved
+    raise PermissionError(
+        "No writable FITQ cache directory found; set FITQ_CACHE_DIR to a writable path."
+    )
 
 
 def _preferred_cuda_major() -> int:
@@ -384,12 +425,28 @@ def _ptxas(nvrtc_major: int = 0, nvrtc_minor: int = 0) -> tuple[Path, str]:
     return parsed[0][0], parsed[0][3]
 
 
+_DEVICE_RUNTIME_STATUS: dict[int, tuple[bool, str | None]] = {}
+
+
+def oom_error_types() -> tuple[type[BaseException], ...]:
+    """Return PyTorch and FITQ CUDA driver OOM exception classes."""
+    try:
+        ext = _extension()
+        drv_oom = getattr(ext, "CudaOomError", None)
+        if drv_oom is not None:
+            return (torch.OutOfMemoryError, drv_oom)
+    except Exception:
+        pass
+    return (torch.OutOfMemoryError,)
+
+
 @lru_cache(maxsize=1)
-def is_runtime_available() -> bool:
+def _toolchain_available() -> bool:
     """Return True when a coherent, NVRTC-compatible Linux JIT toolchain is available."""
     if sys.platform != "linux" or shutil.which("g++") is None:
         return False
     try:
+        _cache()
         _find_cuda_lib(_cuda_sonames("libcudart"))
         if not any((d / "cuda_runtime.h").is_file() for d in _cuda_include_dirs()):
             return False
@@ -400,6 +457,39 @@ def is_runtime_available() -> bool:
     except (FileNotFoundError, OSError, RuntimeError, subprocess.SubprocessError):
         return False
     return True
+
+
+def is_runtime_available(device: torch.device | None = None) -> bool:
+    """Return True when the FITQ CUDA runtime is buildable/loadable (for `device` if specified)."""
+    if not _toolchain_available():
+        return False
+    if device is None:
+        return True
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return False
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    cached = _DEVICE_RUNTIME_STATUS.get(idx)
+    if cached is not None:
+        return cached[0]
+    with torch.cuda.device(dev):
+        if torch.cuda.is_current_stream_capturing():
+            return False
+    try:
+        _device_runtime(dev)
+        _DEVICE_RUNTIME_STATUS[idx] = (True, None)
+        return True
+    except Exception as exc:
+        _DEVICE_RUNTIME_STATUS[idx] = (False, str(exc))
+        return False
+
+
+def _clear_runtime_available_cache() -> None:
+    _toolchain_available.cache_clear()
+    _DEVICE_RUNTIME_STATUS.clear()
+
+
+is_runtime_available.cache_clear = _clear_runtime_available_cache
 
 
 def _key(source, *settings):
@@ -533,12 +623,26 @@ def build_cubin(source_name="fitq_kernels.cu", *, arch=86) -> Path:
 
 @lru_cache(maxsize=None)
 def _runtime(arch=86):
-    return _extension().Runtime(build_cubin(arch=arch).read_bytes())
+    # If the local NVRTC/ptxas toolchain does not support a newer target (e.g. SM120 on CUDA 12),
+    # fall back to the highest compatible SM80+ target whose PTX/MMA ISA is supported.
+    fallback_chain = [arch]
+    for cand in (89, 86, 80):
+        if cand < arch and cand not in fallback_chain:
+            fallback_chain.append(cand)
+    last_exc = None
+    for target_arch in fallback_chain:
+        try:
+            return _extension().Runtime(build_cubin(arch=target_arch).read_bytes())
+        except Exception as exc:
+            last_exc = exc
+    raise last_exc
 
 
 def _device_arch(device):
     major, minor = torch.cuda.get_device_capability(device)
     if major == 8:
+        if minor >= 9:
+            return 89
         return 80 if minor < 6 else 86
     return major * 10 + minor
 
@@ -658,8 +762,11 @@ def _residual_scale(scale, device, n):
     if isinstance(scale, torch.Tensor):
         if scale.numel() not in (1, n) or scale.device != device:
             raise ValueError("Expected a device scalar or per-column residual scale")
+        if scale.numel() != 1:
+            scale = _aligned16_contiguous(scale, torch.float32)
+            return scale, 0.0, 1
         scale = scale.to(torch.float32).contiguous()
-        return scale, 0.0, int(scale.numel() != 1)
+        return scale, 0.0, 0
     return None, float(scale), 0
 
 

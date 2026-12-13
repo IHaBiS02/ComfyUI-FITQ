@@ -84,6 +84,10 @@ def main() -> None:
     ap.add_argument("--protect-anima-edges", action="store_true",
                     help="Keep Anima sensitive edge layers in BF16 (INT8-ConvRot mode)")
     ap.add_argument("--sharded", action="store_true", help="Write HF sharded directory output (e.g. MiniMax-H3)")
+    ap.add_argument("--cholesky-dtype", choices=["auto", "fp64", "fp32"], default="auto",
+                    help="Cholesky precision policy for LDLQ (default: auto)")
+    ap.add_argument("--allow-unverified-hessians", action="store_true",
+                    help="Allow reusing pre-existing Hessian directories lacking a matching provenance manifest")
     args = ap.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -92,12 +96,37 @@ def main() -> None:
     arch = _detect_arch(source)
     logging.info("Detected architecture: %s (%s)", arch, source.name)
 
+    from fitq_comfy.quantizer.calibrate import fingerprint_checkpoint, validate_hessian_dir
+
     hessian_dir: Path | None = None
     if not args.no_ldlq:
         hessian_dir = args.hessians.resolve() if args.hessians is not None else (
             dest.parent / f"{source.stem}_hessians"
         )
-        has_hessians = hessian_dir.is_dir() and any(hessian_dir.glob("*.pt"))
+        calib_src_expected = args.calib_model.resolve() if args.calib_model is not None else source
+        expected_fp = fingerprint_checkpoint(calib_src_expected) if calib_src_expected.exists() else None
+        has_hessians = False
+        if hessian_dir.is_dir() and any(hessian_dir.glob("*.pt")):
+            ok, reason = validate_hessian_dir(
+                hessian_dir,
+                expected_fingerprint=expected_fp,
+                expected_architecture=arch,
+                require_complete=True,
+            )
+            if ok or args.allow_unverified_hessians:
+                has_hessians = True
+                if not ok:
+                    logging.warning("Reusing unverified Hessians in %s (%s)", hessian_dir, reason)
+            elif args.hessians is not None:
+                ap.error(
+                    f"Existing --hessians directory {hessian_dir} failed provenance validation ({reason}). "
+                    "Pass --allow-unverified-hessians to override, or choose a fresh directory."
+                )
+            else:
+                logging.warning(
+                    "Ignoring stale/incomplete auto-cache Hessians in %s (%s); re-calibrating.",
+                    hessian_dir, reason,
+                )
         if not has_hessians:
             if arch not in _CALIBRATABLE:
                 logging.warning(
@@ -147,7 +176,7 @@ def main() -> None:
             "--beam", str(args.beam),
             "--rot-in-max", str(args.rot_in_max),
             "--rot-out", str(args.rot_out),
-            "--no-protect-edges",
+            "--cholesky-dtype", args.cholesky_dtype,
         ]
         if args.code:
             cmd += ["--code", args.code]
@@ -168,6 +197,7 @@ def main() -> None:
             "--beam", str(args.beam),
             "--rot-in-max", str(args.rot_in_max),
             "--rot-out", str(args.rot_out),
+            "--cholesky-dtype", args.cholesky_dtype,
         ]
         if args.code:
             cmd += ["--code", args.code]

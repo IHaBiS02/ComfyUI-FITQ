@@ -46,7 +46,7 @@ TE_DIR="${COMFY_DIR}/models/text_encoders"
 SRC_PATH="${TE_DIR}/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
 OUT_DIR="${WORK_DIR}/models_out"
 
-export HF_HUB_ENABLE_HF_TRANSFER=1
+export HF_XET_HIGH_PERFORMANCE=1
 export HF_HUB_CACHE="${HF_HUB_CACHE:-${WORK_DIR}/.hf_cache/hub}"
 export HF_XET_CACHE="${HF_XET_CACHE:-${WORK_DIR}/.hf_cache/xet}"
 export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-${WORK_DIR}/.triton_cache}"

@@ -117,7 +117,8 @@ def _hessian_for(hessians, key, expected_k=None):
 
 @torch.no_grad()
 def convert_checkpoint(source, destination, *, preset="balanced", code=None, rot_in_max=1024,
-                       rot_out=1, beam=None, hessians=None, strict_ldlq=False):
+                       rot_out=1, beam=None, hessians=None, strict_ldlq=False,
+                       cholesky_dtype="auto"):
     """Write a ComfyUI mixed-precision safetensors checkpoint atomically."""
     source, destination = Path(source), Path(destination)
     if source.resolve() == destination.resolve():
@@ -202,8 +203,9 @@ def convert_checkpoint(source, destination, *, preset="balanced", code=None, rot
                     rtn_fallback += 1
                 else:
                     ldlq_layers += 1
+                qm_kwargs = {} if cholesky_dtype == "auto" else {"cholesky_dtype": cholesky_dtype}
                 q = quantize_matrix(weight, selected, H=hessian, rot_in=min(k & -k, rot_cap),
-                                    rot_out=rot_out, beam=beam)
+                                    rot_out=rot_out, beam=beam, **qm_kwargs)
                 start = writer.offset
                 writer.write(key, q.streams)
                 writer.write(f"{layer}.weight_scale", q.s_row)

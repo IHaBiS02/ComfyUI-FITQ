@@ -28,6 +28,8 @@ def main():
     parser.add_argument("--hessians", type=Path, help="Optional Hessian directory or torch.save dict for LDLQ")
     parser.add_argument("--strict-ldlq", action="store_true",
                         help="Fail immediately if any quantized layer is missing a matching Hessian")
+    parser.add_argument("--cholesky-dtype", choices=["auto", "fp64", "fp32"], default="auto",
+                        help="Cholesky precision policy for LDLQ (default: auto)")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     if args.hessians is None:
@@ -38,7 +40,8 @@ def main():
         hessians = torch.load(args.hessians, map_location="cpu", weights_only=True, mmap=True)
     convert_checkpoint(args.source, args.destination, preset=args.preset, code=args.code,
                        rot_in_max=args.rot_in_max, rot_out=args.rot_out, beam=args.beam,
-                       hessians=hessians, strict_ldlq=args.strict_ldlq)
+                       hessians=hessians, strict_ldlq=args.strict_ldlq,
+                       cholesky_dtype=args.cholesky_dtype)
 
 
 if __name__ == "__main__":

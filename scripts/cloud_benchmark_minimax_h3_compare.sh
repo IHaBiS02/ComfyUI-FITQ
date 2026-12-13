@@ -67,7 +67,7 @@ TE_DIR="${COMFY_DIR}/models/text_encoders"
 
 mkdir -p "${BENCH_MODELS_DIR}" "${BENCH_OUT_ROOT}" "${SAMPLES_DIR}"
 
-export HF_HUB_ENABLE_HF_TRANSFER=1
+export HF_XET_HIGH_PERFORMANCE=1
 export HF_HUB_CACHE="${HF_HUB_CACHE:-${WORK_DIR}/.hf_cache/hub}"
 if [[ -z "${HF_XET_CACHE:-}" ]]; then
     TMP_AVAIL_KB="$(df -Pk /tmp 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)"

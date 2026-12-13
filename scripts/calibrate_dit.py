@@ -15,14 +15,38 @@ import sys
 import time
 
 FITQ_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ROOT_DIR = os.path.dirname(FITQ_DIR)
-COMFY_DIR = os.path.join(ROOT_DIR, "ComfyUI")
-sys.path.insert(0, COMFY_DIR)
 sys.path.insert(0, FITQ_DIR)
+
+
+def _discover_comfy_dir(explicit: str | None = None) -> str:
+    candidates = []
+    if explicit:
+        candidates.append(explicit)
+    env_dir = os.environ.get("COMFYUI_DIR")
+    if env_dir:
+        candidates.append(env_dir)
+    # Standard ComfyUI/custom_nodes/ComfyUI-FITQ layout
+    parent = os.path.dirname(FITQ_DIR)
+    grandparent = os.path.dirname(parent)
+    if os.path.basename(parent) == "custom_nodes":
+        candidates.append(grandparent)
+    # Sibling ComfyUI checkout
+    candidates.append(os.path.join(parent, "ComfyUI"))
+    for cand in candidates:
+        if cand and os.path.isfile(os.path.join(cand, "comfy", "sd.py")):
+            return os.path.abspath(cand)
+    raise FileNotFoundError(
+        "Could not locate ComfyUI installation; pass --comfy-dir or set COMFYUI_DIR."
+    )
+
 
 import torch
 
-from fitq_comfy.quantizer.calibrate import collect_hessians, save_hessian_dir
+from fitq_comfy.quantizer.calibrate import (
+    collect_hessians,
+    fingerprint_checkpoint,
+    save_hessian_dir,
+)
 from fitq_comfy.quantizer.dit_profiles import select_code
 
 CALIB_PROMPTS = [
@@ -69,6 +93,7 @@ def main():
     ap.add_argument("--arch", choices=["anima", "moss", "krea2", "minimax_h3", "minimax_h3_image"], required=True)
     ap.add_argument("--model", required=True)
     ap.add_argument("--out", required=True, help="Output directory for per-layer Hessian .pt files")
+    ap.add_argument("--comfy-dir", default=None, help="Optional explicit path to ComfyUI root directory")
     ap.add_argument("--clip", default=None, help="Optional explicit text encoder path")
     ap.add_argument("--steps", type=int, default=6)
     ap.add_argument("--prompts", type=int, default=2)
@@ -81,6 +106,10 @@ def main():
                     help="Max transformer blocks accumulated per pass (0 = auto safe default)")
     args = ap.parse_args()
 
+    comfy_dir = _discover_comfy_dir(args.comfy_dir)
+    if comfy_dir not in sys.path:
+        sys.path.insert(0, comfy_dir)
+
     sys.argv = ["main.py", "--use-ck-attention"]
     import comfy.options
     comfy.options.enable_args_parsing()
@@ -89,7 +118,7 @@ def main():
     import comfy.sd
 
     t0 = time.perf_counter()
-    models_te = os.path.join(COMFY_DIR, "models/text_encoders")
+    models_te = os.path.join(comfy_dir, "models", "text_encoders")
     if args.arch == "anima":
         clip_path = args.clip or os.path.join(models_te, "qwen_3_06b_base.safetensors")
         clip_type = comfy.sd.CLIPType.STABLE_DIFFUSION
@@ -166,6 +195,7 @@ def main():
         latent_img = comfy.sample.fix_empty_latent_channels(model, latent_img)
 
     total_saved = 0
+    ckpt_fp = fingerprint_checkpoint(args.model)
     for ci, cblocks in enumerate(chunks):
         wanted = set().union(*(by_block[b] for b in cblocks))
         with collect_hessians(dm, select=lambda n, _m, _w=wanted: n in _w, batch_rows=512, accum_dtype=torch.float32) as hessians:
@@ -175,7 +205,14 @@ def main():
                     model, noise, args.steps, cfg, sampler, "simple",
                     pos, neg, latent_img, denoise=1.0, disable_pbar=True, seed=1000 + i,
                 )
-            save_hessian_dir(hessians, args.out, save_dtype=torch.float32)
+            pass_meta = {
+                "fingerprint": ckpt_fp,
+                "architecture": args.arch,
+                "prompts": int(args.prompts),
+                "steps": int(args.steps),
+                "complete": (ci + 1 == len(chunks)),
+            }
+            save_hessian_dir(hessians, args.out, save_dtype=torch.float32, metadata=pass_meta)
             total_saved += len(hessians)
             hessians.clear()
         gc.collect()

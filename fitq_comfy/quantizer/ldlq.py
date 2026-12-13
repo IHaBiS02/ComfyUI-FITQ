@@ -42,16 +42,30 @@ def _no_tf32_ctx():
     return _Ctx()
 
 
-def reverse_cholesky(H, damp=0.01, *, device=None, rot_in=1, sign_in=None, prefer_fp32=False):
+def _is_fast_fp64_gpu(device: torch.device) -> bool:
+    """Return True on datacenter GPUs with full/half-rate FP64 (A100 SM80, H100 SM90)."""
+    if device.type != "cuda":
+        return False
+    major, minor = torch.cuda.get_device_capability(device)
+    return (major, minor) in {(8, 0), (9, 0)}
+
+
+def reverse_cholesky(H, damp=0.01, *, device=None, rot_in=1, sign_in=None,
+                     prefer_fp32=None, cholesky_dtype="auto"):
     """Return (U, dead), with U = flip(chol(flip(H_prepared))⁻¹).
 
-    When ``prefer_fp32=True`` on CUDA with ``damp >= 1e-3``, runs exact IEEE FP32
-    Cholesky + triangular solve (avoiding 1/64-rate consumer FP64 on GeForce GPUs)
-    with automatic FP64 fallback on LinAlgError or non-finite output.
+    ``cholesky_dtype`` controls precision policy:
+    - ``"fp64"``: strict IEEE FP64 Cholesky + triangular solve (CPU fallback on OOM).
+    - ``"fp32"``: prefer GPU IEEE FP32 (TF32 disabled) with FP64 fallback on failure/non-finite.
+    - ``"auto"`` (default): use FP64 on fast-FP64 datacenter GPUs (A100/H100); on consumer GPUs,
+      try FP32 when ``damp >= 1e-3`` and verify factorization residual (<= 1e-3) before accepting,
+      retrying in FP64 automatically if ill-conditioned.
     """
+    if cholesky_dtype not in ("auto", "fp64", "fp32"):
+        raise ValueError(f"cholesky_dtype must be 'auto', 'fp64', or 'fp32', got {cholesky_dtype!r}")
     device = torch.device(device if device is not None else H.device)
 
-    def factor(on_device, solve_dtype):
+    def factor(on_device, solve_dtype, *, verify_residual=False):
         h, dead = prepare_hessian(H, damp, device=on_device)
         if solve_dtype != torch.float64:
             h = h.to(dtype=solve_dtype)
@@ -62,8 +76,20 @@ def reverse_cholesky(H, damp=0.01, *, device=None, rot_in=1, sign_in=None, prefe
             if rot_in != 1:
                 h = rotate_in(h, sign_in, rot_in, dtype=solve_dtype)
                 h = rotate_in(h.T, sign_in, rot_in, dtype=solve_dtype).T
-            chol = torch.linalg.cholesky(h.flip((0, 1)))
+            h_flip = h.flip((0, 1))
             del h
+            chol = torch.linalg.cholesky(h_flip)
+            if verify_residual and solve_dtype != torch.float64:
+                # Cheap O(K^2) randomized Freivalds check: ||L L^T v - H v|| / ||H v|| <= 1e-3
+                gen = torch.Generator(device=on_device).manual_seed(0)
+                v = torch.randn((chol.shape[0], 4), dtype=solve_dtype, device=on_device, generator=gen)
+                lhs = chol @ (chol.T @ v)
+                rhs = h_flip @ v
+                rel = (lhs - rhs).norm() / rhs.norm().clamp(min=1e-12)
+                del v, lhs, rhs
+                if not torch.isfinite(rel) or float(rel.item()) > 1e-3:
+                    raise torch.linalg.LinAlgError(f"FP32 Cholesky residual too high ({float(rel.item()):.2e})")
+            del h_flip
             eye = torch.eye(chol.shape[0], dtype=solve_dtype, device=on_device)
             inverse = torch.linalg.solve_triangular(chol, eye, upper=False)
             del chol, eye
@@ -76,11 +102,20 @@ def reverse_cholesky(H, damp=0.01, *, device=None, rot_in=1, sign_in=None, prefe
             if ctx is not None:
                 ctx.__exit__(None, None, None)
 
+    if cholesky_dtype == "fp64":
+        try_fp32 = False
+    elif cholesky_dtype == "fp32":
+        try_fp32 = True
+    elif prefer_fp32 is not None:
+        try_fp32 = bool(prefer_fp32) and not _is_fast_fp64_gpu(device)
+    else:
+        try_fp32 = not _is_fast_fp64_gpu(device)
+
     if device.type == "cuda":
         free, _ = torch.cuda.mem_get_info(device)
-        if prefer_fp32 and damp >= 1e-3 and 6 * H.numel() * 4 + H.numel() * 8 + (128 << 20) <= free:
+        if try_fp32 and damp >= 1e-3 and 6 * H.numel() * 4 + H.numel() * 8 + (128 << 20) <= free:
             try:
-                return factor(device, torch.float32)
+                return factor(device, torch.float32, verify_residual=(cholesky_dtype == "auto"))
             except torch.linalg.LinAlgError:
                 torch.cuda.empty_cache()
             except torch.cuda.OutOfMemoryError:

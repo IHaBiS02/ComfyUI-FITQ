@@ -511,8 +511,15 @@ extern "C" __global__ void fitq_int32_epilogue_bf16_v4(
         float rs0, rs1, rs2, rs3;
         if (res_scales) {
             if (res_scale_stride) {
-                float4 sc4 = reinterpret_cast<const float4*>(res_scales)[col4];
-                rs0 = sc4.x; rs1 = sc4.y; rs2 = sc4.z; rs3 = sc4.w;
+                if ((reinterpret_cast<unsigned long long>(res_scales) & 15ull) == 0ull) {
+                    float4 sc4 = reinterpret_cast<const float4*>(res_scales)[col4];
+                    rs0 = sc4.x; rs1 = sc4.y; rs2 = sc4.z; rs3 = sc4.w;
+                } else {
+                    rs0 = res_scales[col];
+                    rs1 = res_scales[col + 1];
+                    rs2 = res_scales[col + 2];
+                    rs3 = res_scales[col + 3];
+                }
             } else {
                 rs0 = rs1 = rs2 = rs3 = res_scales[0];
             }
@@ -585,8 +592,15 @@ extern "C" __global__ void fitq_bf16_rank1_epilogue_v4(
         float rs0, rs1, rs2, rs3;
         if (res_scales) {
             if (res_scale_stride) {
-                float4 sc4 = reinterpret_cast<const float4*>(res_scales)[col4];
-                rs0 = sc4.x; rs1 = sc4.y; rs2 = sc4.z; rs3 = sc4.w;
+                if ((reinterpret_cast<unsigned long long>(res_scales) & 15ull) == 0ull) {
+                    float4 sc4 = reinterpret_cast<const float4*>(res_scales)[col4];
+                    rs0 = sc4.x; rs1 = sc4.y; rs2 = sc4.z; rs3 = sc4.w;
+                } else {
+                    rs0 = res_scales[col];
+                    rs1 = res_scales[col + 1];
+                    rs2 = res_scales[col + 2];
+                    rs3 = res_scales[col + 3];
+                }
             } else {
                 rs0 = rs1 = rs2 = rs3 = res_scales[0];
             }
