@@ -78,8 +78,51 @@ MOSS-Image FFN Down (`M=4096, N=3072, K=8192`, BF16 I/O, `rot_in=1024`, `rot_out
 
 | Model | File Size | Avg bpw (FITQ bpw) | KSampler (steady) | Peak RAM | Peak VRAM | vs INT8 PSNR / WinSSIM |
 |---|---:|---:|---|---:|---:|---|
-| INT8 ConvRot | 13.16 GiB | 8.81 (~8.0) | 41.50s (`4.763 s/it`) | 20.28 GiB | 2,548 MiB | ref |
-| **FITQ `compact-ldlq`** | **6.41 GiB (-51.3%)** | **4.29 (3.66)** | **43.83s (`4.820 s/it`)** | **13.46 GiB (-6.82 GiB)** | **2,717 MiB** | **21.49 dB / 0.8140** |
+| INT8 ConvRot | 13.16 GiB | 8.81 (~8.0) | 64.89s (`5.082 s/it`) | 12.87 GiB | 986 MiB | ref |
+| **FITQ `compact-ldlq`** | **6.41 GiB (-51.3%)** | **4.29 (3.66)** | **56.56s (`4.827 s/it`, `-12.8%`, faster than INT8!)** | **10.73 GiB (-2.14 GiB)** | **1,123 MiB** | **21.49 dB / 0.8140** |
+
+---
+
+## 4.5. Native ComfyUI `W4A8` (RTN) vs `W4A8 + LDLQ` vs `FITQ`
+
+Using [`scripts/quantize_w4a8_ldlq.py`](../scripts/quantize_w4a8_ldlq.py), we can apply exact Regular-Hadamard ConvRot-basis panel-blocked LDLQ directly to ComfyUI's stock `AsymW4A8Int8Layout` (`asym_w4a8_int8`, `w6a8_int8`, `w5a8_int8`, `w3a8_int8`) — requiring **zero custom nodes at inference** and **zero runtime speed overhead**.
+
+### Anima v1.1 (`896×1152`, 20 steps) — `W4A8` RTN vs `FITQ` vs `INT8-ConvRot`
+
+![Anima W4A8 vs FITQ Comparison](images/anima_w4a8_vs_fitq.webp)
+
+| Model | File Size | KSampler (`s/it`) | Peak RAM | vs BF16 PSNR / WinSSIM / MAE |
+|---|---:|---|---:|---|
+| BF16 (source) | 3.90 GiB | `2.703 s/it` | 10.05 GiB | ref |
+| INT8 ConvRot + LDLQ | 2.26 GiB | `1.583 s/it` | 4.65 GiB | 22.49 dB / 0.8262 / 9.53 |
+| INT8 ConvRot (RTN) | 2.47 GiB | `1.717 s/it` | 5.12 GiB | 21.47 dB / 0.7943 / 11.04 |
+| **FITQ `balanced-gptaq`** | **1.53 GiB** | `2.241 s/it` | **4.58 GiB** | **20.98 dB / 0.7302 / 12.42** |
+| ComfyUI `W4A8` (RTN) | 1.54 GiB | `1.750 s/it` | 4.35 GiB | 18.51 dB / 0.6272 / 18.73 |
+| FITQ `ultra-gptaq` | 1.22 GiB | `2.178 s/it` | 3.79 GiB | 16.78 dB / 0.6034 / 21.84 |
+
+### MOSS-Image SFT (`1024×1024`, 16 steps) — `W4A8` (RTN) vs `W4A8 + LDLQ` vs `FITQ`
+
+![MOSS W4A8 + LDLQ vs FITQ Comparison](images/moss_w4a8_ldlq_compare.webp)
+
+| Model | File Size | KSampler (`s/it`) | Peak RAM | vs BF16 PSNR / WinSSIM / MAE |
+|---|---:|---|---:|---|
+| BF16 (source) | 9.47 GiB | `120.66s` (`7.236 s/it`) | 25.35 GiB | ref |
+| INT8 ConvRot (RTN) | 5.04 GiB | `76.00s` (`4.578 s/it`) | 13.44 GiB | 29.38 dB / 0.9579 / 4.69 |
+| **FITQ `balanced-gptaq`** | **3.01 GiB** | `77.86s` (`4.620 s/it`) | **11.41 GiB** | **24.68 dB / 0.8793 / 9.02** |
+| **FITQ `balanced-ldlq`** | **3.01 GiB** | `75.84s` (`4.588 s/it`) | **11.38 GiB** | **23.81 dB / 0.8788 / 10.56** |
+| **ComfyUI `W4A8 + LDLQ` (zero custom node)** | **3.10 GiB** | **`73.61s` (`4.162 s/it`)** | 11.66 GiB | **21.19 dB / 0.7979 / 13.25 (`+4.49 dB`, `-50.2%` MAE vs RTN!)** |
+| ComfyUI `W4A8` (RTN) | 3.10 GiB | `68.78s` (`4.136 s/it`) | 11.68 GiB | 16.70 dB / 0.6859 / 26.61 (hazy collapse) |
+
+### Official Krea2 Turbo 12.8B (`1024×1024`, 8 steps) — `W4A8` (RTN) vs `W4A8 + LDLQ` vs `FITQ`
+
+![Krea2 W4A8 + LDLQ vs FITQ Comparison](images/krea2_w4a8_ldlq_compare.webp)
+
+| Model | File Size | KSampler (`s/it`) | Peak RAM | vs INT8 PSNR / WinSSIM / MAE |
+|---|---:|---|---:|---|
+| INT8 ConvRot + LDLQ | 12.56 GiB | `55.36s` (`5.164 s/it`) | 16.22 GiB | ref |
+| **ComfyUI `W4A8 + LDLQ` (zero custom node)** | 8.21 GiB | **`40.43s` (`4.421 s/it`)** | 15.29 GiB | **23.09 dB / 0.8531 / 7.33 (`+1.40 dB`, `-25.4%` MAE vs RTN!)** |
+| **FITQ `compact-ldlq`** | **6.41 GiB (-1.80 GiB)** | `43.91s` (`4.698 s/it`) | **13.45 GiB (-1.84 GiB)** | **22.16 dB / 0.8028 / 9.49** |
+| ComfyUI `W4A8` (RTN) | 8.21 GiB | `41.25s` (`4.415 s/it`) | 15.28 GiB | 21.69 dB / 0.7997 / 9.82 |
 
 ---
 
@@ -116,3 +159,6 @@ Each diff heatmap displays `|candidate - BF16| × 4` on a dark-to-bright percept
 1. **Block LDLQ is essential for 3.5–4.5 bit FITQ on DiTs**: Adding Hessian-aware error feedback improves FITQ visual fidelity by **+5.7 dB on Anima** (`14.42 → 20.15 dB`) and **+11.7 dB on MOSS-Image** (`12.10 → 23.81 dB`), turning 3.5–4.5 bpw trellis checkpoints into production-usable DiT models at ~30–40% of BF16 size.
 2. **Regular-Hadamard LDLQ also upgrades INT8-ConvRot on edge-sensitive models**: On Anima, quantizing all 280 blocks with INT8-ConvRot + LDLQ (`2.26 GiB`, `1.583 s/it`, `22.49 dB`) beats keeping 26 sensitive edge layers in BF16 under RTN (`2.47 GiB`, `1.717 s/it`, `21.47 dB`) in size, speed, **and** quality simultaneously.
 3. **Full SnapRef compatibility**: Preserving PyTorch forward hooks in `linear_input_act` enables SnapRef Anima and SnapRef Moss to run seamlessly on FITQ checkpoints with **2–9 GiB lower system RAM**.
+4. **Complementary choice between `W4A8/W6A8 + LDLQ` and `FITQ`**:
+   - **`W4A8/W6A8 + LDLQ`** (`scripts/quantize_w4a8_ldlq.py`) gives **100% stock ComfyUI compatibility** (zero custom nodes) and fastest fused MMA throughput while eliminating RTN's haze/drift (`+4.49 dB` on MOSS-Image, `+1.40 dB` on Krea2 Turbo).
+   - **`FITQ + LDLQ/GPTAQ`** wins on **rate-distortion efficiency** at equal or smaller bitrates (`+2.62–3.49 dB` higher PSNR than `W4A8 + LDLQ` on MOSS at smaller size, and `~3.6 bpw` compression like Krea2 `6.41 GiB` / MiniMax-H3 `10.98 GiB` when RAM/VRAM is tight).

@@ -22,6 +22,11 @@ Examples:
   python scripts/quantize_model.py \
       ../ComfyUI/models/diffusion_models/anima-aesthetic-v1.1.safetensors \
       models_out/anima-int8convrot-ldlq.safetensors --format int8_convrot
+
+  # Any DiT BF16 -> Native ComfyUI W4A8 / W6A8 + ConvRot-basis LDLQ (zero custom node needed!)
+  python scripts/quantize_model.py \
+      ../ComfyUI/models/diffusion_models/moss_image_sft_bf16.safetensors \
+      models_out/moss-w4a8-ldlq.safetensors --format asym_w4a8_int8
 """
 from __future__ import annotations
 
@@ -59,11 +64,16 @@ def _run(cmd: list[str]) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(
-        description="One-command FITQ / INT8-ConvRot quantizer with automatic Hessian calibration + LDLQ."
+        description="One-command FITQ / INT8-ConvRot / W3A8-W6A8 quantizer with automatic Hessian calibration + LDLQ."
     )
     ap.add_argument("source", type=Path, help="Input .safetensors checkpoint or sharded HF directory")
     ap.add_argument("destination", type=Path, help="Output quantized .safetensors path (or dir with --sharded)")
-    ap.add_argument("--format", choices=("fitq", "int8_convrot"), default="fitq", help="Target format (default: fitq)")
+    ap.add_argument(
+        "--format",
+        choices=("fitq", "int8_convrot", "asym_w4a8_int8", "w6a8_int8", "w5a8_int8", "w3a8_int8", "w4a8", "w6a8", "w5a8", "w3a8"),
+        default="fitq",
+        help="Target format (default: fitq)",
+    )
     sel = ap.add_mutually_exclusive_group()
     sel.add_argument("--preset", choices=PRESETS, default="balanced", help="FITQ quality preset (default: balanced)")
     sel.add_argument("--code", choices=sorted(CODE_SPECS), help="Override all FITQ layers with a single code")
@@ -93,6 +103,11 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     source = args.source.resolve()
     dest = args.destination.resolve()
+    if (source.is_dir() or args.sharded) and args.format not in ("fitq", "int8_convrot"):
+        ap.error(
+            f"--format {args.format} currently supports single-file .safetensors checkpoints only "
+            "(sharded directory input/output is supported for --format fitq and int8_convrot)."
+        )
     arch = _detect_arch(source)
     logging.info("Detected architecture: %s (%s)", arch, source.name)
 
@@ -207,12 +222,26 @@ def main() -> None:
             cmd += ["--hessians", str(hessian_dir)]
         if args.strict_ldlq:
             cmd.append("--strict-ldlq")
-    else:
+    elif args.format == "int8_convrot":
         cmd = [
             sys.executable,
             str(SCRIPT_DIR / "quantize_int8_convrot_ldlq.py"),
             str(source),
             str(dest),
+        ]
+        if hessian_dir is not None:
+            cmd += ["--hessians", str(hessian_dir)]
+        if args.strict_ldlq:
+            cmd.append("--strict-ldlq")
+        if args.protect_anima_edges:
+            cmd.append("--protect-anima-edges")
+    else:
+        cmd = [
+            sys.executable,
+            str(SCRIPT_DIR / "quantize_w4a8_ldlq.py"),
+            str(source),
+            str(dest),
+            "--format", args.format,
         ]
         if hessian_dir is not None:
             cmd += ["--hessians", str(hessian_dir)]

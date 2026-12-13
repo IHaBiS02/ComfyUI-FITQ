@@ -7,7 +7,8 @@ Diffusion Transformer(DiT) 모델을 위한 **FITQ 1.0**(Fewest-Instruction Trel
 ## 주요 특징
 
 - **표준 FITQ 1.0 코덱 (`t2`, `t2p5`, `t3`, `t3p5`, `t4`, `t5`, `t6`)**: 공식 FITQ 1.0 §6.8 테스트 벡터 19종 100% 일치.
-- **`nvcc` 없는 SM80/SM86+ CUDA 런타임**: PyTorch/시스템 `libnvrtc` + Triton/시스템 `ptxas`로 `.cu` 커널을 자동 컴파일합니다(Linux + `g++` + CUDA 12/13 환경 지원, 그 외 플랫폼은 PyTorch eager 폴백). **Zero-Centre SWAR INT8 디코드(`t3p5`/`t4`) + `comfy_kitchen` CUTLASS INT8 직결(`cutlass_int8_dequant` / `cutlass_int8_dequant_residual` / `cutlass_int8_dequant_rank1(_residual)`)**, 벡터화 `uint4` BF16 residual 에필로그(`v8`), 그리고 3-stage `cp.async` `128×256` 1×8-워프 `fitq_gemm_sm86_*_wide` 폴백(`214–215` 레지스터, 0바이트 스필, `M=256`에서 하이브리드 대비 `2.38×`, MOSS FFNdn `t5`/`t6`에서 `1.30–1.38×` 빠르며 `W_s8` 버퍼 0바이트; 기존 `128×128` `18.4 TOPS` 커널에서 업그레이드)으로 RTX 3050 4GB 노트북 GPU에서 **32~40.7 TOPS**를 달성하고, **MOSS-Image(`75.84s` vs `76.00s`)와 MOSS SnapRef(`103.31s` vs `106.17s`)에서 INT8-ConvRot과 동등한 실측 생성 속도로 파일 크기를 40% 절감**했습니다. (RTX 30/40/50 시리즈, A100/H100 등 SM80 이상 전 세대 호환; SM75 이하/ROCm/CPU는 청크 PyTorch eager 폴백)
+- **`nvcc` 없는 Linux · Windows 네이티브 SM80/SM86+ CUDA 런타임**: PyTorch 내장 `libnvrtc`로 `.cu` 커널을 직접 CUBIN으로 컴파일하고 순수 Python `ctypes` CUDA Driver API로 실행합니다(**Windows에서 Visual Studio·`g++`·`nvcc` 불필요**, Linux에서는 `ptxas`/C++ 확장 경로도 지원, 그 외 플랫폼은 PyTorch eager 폴백). **Zero-Centre SWAR INT8 디코드(`t3p5`/`t4`) + `comfy_kitchen` CUTLASS INT8 직결(`cutlass_int8_dequant` / `cutlass_int8_dequant_residual` / `cutlass_int8_dequant_rank1(_residual)`)**, 벡터화 `uint4` BF16 residual 에필로그(`v8`), 그리고 3-stage `cp.async` `128×256` 1×8-워프 `fitq_gemm_sm86_*_wide` 폴백(`214–215` 레지스터, 0바이트 스필, `M=256`에서 하이브리드 대비 `2.38×`, MOSS FFNdn `t5`/`t6`에서 `1.30–1.38×` 빠르며 `W_s8` 버퍼 0바이트)으로 RTX 3050 4GB 노트북 GPU에서 **32~40.7 TOPS**를 달성하고, **MOSS-Image(`75.84s` vs `76.00s`), Krea2 Turbo(`56.56s` vs `64.89s`, `-12.8%`), MOSS SnapRef(`103.31s` vs `106.17s`)에서 INT8-ConvRot과 동등하거나 더 빠른 속도로 파일 크기를 40~51% 절감**했습니다.
+- **ComfyUI 네이티브 `W3A8 / W4A8 / W5A8 / W6A8 + ConvRot-LDLQ` 양자화기 (`scripts/quantize_w4a8_ldlq.py`)**: 순정 ComfyUI의 `AsymW4A8Int8Layout` 포맷(추론 시 커스텀 노드 불필요!)을 100% 그대로 유지하면서 Regular-Hadamard ConvRot 기저 패널-블록 LDLQ 및 선택적 GPTAQ 시프트를 적용해, 속도 손실 0%로 RTN 대비 화질을 대폭 끌어올립니다(**MOSS-Image W4A8 `+4.49 dB` / MAE `-50.2%`**, **Krea2 Turbo W4A8 `+1.40 dB` / MAE `-25.4%`**).
 - **GPU Tail-Biting Trellis 인코더 + Block LDLQ (`d=16`)**: 2-패스 QTIP Alg. 4 비터비 인코더(RTX 3050 기준 최대 25k tiles/s) + 저RAM 스트리밍 헤시안 수집(`HessianDir`, RAM 3 GiB 미만) + FP64 역방향 Cholesky Block LDLQ.
 - **무수정 ComfyUI · SnapRef · LoRA 통합**: 커스텀 노드 로드 시 `FITQLayout`과 `QUANT_ALGOS["fitq"]`를 동적 등록하고, **SnapRef Anima / SnapRef Moss**의 PyTorch forward hook을 보존하며, `linear_input_act`에서 `gelu_tanh`/`situ`/`swiglu`/residual 퓨전 및 일반 LoRA(임시 float 패치 / 저VRAM 패치) 폴백을 지원합니다.
 - **클라우드 / Vast.ai 33B DiT 양자화기**: **MiniMax-H3** 및 **MiniMax-H3-Image**용 샤딩 safetensors 스트리밍 양자화 스크립트 포함([docs/VASTAI_MINIMAX_H3.md](docs/VASTAI_MINIMAX_H3.md)).
@@ -23,7 +24,8 @@ Diffusion Transformer(DiT) 모델을 위한 **FITQ 1.0**(Fewest-Instruction Trel
 | INT8 ConvRot (RTN, 254블록 + 민감 26개 BF16) | 2.47 GiB | 10.14 (~8.0) | 36.57s (`1.717 s/it`) | 5.12 GiB | 2,873 MiB | 21.47 dB / 0.7943 |
 | **INT8 ConvRot + LDLQ (전 280블록)** | **2.26 GiB (-215 MiB)** | **9.28 (~8.0)** | **32.55s (`1.583 s/it`)** | **4.65 GiB** | **2,775 MiB** | **22.49 dB / 0.8262 (+1.02 dB)** |
 | FITQ `compact` (RTN, 280블록) | 1.38 GiB | 5.67 (3.74) | 43.94s (`2.160 s/it`) | 3.33 GiB | 2,523 MiB | 14.42 dB / 0.4773 |
-| **FITQ `balanced-ldlq` (280블록)** | **1.53 GiB (39.3%)** | **6.29 (4.47)** | **38.80s (`1.856 s/it`)** | **3.33 GiB** | **2,622 MiB** | **20.15 dB / 0.7496** |
+| ComfyUI `W4A8` (RTN) | 1.54 GiB | 6.31 (~4.5) | 36.7s (`1.750 s/it`) | 4.35 GiB | 2,616 MiB | 18.51 dB / 0.6272 |
+| **FITQ `balanced-ldlq` (280블록)** | **1.53 GiB (39.3%)** | **6.29 (4.47)** | **38.80s (`1.856 s/it`)** | **3.33 GiB** | **2,622 MiB** | **20.15 dB / 0.7496** (`gptaq`: **20.98 dB**) |
 | SnapRef Anima (`balanced-ldlq`, 16st) | 1.53 GiB | 6.29 (4.47) | 47.70s (`2.783 s/it`) | 4.83 GiB | 2,934 MiB | 18.21 dB / 0.7229 (vs INT8) |
 
 ### MOSS-Image SFT (`1024×1024`, 16 steps, CFG 2.5, `er_sde`/`simple`)
@@ -33,14 +35,19 @@ Diffusion Transformer(DiT) 모델을 위한 **FITQ 1.0**(Fewest-Instruction Trel
 | INT8 ConvRot (RTN) | 5.04 GiB | 8.53 (~8.0) | 76.00s (`4.578 s/it`) | 13.44 GiB | 2,120 MiB | 29.38 dB / 0.9579 |
 | INT8 ConvRot + LDLQ (168 레이어) | 5.04 GiB | 8.53 (~8.0) | 78.08s (`4.669 s/it`) | 13.24 GiB | 2,120 MiB | 28.92 dB / 0.9524 |
 | FITQ `compact` (RTN) | 2.64 GiB | 4.46 (3.67) | 84.75s (`5.137 s/it`) | 11.00 GiB | 2,316 MiB | 12.10 dB / 0.4628 (vs INT8) |
-| **FITQ `balanced-ldlq`** | **3.01 GiB (BF16의 31.7%)** | **5.08 (4.34)** | **75.84s (`4.588 s/it`, INT8 역전!)** | **11.38–12.17 GiB** | **2,246 MiB** | **23.81 dB / 0.8788** |
+| ComfyUI `W4A8` (RTN, 커스텀 노드 불필요) | 3.10 GiB | 5.24 (~4.5) | 68.78s (`4.136 s/it`) | 11.68 GiB | 2,120 MiB | 16.70 dB / 0.6859 |
+| **ComfyUI `W4A8 + LDLQ` (커스텀 노드 불필요)** | **3.10 GiB** | **5.24 (~4.5)** | **73.61s (`4.162 s/it`)** | **11.66 GiB** | **2,120 MiB** | **21.19 dB / 0.7979 (RTN 대비 `+4.49 dB`)** |
+| **FITQ `balanced-ldlq` / `gptaq`** | **3.01 GiB (BF16의 31.7%)** | **5.08 (4.34)** | **75.84s (`4.588 s/it`, INT8 역전!)** | **11.38–12.17 GiB** | **2,246 MiB** | **23.81 dB / 0.8788** (`gptaq`: **24.68 dB / 0.8793**) |
 | SnapRef Moss (`balanced-ldlq`, 1024², SLG22, 20st) | 3.01 GiB | 5.08 (4.34) | **103.31s (`5.018 s/it`, INT8 역전!)** | **14.02 GiB** | 2,413 MiB | 캐릭터 정체성 유지 (vs BF16 RAM `-9.23 GiB`) |
 
 ### Krea2 Turbo 12.8B (`1024×1024`, 8 steps, CFG 1.0, `euler`/`simple`)
 | 모델 | 파일 크기 | 평균 bpw (FITQ bpw) | KSampler (steady) | 피크 RAM | 피크 VRAM | vs INT8 PSNR / WinSSIM |
 |---|---:|---:|---|---:|---:|---|
-| INT8 ConvRot | 13.16 GiB | 8.81 (~8.0) | 41.50s (`4.763 s/it`) | 20.28 GiB | 2,548 MiB | 기준 |
-| **FITQ `compact-ldlq`** | **6.41 GiB (-51.3%)** | **4.29 (3.66)** | **43.83s (`4.820 s/it`)** | **13.46 GiB (-6.82 GiB)** | **2,717 MiB** | **21.49 dB / 0.8140** |
+| INT8 ConvRot (anime tuned) | 13.16 GiB | 8.81 (~8.0) | 64.89s (`5.082 s/it`) | 12.87 GiB | 986 MiB | 기준 |
+| **FITQ `compact-ldlq`** (anime tuned) | **6.41 GiB (-51.3%)** | **4.29 (3.66)** | **56.56s (`4.827 s/it`, `-12.8%`, INT8 역전!)** | **10.73 GiB (-2.14 GiB)** | **1,123 MiB** | **21.49 dB / 0.8140** |
+| 공식 Krea2 Turbo — ComfyUI `W4A8` (RTN) | 8.21 GiB | 5.49 (~4.5) | 41.25s (`4.415 s/it`) | 15.28 GiB | 1,924 MiB | 21.69 dB / 0.7997 |
+| **공식 Krea2 Turbo — ComfyUI `W4A8 + LDLQ`** | **8.21 GiB** | **5.49 (~4.5)** | **40.43s (`4.421 s/it`, 최고 속도!)** | **15.29 GiB** | **1,924 MiB** | **23.09 dB / 0.8531 (RTN 대비 `+1.40 dB`)** |
+| **공식 Krea2 Turbo — FITQ `compact-ldlq`** | **6.41 GiB (-1.80 GiB)** | **4.29 (3.66)** | **43.91s (`4.698 s/it`)** | **13.45 GiB (-1.84 GiB)** | **2,044 MiB** | **22.16 dB / 0.8028** |
 
 ## 설치 방법
 
@@ -80,6 +87,12 @@ python scripts/quantize_model.py \
 python scripts/quantize_model.py \
     ../ComfyUI/models/diffusion_models/anima-aesthetic-v1.1.safetensors \
     models_out/anima-int8convrot-ldlq.safetensors --format int8_convrot
+
+# 순정 ComfyUI 네이티브 W4A8 / W6A8 + ConvRot-LDLQ (추론 시 커스텀 노드 불필요!)
+python scripts/quantize_model.py \
+    ../ComfyUI/models/diffusion_models/moss_image_sft_bf16.safetensors \
+    models_out/moss-w4a8-ldlq.safetensors --format asym_w4a8_int8
+# 지원 포맷: asym_w4a8_int8 (w4a8), w6a8_int8 (w6a8), w5a8_int8 (w5a8), w3a8_int8 (w3a8)
 ```
 
 - **기본 지원 아키텍처 (자동 감지 + 자동 LDLQ 캘리브레이션)**: **`anima`**, **`moss`**, **`krea2`**, **`minimax_h3`**, **`minimax_h3_image`** (그 외 표준 DiT는 `generic`으로 자동 폴백; MiniMax-H3/H3-Image의 `token_refiner` 및 FP32 유지 레이어 `video_patch_proj`·`audio_patch_proj`·`final_layer`·`adaln_t_table`·`rope.inv_freq` 자동 보존)
@@ -88,7 +101,8 @@ python scripts/quantize_model.py \
   - `quality`: Attention `t6` / MLP `t5` (~5.3 bpw, 최고 화질)
   - `balanced` *(기본)*: Attention `t5` (Krea2는 `t4`) / MLP `t4` (~4.3–4.5 bpw)
   - `compact`: Attention `t4` / MLP `t3p5` (~3.65 bpw)
-  - `ultra`: Attention `t3p5` / MLP `t3` (~3.1–3.2 bpw)
+  - `ultra`: Attention `t3p5` / MLP `t2p5` (~2.8 bpw, `t3` 대비 4배 빠른 인코딩)
+  - `extreme`: Attention `t3p5` / MLP `t2` (~2.45 bpw, `t3` 대비 16배 빠른 인코딩)
   - 단일 비트 고정: `--code t4` 등 지정 (헤시안 없이 빠른 RTN만 수행하려면 `--no-ldlq`)
 
 ### 단계별 스크립트
@@ -111,6 +125,12 @@ python scripts/quantize_int8_convrot_ldlq.py \
     ComfyUI/models/diffusion_models/anima-aesthetic-v1.1.safetensors \
     models_out/anima-int8convrot-ldlq.safetensors \
     --hessians models_out/anima_v11_hessians
+
+# 4) 선택: 순정 ComfyUI 네이티브 W3A8/W4A8/W5A8/W6A8 + ConvRot-LDLQ 양자화
+python scripts/quantize_w4a8_ldlq.py \
+    ComfyUI/models/diffusion_models/moss_image_sft_bf16.safetensors \
+    models_out/moss-w4a8-ldlq.safetensors \
+    --format asym_w4a8_int8 --hessians models_out/moss_sft_hessians
 ```
 
 ## 테스트 실행
