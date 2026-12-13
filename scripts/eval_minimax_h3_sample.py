@@ -248,11 +248,20 @@ def main() -> None:
     sampler = args.sampler or ("res_multistep" if args.kind == "video" else "euler")
     cfg = args.cfg if args.cfg > 0 else 1.0
 
-    # 1. Encode or load cached conditioning (verify prompt matches cache)
+    # 1. Encode or load cached conditioning safely (weights_only=True + schema & prompt verification)
     cond_loaded = False
     if args.cond_cache is not None and args.cond_cache.is_file():
-        cond_obj = torch.load(args.cond_cache, map_location="cpu", weights_only=False)
-        if cond_obj.get("prompt") == prompt:
+        try:
+            cond_obj = torch.load(args.cond_cache, map_location="cpu", weights_only=True)
+        except Exception as exc:
+            print(f"WARNING: Ignoring conditioning cache {args.cond_cache} ({exc}); regenerating.", file=sys.stderr)
+            cond_obj = None
+        if (
+            isinstance(cond_obj, dict)
+            and cond_obj.get("prompt") == prompt
+            and isinstance(cond_obj.get("positive"), list)
+            and isinstance(cond_obj.get("negative"), list)
+        ):
             positive, negative = cond_obj["positive"], cond_obj["negative"]
             cond_loaded = True
     if not cond_loaded:

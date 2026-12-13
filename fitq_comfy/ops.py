@@ -378,7 +378,9 @@ def _eager_fitq_linear(x, streams, s_row, spec, unit, rot_in, rot_out, sign_in, 
             w_f32 = (q_u8.to(device=x_act.device, dtype=torch.float32) - float(spec.centre)) * float(unit) * s_row_f32[start:stop].to(x_act.device)[:, None]
             del q_u8
         if rot_out > 1:
-            s_out_chunk = sign_out_b[(start // 8):(stop // 8)] if sign_out_b is not None else None
+            s_out_chunk = sign_out_b[(start // 8):((stop + 7) // 8)] if sign_out_b is not None else None
+            if s_out_chunk is not None:
+                s_out_chunk = F.pad(s_out_chunk.to(x_act.device), (0, (-s_out_chunk.numel()) % 4))
             w_f32 = inv_rotate_out(w_f32.T, s_out_chunk, rot_out).T
         if rot_in > 1:
             w_f32 = inv_rotate_out(w_f32, sign_in_b.to(x_act.device) if sign_in_b is not None else None, rot_in)
@@ -446,7 +448,8 @@ def _cutlass_w_cap(device: torch.device) -> int:
 
 def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residual,
                     res_scale, out_dtype, sign_out, rot_out, eff_scale_centered=None,
-                    res_scale_orig_dtype=None, eff_scale_version=None, max_w_bytes=None):
+                    res_scale_orig_dtype=None, eff_scale_version=None, max_w_bytes=None,
+                    allow_async=True):
     m, k = a.shape
     n = eff_scale.numel()
     if k % 16 or n % 16 or not cuda_rt.has_cutlass_int8(a.device):
@@ -560,8 +563,11 @@ def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
     ranges = [(s, min(s + chunk_size, n)) for s in range(0, n, chunk_size)]
     avail_vram = _free_vram_budget(a.device)
     # Async double-buffering holds up to 2 decoded chunks simultaneously; fall back to sync decode under pressure.
-    async_fits = avail_vram is None or (2 * chunk_size * k <= avail_vram // 3)
+    async_fits = allow_async and (avail_vram is None or (2 * chunk_size * k <= avail_vram // 3))
     use_async_decode = len(ranges) > 1 and async_fits and not _is_capturing(a.device)
+    next_buf = next_ev = None
+    dec_submitted = False
+    compute_stream = dec_stream = None
     if use_async_decode:
         compute_stream = torch.cuda.current_stream(a.device)
         dec_stream = _decode_stream(a.device)
@@ -570,25 +576,33 @@ def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
         dec_stream.wait_event(ev_input)
 
         def _launch_decode(start_i, stop_i):
+            nonlocal dec_submitted
             with torch.cuda.stream(dec_stream):
+                streams.record_stream(dec_stream)
+                dec_submitted = True
                 buf = cuda_rt.dequant_s8_centered(spec, streams, n, k, start_i, stop_i - start_i)
                 ev = torch.cuda.Event()
                 ev.record(dec_stream)
             return buf, ev
 
-        next_buf, next_ev = _launch_decode(*ranges[0])
-    else:
-        next_buf = next_ev = None
-
     def _drain_pending():
-        nonlocal next_buf, next_ev
-        if use_async_decode and next_ev is not None:
-            compute_stream.wait_event(next_ev)
-            next_buf.record_stream(compute_stream)
-            next_buf = None
-            next_ev = None
+        nonlocal next_buf, next_ev, dec_submitted
+        if use_async_decode:
+            if next_ev is not None:
+                compute_stream.wait_event(next_ev)
+                if next_buf is not None:
+                    next_buf.record_stream(compute_stream)
+                next_buf = None
+                next_ev = None
+            elif dec_submitted:
+                compute_stream.wait_stream(dec_stream)
+            if dec_submitted:
+                streams.record_stream(dec_stream)
+                dec_submitted = False
 
     try:
+        if use_async_decode:
+            next_buf, next_ev = _launch_decode(*ranges[0])
         for idx, (start, stop) in enumerate(ranges):
             chunk = stop - start
             if use_async_decode:
@@ -683,7 +697,8 @@ def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
 
 def _hybrid_attempt(code, a, streams, x_scale, sum_a, eff_scale, *, bias, residual,
                     res_scale, out_dtype, sign_out, rot_out, eff_scale_centered=None,
-                    res_scale_orig_dtype=None, eff_scale_version=None, max_w_bytes=None):
+                    res_scale_orig_dtype=None, eff_scale_version=None, max_w_bytes=None,
+                    max_acc_bytes=None, allow_async=True):
     m, k = a.shape
     if k > 65536:
         raise ValueError(f"K={k} exceeds safe int32 accumulator limit (65536)")
@@ -697,18 +712,23 @@ def _hybrid_attempt(code, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
         res_scale_orig_dtype=res_scale_orig_dtype,
         eff_scale_version=eff_scale_version,
         max_w_bytes=max_w_bytes,
+        allow_async=allow_async,
     )
     if cutlass_out is not None:
         return cutlass_out
-    # Fallback: cap dequantized weight chunk and int32 accumulator based on VRAM tier.
-    max_n_w = _CHUNK_BYTES // k
-    acc_cap = 48 * 1024 * 1024
-    if a.device.type == "cuda" and _CHUNK_BYTES == _DEFAULT_CHUNK_BYTES:
-        w_tier = _cutlass_w_cap(a.device)
-        if w_tier >= 160 * 1024 * 1024:
-            acc_cap = 192 * 1024 * 1024
-        elif w_tier >= 96 * 1024 * 1024:
-            acc_cap = 96 * 1024 * 1024
+    # Fallback: cap dequantized weight chunk and int32 accumulator based on VRAM tier or retry budget.
+    w_budget = _CHUNK_BYTES if max_w_bytes is None else min(_CHUNK_BYTES, max_w_bytes)
+    max_n_w = w_budget // k
+    if max_acc_bytes is not None:
+        acc_cap = max_acc_bytes
+    else:
+        acc_cap = 48 * 1024 * 1024
+        if a.device.type == "cuda" and _CHUNK_BYTES == _DEFAULT_CHUNK_BYTES:
+            w_tier = _cutlass_w_cap(a.device) if max_w_bytes is None else min(_cutlass_w_cap(a.device), max_w_bytes)
+            if w_tier >= 160 * 1024 * 1024:
+                acc_cap = 192 * 1024 * 1024
+            elif w_tier >= 96 * 1024 * 1024:
+                acc_cap = 96 * 1024 * 1024
     max_n_acc = acc_cap // (4 * m)
     chunk_size = min(n, max(64, (min(max_n_w, max_n_acc) // 64) * 64))
     rotated = rot_out > 1
@@ -740,6 +760,18 @@ def _hybrid_attempt(code, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
 def _hybrid(code, a, streams, x_scale, sum_a, eff_scale, *, bias, residual,
             res_scale, out_dtype, sign_out, rot_out, eff_scale_centered=None,
             res_scale_orig_dtype=None, eff_scale_version=None):
+    capturing = a.is_cuda and _is_capturing(a.device)
+    if capturing:
+        # Never call empty_cache() or mutate adaptive retry plans during CUDA Graph capture.
+        return _hybrid_attempt(
+            code, a, streams, x_scale, sum_a, eff_scale, bias=bias,
+            residual=residual, res_scale=res_scale, out_dtype=out_dtype,
+            sign_out=sign_out, rot_out=rot_out,
+            eff_scale_centered=eff_scale_centered,
+            res_scale_orig_dtype=res_scale_orig_dtype,
+            eff_scale_version=eff_scale_version,
+            allow_async=False,
+        )
     oom_types = cuda_rt.oom_error_types()
     oom = False
     try:
@@ -755,21 +787,24 @@ def _hybrid(code, a, streams, x_scale, sum_a, eff_scale, *, bias, residual,
     if oom:
         _clear_act_cache()
         torch.cuda.empty_cache()
-        if _cutlass_w_cap(a.device) > _DEFAULT_CUTLASS_W_BYTES:
-            try:
-                return _hybrid_attempt(
-                    code, a, streams, x_scale, sum_a, eff_scale, bias=bias,
-                    residual=residual, res_scale=res_scale, out_dtype=out_dtype,
-                    sign_out=sign_out, rot_out=rot_out,
-                    eff_scale_centered=eff_scale_centered,
-                    res_scale_orig_dtype=res_scale_orig_dtype,
-                    eff_scale_version=eff_scale_version,
-                    max_w_bytes=_DEFAULT_CUTLASS_W_BYTES,
-                )
-            except oom_types as exc:
-                exc.__traceback__ = None
-                _clear_act_cache()
-                torch.cuda.empty_cache()
+        retry_w = min(_DEFAULT_CUTLASS_W_BYTES, 24 * 1024 * 1024)
+        retry_acc = 16 * 1024 * 1024
+        try:
+            return _hybrid_attempt(
+                code, a, streams, x_scale, sum_a, eff_scale, bias=bias,
+                residual=residual, res_scale=res_scale, out_dtype=out_dtype,
+                sign_out=sign_out, rot_out=rot_out,
+                eff_scale_centered=eff_scale_centered,
+                res_scale_orig_dtype=res_scale_orig_dtype,
+                eff_scale_version=eff_scale_version,
+                max_w_bytes=retry_w,
+                max_acc_bytes=retry_acc,
+                allow_async=False,
+            )
+        except oom_types as exc:
+            exc.__traceback__ = None
+            _clear_act_cache()
+            torch.cuda.empty_cache()
         return cuda_rt.gemm_sm86(code, a, streams, x_scale, sum_a, eff_scale, bias=bias,
                                  residual=residual, res_scale=res_scale, out_dtype=out_dtype,
                                  sign_out=sign_out, rot_out=rot_out)
@@ -789,12 +824,21 @@ def fitq_linear(x, streams, s_row, code, unit, rot_in, rot_out, sign_in, sign_ou
         raise ValueError(f"FITQ linear expected an input of width {width}")
     out_dtype = x.dtype if out_dtype is None else out_dtype
     shape = (*x.shape[:-1], n)
-    if (not _can_use_cuda(x) or x.dtype not in cuda_rt._DTYPE
-            or out_dtype not in cuda_rt._DTYPE or not x.numel()
-            or k > 65536
-            or (torch.is_grad_enabled() and any(
-                t.requires_grad for t in (x, bias, residual, residual_scale) if isinstance(t, torch.Tensor)
-            ))):
+    capturing = x.is_cuda and _is_capturing(x.device)
+    need_eager = (
+        not _can_use_cuda(x) or x.dtype not in cuda_rt._DTYPE
+        or out_dtype not in cuda_rt._DTYPE or not x.numel()
+        or k > 65536
+        or (torch.is_grad_enabled() and any(
+            t.requires_grad for t in (x, bias, residual, residual_scale) if isinstance(t, torch.Tensor)
+        ))
+    )
+    if need_eager:
+        if capturing:
+            raise RuntimeError(
+                "FITQ CUDA Graph capture cannot use the CPU/eager fallback "
+                "(warm up the FITQ CUDA runtime on this device before capture and ensure K <= 65536)."
+            )
         return _eager_fitq_linear(
             x, streams, s_row, spec, unit, rot_in, rot_out, sign_in, sign_out,
             bias, input_act, residual, residual_scale, out_dtype,

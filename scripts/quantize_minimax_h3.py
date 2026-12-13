@@ -142,6 +142,7 @@ class _ShardedWriter:
         total = len(self.shard_files)
         total_bytes = 0
         rename_map = {}
+        managed_files: list[str] = []
         for i, tmp_out in enumerate(self.shard_files):
             final_name = (
                 "model.safetensors" if total == 1
@@ -151,6 +152,7 @@ class _ShardedWriter:
             os.replace(tmp_out, staged_path)
             total_bytes += staged_path.stat().st_size
             rename_map[f"__SHARD_{i}__"] = final_name
+            managed_files.append(final_name)
 
         if total > 1:
             final_wmap = {k: rename_map[v] for k, v in self.weight_map.items()}
@@ -158,30 +160,73 @@ class _ShardedWriter:
             (self._stage_dir / "model.safetensors.index.json").write_text(
                 json.dumps(index_obj, indent=2, sort_keys=True), encoding="utf-8"
             )
+            managed_files.append("model.safetensors.index.json")
         for src_file, dst_name in (extra_files or ()):
             if src_file.is_file():
                 shutil.copy2(src_file, self._stage_dir / dst_name)
+                managed_files.append(dst_name)
 
+        manifest_name = ".fitq_shards_manifest.json"
+        (self._stage_dir / manifest_name).write_text(
+            json.dumps({"managed_files": sorted(set(managed_files))}, indent=2), encoding="utf-8"
+        )
         shutil.rmtree(self._tmp_dir, ignore_errors=True)
-        backup_dir = None
-        try:
-            if self.out_dir.exists():
-                backup_dir = Path(tempfile.mkdtemp(dir=self.out_dir.parent, prefix=".h3-old-"))
-                backup_dir.rmdir()
-                os.replace(self.out_dir, backup_dir)
-            os.replace(self._stage_dir, self.out_dir)
-        except Exception:
-            if backup_dir is not None and backup_dir.exists() and not self.out_dir.exists():
-                os.replace(backup_dir, self.out_dir)
+
+        if self.out_dir.is_symlink():
             shutil.rmtree(self._stage_dir, ignore_errors=True)
-            raise
-        if backup_dir is not None:
-            shutil.rmtree(backup_dir, ignore_errors=True)
+            raise ValueError(f"Refusing to publish sharded output into symlink {self.out_dir}")
+
+        if not self.out_dir.exists():
+            try:
+                os.replace(self._stage_dir, self.out_dir)
+            except Exception:
+                shutil.rmtree(self._stage_dir, ignore_errors=True)
+                raise
+            return total_bytes
+
+        if not self.out_dir.is_dir():
+            shutil.rmtree(self._stage_dir, ignore_errors=True)
+            raise ValueError(f"Sharded destination exists and is not a directory: {self.out_dir}")
+
+        # Existing destination: publish managed artifacts in place and delete ONLY previously
+        # managed obsolete shards — never delete unrelated user files.
+        prev_manifest_path = self.out_dir / manifest_name
+        prev_managed: set[str] = set()
+        if prev_manifest_path.is_file():
+            try:
+                raw_m = json.loads(prev_manifest_path.read_text(encoding="utf-8"))
+                if isinstance(raw_m.get("managed_files"), list):
+                    prev_managed = {str(x) for x in raw_m["managed_files"]}
+            except Exception:
+                prev_managed = set()
+        else:
+            # Backward compatibility for unmanifested shard dirs: only prune standard shard names.
+            for existing in self.out_dir.iterdir():
+                if existing.is_file() and (
+                    existing.name in ("model.safetensors", "model.safetensors.index.json")
+                    or re.fullmatch(r"model-\d{5}-of-\d{5}\.safetensors", existing.name)
+                ):
+                    prev_managed.add(existing.name)
+
+        new_managed = set(managed_files)
+        try:
+            for name in sorted(new_managed):
+                os.replace(self._stage_dir / name, self.out_dir / name)
+            os.replace(self._stage_dir / manifest_name, self.out_dir / manifest_name)
+        finally:
+            shutil.rmtree(self._stage_dir, ignore_errors=True)
+
+        for stale in sorted(prev_managed - new_managed):
+            stale_path = self.out_dir / stale
+            if stale_path.is_file() and not stale_path.is_symlink():
+                stale_path.unlink(missing_ok=True)
         return total_bytes
 
 
 def _validate_non_overlapping_paths(source: Path, shards: list[Path], destination: Path, *, sharded: bool) -> None:
-    """Reject destinations that would overwrite source files or overlap source directories."""
+    """Reject destinations that would overwrite source files, symlinks, or overlap source directories."""
+    if destination.is_symlink():
+        raise ValueError(f"Destination must not be a symlink: {destination}")
     src_res = source.resolve()
     dst_res = destination.resolve()
     shard_res = [p.resolve() for p in shards]
@@ -228,21 +273,57 @@ def quantize_minimax_h3(
     num_blocks = count_blocks(all_keys, arch)
     logging.info("Detected %s: %d tensors across %d shard(s), %d transformer blocks", arch, len(all_keys), len(shards), num_blocks)
 
+    # Detect pre-existing foreign quantized layers (e.g. FITQ / NVFP4 / INT8) so we preserve
+    # their packed weights and auxiliary tensors byte-for-byte without corrupting dtypes.
+    foreign_layers: set[str] = set()
+    legacy_quant_layers: dict = {}
+    for k in all_keys:
+        if k.endswith(".comfy_quant"):
+            foreign_layers.add(k.removesuffix(".comfy_quant"))
+    for sp in shards:
+        with safe_open(sp, framework="pt", device="cpu") as f:
+            src_meta = f.metadata() or {}
+            qmeta_raw = src_meta.get("_quantization_metadata")
+            if qmeta_raw:
+                try:
+                    parsed = json.loads(qmeta_raw)
+                    for lname, lconf in (parsed.get("layers") or {}).items():
+                        foreign_layers.add(lname)
+                        legacy_quant_layers.setdefault(lname, lconf)
+                except Exception:
+                    pass
+    foreign_aux_suffixes = (
+        ".weight", ".weight_scale", ".weight_scale_2", ".weight_sign_in",
+        ".weight_sign_out", ".input_scale", ".pre_quant_scale", ".comfy_quant",
+    )
+    foreign_keys: set[str] = set()
+    if foreign_layers:
+        for k in all_keys:
+            for suf in foreign_aux_suffixes:
+                if k.endswith(suf) and k.removesuffix(suf) in foreign_layers:
+                    foreign_keys.add(k)
+                    break
+
     # Dry-run plan & size estimate
     plan: dict[str, tuple[str | None, tuple[int, ...]]] = {}
     q_params = keep_params = q_bytes_est = keep_bytes_est = 0
     for sp in shards:
         with safe_open(sp, framework="pt", device="cpu") as f:
             for k in f.keys():
-                sh = tuple(f.get_slice(k).get_shape())
+                sl = f.get_slice(k)
+                sh = tuple(sl.get_shape())
+                dt_str = sl.get_dtype()
                 numel = 1
                 for d in sh:
                     numel *= d
-                sel = _select_h3_code(
-                    k, sh, architecture=arch, preset=preset, code=code, num_blocks=num_blocks, protect_edges=protect_edges
-                )
-                if fmt == "int8_convrot" and sel is not None and sh[1] % group_size != 0:
+                if k in foreign_keys or dt_str not in ("F32", "F16", "BF16"):
                     sel = None
+                else:
+                    sel = _select_h3_code(
+                        k, sh, architecture=arch, preset=preset, code=code, num_blocks=num_blocks, protect_edges=protect_edges
+                    )
+                    if fmt == "int8_convrot" and sel is not None and sh[1] % group_size != 0:
+                        sel = None
                 plan[k] = (sel, sh)
                 if sel is not None:
                     q_params += numel
@@ -284,6 +365,8 @@ def quantize_minimax_h3(
             for mk, mv in src_meta.items():
                 if mk != "_quantization_metadata" and mk not in meta:
                     meta[mk] = mv
+    if legacy_quant_layers:
+        meta["_quantization_metadata"] = json.dumps({"format_version": "1.0", "layers": legacy_quant_layers})
     meta.update({"quantizer": "comfyui-fitq", "format": fmt, "preset": preset})
     if sharded:
         writer = _ShardedWriter(destination, int(max_shard_gb * (1024 ** 3)), meta)
@@ -303,13 +386,14 @@ def quantize_minimax_h3(
                     sel, sh = plan[key]
                     tensor = f.get_tensor(key)
                     if sel is None:
-                        if tensor.dtype in _FLOAT_DTYPES:
+                        if key in foreign_keys or tensor.dtype not in _FLOAT_DTYPES:
+                            # Preserve foreign quantized weights/scales (e.g. FITQ FP16 weight_scale) byte-for-byte.
+                            writer.write(key, tensor, dtype=f.get_slice(key).get_dtype())
+                        else:
                             # Preserve FP32 islands (patch_proj, video_out, audio_out, time_embedder, adaln curves)
                             keep = tensor if tensor.dtype == torch.float32 else tensor.to(torch.bfloat16)
                             writer.write(key, keep)
                             del keep
-                        else:
-                            writer.write(key, tensor, dtype=f.get_slice(key).get_dtype())
                         del tensor
                         continue
 

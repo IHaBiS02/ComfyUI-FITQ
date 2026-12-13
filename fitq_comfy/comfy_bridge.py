@@ -13,8 +13,8 @@ from .spec import _spec
 
 
 def install_comfy_fitq():
-    from comfy import model_detection, ops, quant_ops
-    from .layout import FITQLayout, _sign_fingerprint
+    from comfy import model_detection, ops, quant_ops, utils as comfy_utils
+    from .layout import FITQLayout, _is_fitq, _sign_fingerprint
 
     load_original = ops._load_quantized_module
     if getattr(load_original, "_fitq_installed", False):
@@ -23,6 +23,35 @@ def install_comfy_fitq():
     detect_original = model_detection.detect_unet_config
     input_act_original = ops.linear_input_act
     resolve_vbar_original = getattr(ops, "resolve_cast_module_with_vbar", None)
+    copy_to_param_original = getattr(comfy_utils, "copy_to_param", None)
+
+    if copy_to_param_original is not None:
+        @wraps(copy_to_param_original)
+        def _fitq_copy_to_param(obj, attr, value):
+            attrs = attr.split(".")
+            target_obj = obj
+            for name in attrs[:-1]:
+                target_obj = getattr(target_obj, name)
+            prev = getattr(target_obj, attrs[-1])
+            prev_is_fitq = _is_fitq(prev)
+            val_is_fitq = _is_fitq(value)
+            if not (prev_is_fitq or val_is_fitq):
+                return copy_to_param_original(obj, attr, value)
+            if (
+                prev_is_fitq
+                and val_is_fitq
+                and prev._qdata.shape == value._qdata.shape
+                and prev._qdata.dtype == value._qdata.dtype
+                and prev._qdata.device == value._qdata.device
+                and type(prev.params) is type(value.params)
+            ):
+                prev._qdata.copy_(value._qdata)
+                prev.params.copy_from(value.params)
+                return
+            # Representation (dense <-> packed FITQ) or device/shape differs: replace parameter cleanly.
+            comfy_utils.set_attr_param(obj, attr, value)
+
+        comfy_utils.copy_to_param = _fitq_copy_to_param
 
     def _fitq_set_weight(module, weight, inplace_update=False, seed=None, return_weight=False, **kwargs):
         cur = getattr(module, "weight", None)
@@ -97,15 +126,26 @@ def install_comfy_fitq():
                     raise ValueError(f"{prefix}FITQ K={k} exceeds maximum supported width 65536")
                 weight = pop("weight", torch.int32, (n // 16, k // 16 * code.W))
                 scale = pop("weight_scale", torch.float16, (n,))
+                if not bool(torch.isfinite(scale).all()):
+                    raise ValueError(f"{prefix}weight_scale contains non-finite values")
                 sign_in = pop("weight_sign_in", torch.int32, ((k + 31) // 32,), rot_in > 1)
                 sign_out = pop("weight_sign_out", torch.int32, ((n + 31) // 32,), rot_out > 1)
+                for s_name, s_tensor, s_width in (("weight_sign_in", sign_in, k), ("weight_sign_out", sign_out, n)):
+                    if s_tensor is not None and (s_width % 32):
+                        last_word = int(s_tensor[-1].item()) & 0xFFFFFFFF
+                        pad_mask = (0xFFFFFFFF << (s_width % 32)) & 0xFFFFFFFF
+                        if last_word & pad_mask:
+                            raise ValueError(f"{prefix}{s_name} has nonzero padding bits")
                 state_dict.pop(meta_key)
                 eff_scale = scale.float().mul_(unit)
                 eff_ver = None if eff_scale.is_inference() else eff_scale._version
+                scale_ver = None if scale.is_inference() else scale._version
+                sign_ver = None if (sign_in is None or sign_in.is_inference()) else sign_in._version
                 params = FITQLayout.Params(scale, module.factory_kwargs["dtype"], (n, k),
                                            code.name, unit, rot_in, rot_out, sign_in, sign_out,
                                            eff_scale, False, _sign_fingerprint(sign_in),
-                                           centered_eff_scale(code.name, eff_scale), eff_ver)
+                                           centered_eff_scale(code.name, eff_scale), eff_ver,
+                                           scale_ver, sign_ver)
                 module.quant_format = "fitq"
                 module.layout_type = "FITQLayout"
                 module._full_precision_mm_config = conf.get("full_precision_matrix_mult", False)
@@ -115,9 +155,25 @@ def install_comfy_fitq():
                     quant_ops.QuantizedTensor(weight, "FITQLayout", params), requires_grad=False)
                 if hasattr(module, "set_weight"):
                     module.set_weight = _fitq_set_weight.__get__(module, type(module))
+                manually_loaded = [prefix + "weight"]
+                if load_extra_params:
+                    extra_names = quant_ops.QUANT_ALGOS.get("fitq", {}).get("parameters", set())
+                    for param_name in extra_names:
+                        if param_name in {"weight_scale", "weight_scale_2"}:
+                            continue
+                        param_key = prefix + param_name
+                        val = state_dict.pop(param_key, None)
+                        if val is None:
+                            continue
+                        module.register_parameter(
+                            param_name,
+                            torch.nn.Parameter(val.to(device=device), requires_grad=False),
+                        )
+                        manually_loaded.append(param_key)
                 super_load(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
-                if prefix + "weight" in missing_keys:
-                    missing_keys.remove(prefix + "weight")
+                for key in manually_loaded:
+                    if key in missing_keys:
+                        missing_keys.remove(key)
                 return
         return load_original(module, super_load, state_dict, prefix, local_metadata, strict,
                              missing_keys, unexpected_keys, error_msgs, load_extra_params)
@@ -178,8 +234,8 @@ def install_comfy_fitq():
                 or torch.nn.modules.module._global_forward_hooks
                 or torch.nn.modules.module._global_forward_pre_hooks
             )
-            if has_hooks:
-                # The fused helper bypasses Module.__call__, where PyTorch runs hooks.
+            if has_hooks or getattr(linear, "pre_quant_scale", None) is not None:
+                # The fused helper bypasses Module.__call__, where PyTorch runs hooks and pre_quant_scale.
                 x = ops._eager_input_act(x, input_act, act_weight, act_eps)
                 return _add_residual(linear(x), residual, residual_scale)
         return input_act_original(linear, x, input_act, act_weight, act_eps, residual, residual_scale)
@@ -236,7 +292,7 @@ def install_comfy_fitq():
 
     quant_ops.register_layout_class("FITQLayout", FITQLayout)
     quant_ops.QUANT_ALGOS["fitq"] = {
-        "storage_t": torch.int32, "parameters": {"weight_scale"},
+        "storage_t": torch.int32, "parameters": {"weight_scale", "input_scale", "pre_quant_scale"},
         "comfy_tensor_layout": "FITQLayout", "quantize_input": False,
     }
     load._fitq_installed = True

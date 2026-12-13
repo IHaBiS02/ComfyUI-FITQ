@@ -123,6 +123,11 @@ class Runtime {
 public:
     explicit Runtime(std::string image) : cubin(std::move(image)) {}
 
+    void init_device(int device, const std::string& probe_symbol) {
+        c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device));
+        resolve(probe_symbol, 0);
+    }
+
     // Loaded modules live with their CUDA contexts so asynchronous launches can finish.
     void launch_kernel(const std::string& name, int device, Dim grid, Dim block,
                        unsigned shared, const std::vector<std::string>& values) {
@@ -265,6 +270,7 @@ PYBIND11_MODULE(fitq_rt_ext, m) {
     py::register_exception<CudaOomError>(m, "CudaOomError");
     py::class_<Runtime>(m, "Runtime")
         .def(py::init<std::string>())
+        .def("init_device", &Runtime::init_device, py::call_guard<py::gil_scoped_release>())
         .def("launch_kernel", &Runtime::launch_kernel, py::call_guard<py::gil_scoped_release>())
         .def("dequant_u8", &Runtime::dequant_u8, py::call_guard<py::gil_scoped_release>())
         .def("dequant_s8", &Runtime::dequant_s8, py::call_guard<py::gil_scoped_release>())

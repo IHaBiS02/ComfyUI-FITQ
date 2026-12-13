@@ -349,6 +349,66 @@ def _peak_ram_gib() -> float:
         return 0.0
 
 
+def _is_valid_cond_list(cond) -> bool:
+    if not isinstance(cond, list) or not cond:
+        return False
+    for item in cond:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            return False
+        if not isinstance(item[0], torch.Tensor) or not isinstance(item[1], dict):
+            return False
+    return True
+
+
+def _load_cond_cache_safe(path: Path, prompt: str):
+    """Safely load a conditioning cache with weights_only=True and schema validation."""
+    if path is None or not path.is_file():
+        return None
+    try:
+        cond_obj = torch.load(path, map_location="cpu", weights_only=True)
+    except Exception as exc:
+        print(
+            f"WARNING: Ignoring conditioning cache {path} (failed safe weights_only=True load: {exc}); will regenerate.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    if (
+        not isinstance(cond_obj, dict)
+        or cond_obj.get("prompt") != prompt
+        or not _is_valid_cond_list(cond_obj.get("positive"))
+        or not _is_valid_cond_list(cond_obj.get("negative"))
+    ):
+        return None
+    return cond_obj["positive"], cond_obj["negative"]
+
+
+def _prepare_cond_only(args: argparse.Namespace) -> None:
+    """Encode and save prompt conditioning in an isolated process so worker #1 VmHWM stays clean."""
+    comfy_dir = _resolve_comfy_dir(args.comfy_dir)
+    _load_comfy_and_fitq(comfy_dir)
+
+    import comfy.model_management as mm
+    import comfy.sd
+
+    prompt = args.prompt or (DEFAULT_VIDEO_PROMPT if args.kind == "video" else DEFAULT_IMAGE_PROMPT)
+    if _load_cond_cache_safe(args.cond_cache, prompt) is not None:
+        return
+    if args.clip is None:
+        raise ValueError("--clip is required when --cond-cache does not exist or prompt differs")
+    clip = comfy.sd.load_clip(ckpt_paths=[str(args.clip)], clip_type=comfy.sd.CLIPType.MINIMAX)
+    with torch.inference_mode():
+        positive = clip.encode_from_tokens_scheduled(clip.tokenize(prompt))
+        negative = clip.encode_from_tokens_scheduled(clip.tokenize(DEFAULT_NEG))
+    del clip
+    mm.unload_all_models()
+    mm.soft_empty_cache()
+    args.cond_cache.parent.mkdir(parents=True, exist_ok=True)
+    tmp_c = args.cond_cache.parent / f".{args.cond_cache.name}.tmp"
+    torch.save({"prompt": prompt, "positive": positive, "negative": negative}, tmp_c)
+    os.replace(tmp_c, args.cond_cache)
+
+
 def _run_worker(args: argparse.Namespace) -> None:
     comfy_dir = _resolve_comfy_dir(args.comfy_dir)
     _load_comfy_and_fitq(comfy_dir)
@@ -358,6 +418,14 @@ def _run_worker(args: argparse.Namespace) -> None:
     import comfy.sd
     import comfy.utils
 
+    # Warm up the FITQ CUDA runtime on the active GPU BEFORE timed KSampler measurement.
+    if torch.cuda.is_available():
+        try:
+            import fitq_comfy.cuda_rt as fitq_rt
+            fitq_rt.is_runtime_available(torch.device("cuda", torch.cuda.current_device()))
+        except Exception:
+            pass
+
     prompt = args.prompt or (DEFAULT_VIDEO_PROMPT if args.kind == "video" else DEFAULT_IMAGE_PROMPT)
     width = args.width or (768 if args.kind == "video" else 2048)
     height = args.height or (512 if args.kind == "video" else 2048)
@@ -365,14 +433,11 @@ def _run_worker(args: argparse.Namespace) -> None:
     sampler = args.sampler or ("res_multistep" if args.kind == "video" else "euler")
     cfg = args.cfg if args.cfg > 0 else 1.0
 
-    # 1. Shared prompt conditioning cache
-    cond_loaded = False
-    if args.cond_cache is not None and args.cond_cache.is_file():
-        cond_obj = torch.load(args.cond_cache, map_location="cpu", weights_only=False)
-        if cond_obj.get("prompt") == prompt:
-            positive, negative = cond_obj["positive"], cond_obj["negative"]
-            cond_loaded = True
-    if not cond_loaded:
+    # 1. Shared prompt conditioning cache (safe weights_only=True load)
+    cached = _load_cond_cache_safe(args.cond_cache, prompt)
+    if cached is not None:
+        positive, negative = cached
+    else:
         if args.clip is None:
             raise ValueError("--clip is required when --cond-cache does not exist or prompt differs")
         clip = comfy.sd.load_clip(ckpt_paths=[str(args.clip)], clip_type=comfy.sd.CLIPType.MINIMAX)
@@ -654,14 +719,83 @@ def _write_markdown_report(results: list[dict], out_dir: Path, grid_path: Path |
     return report_path
 
 
+def _parse_hf_model_spec(spec: str) -> tuple[str, str, str, str]:
+    """Parse 'LABEL=REPO|FILENAME' or 'LABEL=loader:REPO|FILENAME'."""
+    if "=" not in spec:
+        raise ValueError(f"Expected 'LABEL=REPO|FILENAME' for --hf-model, got: {spec!r}")
+    label, rest = spec.split("=", 1)
+    loader = "auto"
+    for cand in ("native:", "gguf:", "nf4:", "auto:"):
+        if rest.startswith(cand):
+            loader = cand[:-1]
+            rest = rest[len(cand):]
+            break
+    if "|" not in rest:
+        raise ValueError(f"Expected 'REPO|FILENAME' in --hf-model spec, got: {spec!r}")
+    repo, filename = rest.split("|", 1)
+    return label.strip(), loader, repo.strip(), filename.strip()
+
+
+def _download_hf_file_to_dir(repo: str, filename: str, dst_dir: Path) -> Path:
+    from huggingface_hub import hf_hub_download
+
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    cached = Path(hf_hub_download(repo_id=repo, filename=filename))
+    dst = dst_dir / Path(filename).name
+    if dst.is_symlink() or dst.exists():
+        dst.unlink()
+    os.symlink(cached, dst)
+    return dst
+
+
+def _cleanup_downloaded_model(link: Path) -> None:
+    """Remove a downloaded model symlink and its resolved HF cache blob (never arbitrary files)."""
+    try:
+        if not link.is_symlink():
+            return
+        snap = Path(os.readlink(link))
+        real = link.resolve()
+        link.unlink(missing_ok=True)
+        hub_cache = os.environ.get("HF_HUB_CACHE")
+        hub_root = Path(hub_cache).resolve() if hub_cache else None
+        if snap.is_symlink():
+            if hub_root is None or hub_root in snap.parents:
+                snap.unlink(missing_ok=True)
+        if real.is_file():
+            if hub_root is None or hub_root in real.parents:
+                real.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _start_hf_prefetch(repo: str, filename: str, dst_dir: Path, out_path_file: Path) -> subprocess.Popen:
+    cmd = [
+        sys.executable, str(Path(__file__).resolve()),
+        "--download-only", f"{repo}|{filename}",
+        "--hf-model-dir", str(dst_dir),
+        "--download-result-file", str(out_path_file),
+    ]
+    return subprocess.Popen(cmd)
+
+
+def _await_hf_prefetch(proc: subprocess.Popen, out_path_file: Path, label: str) -> Path | None:
+    rc = proc.wait()
+    if rc != 0 or not out_path_file.is_file():
+        print(f"WARNING: Prefetch failed for {label!r} (exit={rc})", file=sys.stderr, flush=True)
+        return None
+    p = Path(out_path_file.read_text(encoding="utf-8").strip())
+    out_path_file.unlink(missing_ok=True)
+    return p if p.is_file() else None
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(
         description="Compare MiniMax-H3 / H3-Image checkpoints (FITQ, INT8-ConvRot, BF16, GGUF, NF4, FP8, NVFP4)."
     )
-    ap.add_argument("--kind", choices=["video", "image"], required=True)
+    ap.add_argument("--kind", choices=["video", "image"], default="image")
     ap.add_argument("--comfy-dir", type=Path, default=None)
     ap.add_argument("--clip", type=Path, default=None, help="Qwen3-VL 32B text encoder (optional if --cond-cache exists)")
-    ap.add_argument("--vae", type=Path, required=True, help="Video VAE (video) or Image VAE (image)")
+    ap.add_argument("--vae", type=Path, default=None, help="Video VAE (video) or Image VAE (image)")
     ap.add_argument("--audio-vae", type=Path, default=None, help="Optional MiniMax-H3 Audio VAE")
     ap.add_argument("--cond-cache", type=Path, default=None, help="Shared .pt prompt conditioning cache")
     ap.add_argument("--ref-frames", type=Path, default=None, help="Shared BF16 reference frames .npz")
@@ -669,7 +803,15 @@ def main() -> None:
                     help="Optional BF16 checkpoint to benchmark & save as --ref-frames if not cached yet")
     ap.add_argument("--model", action="append", default=[],
                     help="Candidate checkpoint as 'LABEL=PATH' or 'LABEL=loader:PATH' (loader: auto|native|gguf|nf4). Repeatable.")
-    ap.add_argument("--out-dir", type=Path, required=True)
+    ap.add_argument("--hf-model", action="append", default=[],
+                    help="Lazy HF candidate as 'LABEL=REPO|FILENAME' or 'LABEL=loader:REPO|FILENAME'. Repeatable.")
+    ap.add_argument("--hf-model-dir", type=Path, default=None,
+                    help="Directory for symlinked --hf-model downloads (defaults to out_dir/hf_models)")
+    ap.add_argument("--prefetch-next", action="store_true",
+                    help="Download candidate i+1 in a background subprocess while benchmarking candidate i")
+    ap.add_argument("--cleanup-each-model", action="store_true",
+                    help="Delete each --hf-model symlink/blob immediately after its worker completes")
+    ap.add_argument("--out-dir", type=Path, default=None)
     ap.add_argument("--prompt", default=None)
     ap.add_argument("--width", type=int, default=0)
     ap.add_argument("--height", type=int, default=0)
@@ -682,6 +824,9 @@ def main() -> None:
                     help="Skip failed candidate checkpoints instead of aborting the whole benchmark")
 
     # Internal isolated worker flags
+    ap.add_argument("--download-only", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--download-result-file", type=Path, default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--prepare-cond-only", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--worker-label", default="", help=argparse.SUPPRESS)
     ap.add_argument("--worker-loader", default="auto", help=argparse.SUPPRESS)
@@ -693,83 +838,181 @@ def main() -> None:
 
     args = ap.parse_args()
 
+    if args.download_only:
+        repo, filename = args.download_only.split("|", 1)
+        dst = _download_hf_file_to_dir(repo, filename, args.hf_model_dir)
+        if args.download_result_file is not None:
+            args.download_result_file.write_text(str(dst), encoding="utf-8")
+        return
+
+    if args.vae is None or args.out_dir is None:
+        ap.error("--vae and --out-dir are required.")
+
+    if args.prepare_cond_only:
+        _prepare_cond_only(args)
+        return
+
     if args.worker:
         _run_worker(args)
         return
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    hf_model_dir = args.hf_model_dir or (args.out_dir / "hf_models")
     cond_cache = args.cond_cache or (args.out_dir / "eval_cond.pt")
     ref_frames = args.ref_frames or (args.out_dir / "bf16_ref_frames.npz")
 
-    jobs: list[tuple[str, str, Path, bool]] = []
+    # Pre-encode conditioning in its own isolated subprocess so worker #1 Peak RAM (VmHWM)
+    # is never inflated by the 32B text encoder.
+    prompt_eff = args.prompt or (DEFAULT_VIDEO_PROMPT if args.kind == "video" else DEFAULT_IMAGE_PROMPT)
+    if _load_cond_cache_safe(cond_cache, prompt_eff) is None and args.clip is not None:
+        prep_cmd = [
+            sys.executable, str(Path(__file__).resolve()),
+            "--prepare-cond-only",
+            "--kind", args.kind,
+            "--vae", str(args.vae),
+            "--clip", str(args.clip),
+            "--cond-cache", str(cond_cache),
+            "--out-dir", str(args.out_dir),
+        ]
+        if args.comfy_dir is not None:
+            prep_cmd.extend(["--comfy-dir", str(args.comfy_dir)])
+        if args.prompt is not None:
+            prep_cmd.extend(["--prompt", args.prompt])
+        subprocess.run(prep_cmd, check=True)
+
+    # Job tuple: (label, loader, local_path_or_None, hf_spec_or_None, save_ref)
+    jobs: list[tuple[str, str, Path | None, tuple[str, str] | None, bool]] = []
     if args.bf16_ref is not None:
-        jobs.append(("BF16 (ref)", "native", args.bf16_ref.expanduser(), True))
+        jobs.append(("BF16 (ref)", "native", args.bf16_ref.expanduser(), None, True))
     for spec in args.model:
         label, loader, path = _parse_model_spec(spec)
-        jobs.append((label, loader, path, False))
+        jobs.append((label, loader, path, None, False))
+    for spec in args.hf_model:
+        label, loader, repo, filename = _parse_hf_model_spec(spec)
+        jobs.append((label, loader, None, (repo, filename), False))
     if not jobs:
-        ap.error("Provide at least one --model 'LABEL=PATH' (and/or --bf16-ref PATH).")
+        ap.error("Provide at least one --model 'LABEL=PATH' or --hf-model 'LABEL=REPO|FILENAME'.")
 
-    for label, _, path, _ in jobs:
-        if not path.is_file():
+    for label, _, path, hf_spec, _ in jobs:
+        if hf_spec is None and (path is None or not path.is_file()):
             raise FileNotFoundError(f"Model file for {label!r} not found: {path}")
 
     media_ext = "webp" if args.kind == "image" else "mp4"
     results: list[dict] = []
+    pending_prefetch: tuple[int, subprocess.Popen, Path] | None = None
 
-    for idx, (label, loader, path, save_ref) in enumerate(jobs, 1):
-        slug = _slugify(label)
-        out_media = args.out_dir / f"{idx:02d}_{slug}.{media_ext}"
-        preview_img = out_media if args.kind == "image" else (args.out_dir / f"{idx:02d}_{slug}_frame.webp")
-        stats_json = args.out_dir / f"{idx:02d}_{slug}.json"
+    def _begin_prefetch(j_idx: int) -> None:
+        nonlocal pending_prefetch
+        if pending_prefetch is not None or j_idx >= len(jobs):
+            return
+        j_label, _, _, j_hf, _ = jobs[j_idx]
+        if j_hf is None:
+            return
+        repo, fname = j_hf
+        res_file = args.out_dir / f".prefetch_{j_idx + 1:02d}.path"
+        res_file.unlink(missing_ok=True)
+        print(f">>> [prefetch] Downloading {j_label} ({repo}/{fname}) in background...", flush=True)
+        pending_prefetch = (j_idx, _start_hf_prefetch(repo, fname, hf_model_dir, res_file), res_file)
 
-        cmd = [
-            sys.executable, str(Path(__file__).resolve()),
-            "--worker",
-            "--kind", args.kind,
-            "--vae", str(args.vae),
-            "--cond-cache", str(cond_cache),
-            "--ref-frames", str(ref_frames),
-            "--out-dir", str(args.out_dir),
-            "--frames", str(args.frames),
-            "--seed", str(args.seed),
-            "--worker-label", label,
-            "--worker-loader", loader,
-            "--worker-model", str(path),
-            "--worker-out", str(out_media),
-            "--worker-preview", str(preview_img),
-            "--worker-stats", str(stats_json),
-        ]
-        if args.comfy_dir is not None:
-            cmd.extend(["--comfy-dir", str(args.comfy_dir)])
-        if args.clip is not None:
-            cmd.extend(["--clip", str(args.clip)])
-        if args.audio_vae is not None:
-            cmd.extend(["--audio-vae", str(args.audio_vae)])
-        if args.prompt is not None:
-            cmd.extend(["--prompt", args.prompt])
-        if args.width:
-            cmd.extend(["--width", str(args.width)])
-        if args.height:
-            cmd.extend(["--height", str(args.height)])
-        if args.steps:
-            cmd.extend(["--steps", str(args.steps)])
-        if args.sampler is not None:
-            cmd.extend(["--sampler", args.sampler])
-        if args.cfg > 0:
-            cmd.extend(["--cfg", str(args.cfg)])
-        if save_ref:
-            cmd.append("--worker-save-ref")
+    try:
+        if jobs and jobs[0][3] is not None:
+            _begin_prefetch(0)
 
-        print(f"\n=== [{idx}/{len(jobs)}] Benchmarking: {label} ({path.name}) ===", flush=True)
-        proc = subprocess.run(cmd)
-        if proc.returncode != 0:
-            if args.continue_on_error and not save_ref:
-                print(f"WARNING: Skipping {label!r} (worker exited with code {proc.returncode})", file=sys.stderr, flush=True)
-                continue
-            raise RuntimeError(f"Worker failed for {label!r} (exit={proc.returncode})")
-        res = json.loads(stats_json.read_text(encoding="utf-8"))
-        results.append(res)
+        for idx0, (label, loader, path, hf_spec, save_ref) in enumerate(jobs):
+            idx = idx0 + 1
+            downloaded_this = False
+            if hf_spec is not None:
+                if pending_prefetch is not None and pending_prefetch[0] == idx0:
+                    _, pf_proc, pf_file = pending_prefetch
+                    pending_prefetch = None
+                    path = _await_hf_prefetch(pf_proc, pf_file, label)
+                else:
+                    repo, fname = hf_spec
+                    print(f">>> Fetching {label} from {repo}/{fname}...", flush=True)
+                    try:
+                        path = _download_hf_file_to_dir(repo, fname, hf_model_dir)
+                    except Exception as exc:
+                        print(f"WARNING: Failed to download {label!r}: {exc}", file=sys.stderr, flush=True)
+                        path = None
+                if path is None:
+                    if args.continue_on_error and not save_ref:
+                        if args.prefetch_next:
+                            _begin_prefetch(idx0 + 1)
+                        continue
+                    raise RuntimeError(f"Failed to download model {label!r} ({hf_spec})")
+                downloaded_this = True
+
+            # Start downloading candidate i+1 in the background while worker i runs on GPU!
+            if args.prefetch_next and (idx0 + 1) < len(jobs):
+                _begin_prefetch(idx0 + 1)
+
+            slug = _slugify(label)
+            out_media = args.out_dir / f"{idx:02d}_{slug}.{media_ext}"
+            preview_img = out_media if args.kind == "image" else (args.out_dir / f"{idx:02d}_{slug}_frame.webp")
+            stats_json = args.out_dir / f"{idx:02d}_{slug}.json"
+
+            cmd = [
+                sys.executable, str(Path(__file__).resolve()),
+                "--worker",
+                "--kind", args.kind,
+                "--vae", str(args.vae),
+                "--cond-cache", str(cond_cache),
+                "--ref-frames", str(ref_frames),
+                "--out-dir", str(args.out_dir),
+                "--frames", str(args.frames),
+                "--seed", str(args.seed),
+                "--worker-label", label,
+                "--worker-loader", loader,
+                "--worker-model", str(path),
+                "--worker-out", str(out_media),
+                "--worker-preview", str(preview_img),
+                "--worker-stats", str(stats_json),
+            ]
+            if args.comfy_dir is not None:
+                cmd.extend(["--comfy-dir", str(args.comfy_dir)])
+            if args.clip is not None:
+                cmd.extend(["--clip", str(args.clip)])
+            if args.audio_vae is not None:
+                cmd.extend(["--audio-vae", str(args.audio_vae)])
+            if args.prompt is not None:
+                cmd.extend(["--prompt", args.prompt])
+            if args.width:
+                cmd.extend(["--width", str(args.width)])
+            if args.height:
+                cmd.extend(["--height", str(args.height)])
+            if args.steps:
+                cmd.extend(["--steps", str(args.steps)])
+            if args.sampler is not None:
+                cmd.extend(["--sampler", args.sampler])
+            if args.cfg > 0:
+                cmd.extend(["--cfg", str(args.cfg)])
+            if save_ref:
+                cmd.append("--worker-save-ref")
+
+            print(f"\n=== [{idx}/{len(jobs)}] Benchmarking: {label} ({path.name}) ===", flush=True)
+            try:
+                proc = subprocess.run(cmd)
+            finally:
+                if downloaded_this and args.cleanup_each_model:
+                    _cleanup_downloaded_model(path)
+            if proc.returncode != 0:
+                if args.continue_on_error and not save_ref:
+                    print(f"WARNING: Skipping {label!r} (worker exited with code {proc.returncode})", file=sys.stderr, flush=True)
+                    continue
+                raise RuntimeError(f"Worker failed for {label!r} (exit={proc.returncode})")
+            res = json.loads(stats_json.read_text(encoding="utf-8"))
+            results.append(res)
+    finally:
+        if pending_prefetch is not None:
+            _, pf_proc, pf_file = pending_prefetch
+            if pf_proc.poll() is None:
+                pf_proc.terminate()
+                try:
+                    pf_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pf_proc.kill()
+                    pf_proc.wait()
+            pf_file.unlink(missing_ok=True)
 
     if not results:
         raise RuntimeError("No candidate models completed successfully.")

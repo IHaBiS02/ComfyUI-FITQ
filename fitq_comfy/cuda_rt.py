@@ -27,7 +27,21 @@ _DTYPE = {torch.float32: 0, torch.float16: 1, torch.bfloat16: 2}
 _STREAM_DTYPES = (torch.int32, torch.uint32)
 _CUTLASS_C = None
 _CUTLASS_PROBED = False
+_CUTLASS_UNSUPPORTED: set[tuple[int, str]] = set()
 _EMPTY_CACHE = {}
+
+
+def _is_cutlass_unsupported_error(exc: Exception) -> bool:
+    if isinstance(exc, torch.OutOfMemoryError):
+        return False
+    msg = str(exc).lower()
+    if any(bad in msg for bad in ("illegal memory access", "illegal address", "context is destroyed", "device-side assert", "out of memory")):
+        return False
+    return any(tok in msg for tok in (
+        "unsupported", "not supported", "no kernel image", "not compiled",
+        "sm_", "compute capability", "invalid configuration", "dtype", "alignment",
+        "not implemented", "cutlass",
+    ))
 
 
 def _cutlass_c():
@@ -44,8 +58,12 @@ def _cutlass_c():
 
 
 def has_cutlass_int8(device) -> bool:
-    return (_cutlass_c() is not None and device.type == "cuda"
-            and torch.cuda.get_device_capability(device)[0] >= 8)
+    dev = torch.device(device)
+    if _cutlass_c() is None or dev.type != "cuda":
+        return False
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    return ((idx, "cutlass_int8_dequant") not in _CUTLASS_UNSUPPORTED
+            and torch.cuda.get_device_capability(dev)[0] >= 8)
 
 
 def _empty_cuda(device, dtype):
@@ -97,9 +115,15 @@ def cutlass_int8_dequant(a, b, x_scale, w_scale, out, *, bias=None, residual=Non
     ck_c = _cutlass_c()
     if ck_c is None:
         return False
+    if (a.ndim != 2 or b.ndim != 2 or out.ndim != 2
+            or a.dtype != torch.int8 or b.dtype != torch.int8
+            or not a.is_contiguous() or not b.is_contiguous()):
+        return False
     m, k = a.shape
     n = b.shape[0]
-    if k % 16 or n % 16:
+    if (m < 1 or k < 16 or n < 16 or k % 16 or n % 16
+            or b.shape[1] != k or x_scale.numel() != m or w_scale.numel() != n
+            or out.shape[0] != m or not (0 <= col_offset <= out.shape[1] - n)):
         return False
     dtype_code = _DTYPE.get(out.dtype)
     if dtype_code is None:
@@ -107,66 +131,99 @@ def cutlass_int8_dequant(a, b, x_scale, w_scale, out, *, bias=None, residual=Non
     device = a.device
     if not _same_cuda_device(device, b, x_scale, w_scale, out, bias, residual, res_scale):
         return False
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    op_name = "cutlass_int8_dequant"
     with torch.cuda.device(device):
         stream_ptr = torch.cuda.current_stream(device).cuda_stream
         if bias is None:
             bias_arg = _empty_cuda(device, out.dtype)
         else:
+            if bias.numel() != n:
+                return False
             bias_arg = _aligned16_contiguous(bias, out.dtype)
         ws_arg = _aligned16_contiguous(w_scale, torch.float32)
         xs_2d = _aligned16_contiguous(x_scale, torch.float32).reshape(m, 1)
-        if residual is not None:
-            if (not hasattr(ck_c, "cutlass_int8_dequant_residual")
-                    or not _scale_exact_for_dtype(res_scale, out.dtype, res_scale_orig_dtype)
-                    or col_offset != 0 or out.shape[1] != n
-                    or residual.dtype != out.dtype or residual.shape != out.shape
-                    or not residual.is_contiguous()
-                    or (residual.data_ptr() & 15) != 0 or (out.data_ptr() & 15) != 0):
-                return False
-            if isinstance(res_scale, torch.Tensor):
-                if res_scale.numel() == 1:
-                    rscale_arg = _aligned16_contiguous(res_scale.to(out.dtype).reshape(1).expand(n))
+        try:
+            if residual is not None:
+                op_name = "cutlass_int8_dequant_residual"
+                if ((dev_idx, op_name) in _CUTLASS_UNSUPPORTED
+                        or not hasattr(ck_c, op_name)
+                        or not _scale_exact_for_dtype(res_scale, out.dtype, res_scale_orig_dtype)
+                        or col_offset != 0 or out.shape[1] != n
+                        or residual.dtype != out.dtype or residual.shape != out.shape
+                        or not residual.is_contiguous()
+                        or (residual.data_ptr() & 15) != 0 or (out.data_ptr() & 15) != 0):
+                    return False
+                if isinstance(res_scale, torch.Tensor):
+                    if res_scale.numel() == 1:
+                        rscale_arg = _aligned16_contiguous(res_scale.to(device=device, dtype=out.dtype).reshape(1).expand(n))
+                    elif res_scale.numel() == n:
+                        rscale_arg = _aligned16_contiguous(res_scale, out.dtype)
+                    else:
+                        return False
                 else:
-                    rscale_arg = _aligned16_contiguous(res_scale, out.dtype)
-            else:
-                rscale_arg = torch.full((n,), 1.0 if res_scale is None else float(res_scale),
-                                        device=device, dtype=out.dtype)
-            return bool(ck_c.cutlass_int8_dequant_residual(
-                _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(ws_arg),
-                _dlpack(bias_arg), _dlpack(rscale_arg), _dlpack(residual), _dlpack(out),
-                dtype_code, stream_ptr,
-            ))
-        if col_offset == 0 and out.shape[1] == n:
-            return bool(ck_c.cutlass_int8_dequant(
-                _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(ws_arg),
-                _dlpack(bias_arg), _dlpack(out), dtype_code, stream_ptr,
-            ))
-        if (hasattr(ck_c, "cutlass_int8_dequant_strided")
-                and out.is_contiguous() and (out.data_ptr() & 15) == 0
-                and (col_offset * out.element_size()) % 16 == 0):
-            return bool(ck_c.cutlass_int8_dequant_strided(
-                _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(ws_arg),
-                _dlpack(bias_arg), _dlpack(out), col_offset, dtype_code, stream_ptr,
-            ))
-        return False
+                    rscale_arg = torch.full((n,), 1.0 if res_scale is None else float(res_scale),
+                                            device=device, dtype=out.dtype)
+                return bool(ck_c.cutlass_int8_dequant_residual(
+                    _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(ws_arg),
+                    _dlpack(bias_arg), _dlpack(rscale_arg), _dlpack(residual), _dlpack(out),
+                    dtype_code, stream_ptr,
+                ))
+            if col_offset == 0 and out.shape[1] == n:
+                if (dev_idx, op_name) in _CUTLASS_UNSUPPORTED:
+                    return False
+                return bool(ck_c.cutlass_int8_dequant(
+                    _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(ws_arg),
+                    _dlpack(bias_arg), _dlpack(out), dtype_code, stream_ptr,
+                ))
+            op_name = "cutlass_int8_dequant_strided"
+            if ((dev_idx, op_name) not in _CUTLASS_UNSUPPORTED
+                    and hasattr(ck_c, op_name)
+                    and out.is_contiguous() and (out.data_ptr() & 15) == 0
+                    and (col_offset * out.element_size()) % 16 == 0):
+                return bool(ck_c.cutlass_int8_dequant_strided(
+                    _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(ws_arg),
+                    _dlpack(bias_arg), _dlpack(out), col_offset, dtype_code, stream_ptr,
+                ))
+            return False
+        except RuntimeError as exc:
+            if _is_cutlass_unsupported_error(exc):
+                _CUTLASS_UNSUPPORTED.add((dev_idx, op_name))
+                return False
+            raise
 
 
 def has_cutlass_int8_strided(device) -> bool:
+    dev = torch.device(device)
     ck_c = _cutlass_c()
-    return (ck_c is not None and hasattr(ck_c, "cutlass_int8_dequant_strided")
-            and device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8)
+    if ck_c is None or dev.type != "cuda":
+        return False
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    return ((idx, "cutlass_int8_dequant_strided") not in _CUTLASS_UNSUPPORTED
+            and hasattr(ck_c, "cutlass_int8_dequant_strided")
+            and torch.cuda.get_device_capability(dev)[0] >= 8)
 
 
 def has_cutlass_int8_rank1(device) -> bool:
+    dev = torch.device(device)
     ck_c = _cutlass_c()
-    return (ck_c is not None and hasattr(ck_c, "cutlass_int8_dequant_rank1")
-            and device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8)
+    if ck_c is None or dev.type != "cuda":
+        return False
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    return ((idx, "cutlass_int8_dequant_rank1") not in _CUTLASS_UNSUPPORTED
+            and hasattr(ck_c, "cutlass_int8_dequant_rank1")
+            and torch.cuda.get_device_capability(dev)[0] >= 8)
 
 
 def has_cutlass_int8_rank1_residual(device) -> bool:
+    dev = torch.device(device)
     ck_c = _cutlass_c()
-    return (ck_c is not None and hasattr(ck_c, "cutlass_int8_dequant_rank1_residual")
-            and device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8)
+    if ck_c is None or dev.type != "cuda":
+        return False
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    return ((idx, "cutlass_int8_dequant_rank1_residual") not in _CUTLASS_UNSUPPORTED
+            and hasattr(ck_c, "cutlass_int8_dequant_rank1_residual")
+            and torch.cuda.get_device_capability(dev)[0] >= 8)
 
 
 def cutlass_int8_dequant_rank1(a, b, x_scale, c_row, w_scale, out, *, bias=None,
@@ -176,9 +233,16 @@ def cutlass_int8_dequant_rank1(a, b, x_scale, c_row, w_scale, out, *, bias=None,
     ck_c = _cutlass_c()
     if ck_c is None or not hasattr(ck_c, "cutlass_int8_dequant_rank1"):
         return False
+    if (a.ndim != 2 or b.ndim != 2 or out.ndim != 2
+            or a.dtype != torch.int8 or b.dtype != torch.int8
+            or not a.is_contiguous() or not b.is_contiguous()):
+        return False
     m, k = a.shape
     n = b.shape[0]
-    if k % 16 or n % 16:
+    if (m < 1 or k < 16 or n < 16 or k % 16 or n % 16
+            or b.shape[1] != k or x_scale.numel() != m or c_row.numel() != m
+            or w_scale.numel() != n or out.shape[0] != m
+            or not (0 <= col_offset <= out.shape[1] - n)):
         return False
     dtype_code = _DTYPE.get(out.dtype)
     if dtype_code is None:
@@ -186,57 +250,77 @@ def cutlass_int8_dequant_rank1(a, b, x_scale, c_row, w_scale, out, *, bias=None,
     device = a.device
     if not _same_cuda_device(device, b, x_scale, c_row, w_scale, out, bias, residual, res_scale):
         return False
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    op_name = "cutlass_int8_dequant_rank1"
     with torch.cuda.device(device):
         stream_ptr = torch.cuda.current_stream(device).cuda_stream
         if bias is None:
             bias_arg = _empty_cuda(device, out.dtype)
         else:
+            if bias.numel() != n:
+                return False
             bias_arg = _aligned16_contiguous(bias, out.dtype)
         ws_arg = _aligned16_contiguous(w_scale, torch.float32)
         xs_2d = _aligned16_contiguous(x_scale, torch.float32).reshape(m, 1)
         cr_2d = _aligned16_contiguous(c_row, torch.float32).reshape(m, 1)
-        if residual is not None:
-            if (not hasattr(ck_c, "cutlass_int8_dequant_rank1_residual")
-                    or not _scale_exact_for_dtype(res_scale, out.dtype, res_scale_orig_dtype)
-                    or residual.dtype != out.dtype or residual.shape != out.shape
-                    or not residual.is_contiguous()
-                    or (residual.data_ptr() & 15) != 0 or (out.data_ptr() & 15) != 0):
-                return False
-            if isinstance(res_scale, torch.Tensor):
-                if res_scale.numel() == 1:
-                    rscale_arg = _aligned16_contiguous(res_scale.to(out.dtype).reshape(1).expand(n))
+        try:
+            if residual is not None:
+                op_name = "cutlass_int8_dequant_rank1_residual"
+                if ((dev_idx, op_name) in _CUTLASS_UNSUPPORTED
+                        or not hasattr(ck_c, op_name)
+                        or not _scale_exact_for_dtype(res_scale, out.dtype, res_scale_orig_dtype)
+                        or residual.dtype != out.dtype or residual.shape != out.shape
+                        or not residual.is_contiguous()
+                        or (residual.data_ptr() & 15) != 0 or (out.data_ptr() & 15) != 0):
+                    return False
+                if isinstance(res_scale, torch.Tensor):
+                    if res_scale.numel() == 1:
+                        rscale_arg = _aligned16_contiguous(res_scale.to(device=device, dtype=out.dtype).reshape(1).expand(n))
+                    elif res_scale.numel() == n:
+                        rscale_arg = _aligned16_contiguous(res_scale, out.dtype)
+                    else:
+                        return False
                 else:
-                    rscale_arg = _aligned16_contiguous(res_scale, out.dtype)
-            else:
-                rscale_arg = torch.full((n,), 1.0 if res_scale is None else float(res_scale),
-                                        device=device, dtype=out.dtype)
+                    rscale_arg = torch.full((n,), 1.0 if res_scale is None else float(res_scale),
+                                            device=device, dtype=out.dtype)
+                if col_offset == 0 and out.shape[1] == n:
+                    return bool(ck_c.cutlass_int8_dequant_rank1_residual(
+                        _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(cr_2d), _dlpack(ws_arg),
+                        _dlpack(bias_arg), _dlpack(rscale_arg), _dlpack(residual), _dlpack(out),
+                        dtype_code, stream_ptr,
+                    ))
+                op_name = "cutlass_int8_dequant_rank1_residual_strided"
+                if ((dev_idx, op_name) not in _CUTLASS_UNSUPPORTED
+                        and hasattr(ck_c, op_name)
+                        and (col_offset * out.element_size()) % 16 == 0):
+                    return bool(ck_c.cutlass_int8_dequant_rank1_residual_strided(
+                        _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(cr_2d), _dlpack(ws_arg),
+                        _dlpack(bias_arg), _dlpack(rscale_arg), _dlpack(residual), _dlpack(out),
+                        col_offset, dtype_code, stream_ptr,
+                    ))
+                return False
             if col_offset == 0 and out.shape[1] == n:
-                return bool(ck_c.cutlass_int8_dequant_rank1_residual(
+                if (dev_idx, op_name) in _CUTLASS_UNSUPPORTED:
+                    return False
+                return bool(ck_c.cutlass_int8_dequant_rank1(
                     _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(cr_2d), _dlpack(ws_arg),
-                    _dlpack(bias_arg), _dlpack(rscale_arg), _dlpack(residual), _dlpack(out),
-                    dtype_code, stream_ptr,
+                    _dlpack(bias_arg), _dlpack(out), dtype_code, stream_ptr,
                 ))
-            if (hasattr(ck_c, "cutlass_int8_dequant_rank1_residual_strided")
+            op_name = "cutlass_int8_dequant_rank1_strided"
+            if ((dev_idx, op_name) not in _CUTLASS_UNSUPPORTED
+                    and hasattr(ck_c, op_name)
+                    and out.is_contiguous() and (out.data_ptr() & 15) == 0
                     and (col_offset * out.element_size()) % 16 == 0):
-                return bool(ck_c.cutlass_int8_dequant_rank1_residual_strided(
+                return bool(ck_c.cutlass_int8_dequant_rank1_strided(
                     _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(cr_2d), _dlpack(ws_arg),
-                    _dlpack(bias_arg), _dlpack(rscale_arg), _dlpack(residual), _dlpack(out),
-                    col_offset, dtype_code, stream_ptr,
+                    _dlpack(bias_arg), _dlpack(out), col_offset, dtype_code, stream_ptr,
                 ))
             return False
-        if col_offset == 0 and out.shape[1] == n:
-            return bool(ck_c.cutlass_int8_dequant_rank1(
-                _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(cr_2d), _dlpack(ws_arg),
-                _dlpack(bias_arg), _dlpack(out), dtype_code, stream_ptr,
-            ))
-        if (hasattr(ck_c, "cutlass_int8_dequant_rank1_strided")
-                and out.is_contiguous() and (out.data_ptr() & 15) == 0
-                and (col_offset * out.element_size()) % 16 == 0):
-            return bool(ck_c.cutlass_int8_dequant_rank1_strided(
-                _dlpack(a), _dlpack(b), _dlpack(xs_2d), _dlpack(cr_2d), _dlpack(ws_arg),
-                _dlpack(bias_arg), _dlpack(out), col_offset, dtype_code, stream_ptr,
-            ))
-        return False
+        except RuntimeError as exc:
+            if _is_cutlass_unsupported_error(exc):
+                _CUTLASS_UNSUPPORTED.add((dev_idx, op_name))
+                return False
+            raise
 
 
 def _try_writable_dir(path: Path) -> Path | None:
@@ -440,6 +524,9 @@ def oom_error_types() -> tuple[type[BaseException], ...]:
     return (torch.OutOfMemoryError,)
 
 
+_VERIFIED_RUNTIMES: dict[tuple[int, str], object] = {}
+
+
 @lru_cache(maxsize=1)
 def _toolchain_available() -> bool:
     """Return True when a coherent, NVRTC-compatible Linux JIT toolchain is available."""
@@ -459,34 +546,69 @@ def _toolchain_available() -> bool:
     return True
 
 
-def is_runtime_available(device: torch.device | None = None) -> bool:
-    """Return True when the FITQ CUDA runtime is buildable/loadable (for `device` if specified)."""
+def is_toolchain_available() -> bool:
+    """Return True when the Linux NVRTC/g++ JIT toolchain is present."""
+    return _toolchain_available()
+
+
+def _check_verified_device_runtime(
+    device: torch.device,
+    source_name: str,
+    probe_symbol: str,
+) -> bool:
     if not _toolchain_available():
         return False
-    if device is None:
-        return True
     dev = torch.device(device)
     if dev.type != "cuda":
         return False
     idx = dev.index if dev.index is not None else torch.cuda.current_device()
-    cached = _DEVICE_RUNTIME_STATUS.get(idx)
+    cache_key = (idx, source_name)
+    cached = _DEVICE_RUNTIME_STATUS.get(cache_key)
     if cached is not None:
         return cached[0]
+    try:
+        cap = torch.cuda.get_device_capability(dev)
+    except Exception:
+        return False
+    if cap < (8, 0):
+        _DEVICE_RUNTIME_STATUS[cache_key] = (False, f"SM{cap[0]}{cap[1]} < SM80")
+        return False
     with torch.cuda.device(dev):
         if torch.cuda.is_current_stream_capturing():
             return False
     try:
-        _device_runtime(dev)
-        _DEVICE_RUNTIME_STATUS[idx] = (True, None)
+        _load_verified_runtime(dev, source_name=source_name, probe_symbol=probe_symbol)
+        _DEVICE_RUNTIME_STATUS[cache_key] = (True, None)
         return True
     except Exception as exc:
-        _DEVICE_RUNTIME_STATUS[idx] = (False, str(exc))
+        # Cache stable platform/compilation errors, not transient OOMs.
+        if not isinstance(exc, oom_error_types()):
+            _DEVICE_RUNTIME_STATUS[cache_key] = (False, str(exc))
         return False
+
+
+def is_inference_runtime_available(device: torch.device) -> bool:
+    """Return True when FITQ inference kernels compile and load on `device` (SM80+)."""
+    return _check_verified_device_runtime(device, "fitq_kernels.cu", "fitq_dequant_tiles_s8")
+
+
+def is_encoder_runtime_available(device: torch.device) -> bool:
+    """Return True when FITQ encoder kernels compile and load on `device` (SM80+)."""
+    return _check_verified_device_runtime(device, "fitq_encoder.cu", "fitq_encode_t4_32")
+
+
+def is_runtime_available(device: torch.device | None = None) -> bool:
+    """Return True when the FITQ CUDA runtime is buildable/loadable (for `device` if specified)."""
+    if device is None:
+        return is_toolchain_available()
+    return is_inference_runtime_available(device)
 
 
 def _clear_runtime_available_cache() -> None:
     _toolchain_available.cache_clear()
     _DEVICE_RUNTIME_STATUS.clear()
+    _VERIFIED_RUNTIMES.clear()
+    _CUTLASS_UNSUPPORTED.clear()
 
 
 is_runtime_available.cache_clear = _clear_runtime_available_cache
@@ -621,18 +743,100 @@ def build_cubin(source_name="fitq_kernels.cu", *, arch=86) -> Path:
     return target
 
 
+def build_ptx(source_name="fitq_kernels.cu", *, arch=80) -> Path:
+    """Compile forward-compatible NVRTC PTX for driver-JIT loading (e.g. SM90/SM120 fallback)."""
+    source_path = _SOURCE / source_name
+    source = source_path.read_bytes()
+    options = (f"--gpu-architecture=compute_{arch}".encode(), b"--std=c++17", b"--fmad=false",
+               b"--prec-div=true", b"--ftz=false")
+    nvrtc = _nvrtc()
+    major, minor = ct.c_int(), ct.c_int()
+    _check_nvrtc(nvrtc, nvrtc.nvrtcVersion(ct.byref(major), ct.byref(minor)))
+    key = _key(source, major.value, minor.value, *options, "ptx")
+    target = _cache() / f"{source_path.stem}-compute{arch}-{key}.ptx"
+    if not target.is_file():
+        ptx = _nvrtc_ptx(nvrtc, source, options, source_path.name)
+        with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+            out = Path(temp) / target.name
+            out.write_bytes(ptx)
+            os.replace(out, target)
+    return target
+
+
+def _compatible_cubin_arches(arch: int) -> list[int]:
+    """Return binary-compatible cubin targets strictly within the same SM major version."""
+    major = arch // 10
+    if major == 8:
+        cands = [arch]
+        for cand in (89, 86, 80):
+            if cand < arch and cand not in cands:
+                cands.append(cand)
+        return cands
+    # CUDA cubins are NOT binary-compatible across compute-capability major versions (e.g. SM8x -> SM90/SM120).
+    return [arch]
+
+
+def _ptx_fallback_arches(arch: int) -> list[int]:
+    """Return forward-compatible PTX targets for CUDA driver JIT."""
+    cands = [arch]
+    for cand in (90, 89, 86, 80):
+        if cand < arch and cand not in cands:
+            cands.append(cand)
+    return cands
+
+
+def _load_verified_runtime(
+    device: torch.device,
+    *,
+    source_name: str = "fitq_kernels.cu",
+    probe_symbol: str = "fitq_dequant_tiles_s8",
+):
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        raise ValueError("A CUDA device is required")
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    cache_key = (idx, source_name)
+    cached = _VERIFIED_RUNTIMES.get(cache_key)
+    if cached is not None:
+        return cached
+    cap = torch.cuda.get_device_capability(dev)
+    if cap < (8, 0):
+        raise RuntimeError(f"FITQ CUDA kernels require SM80+, got SM{cap[0]}{cap[1]}")
+    arch = _device_arch(dev)
+    ext = _extension()
+    last_exc: Exception | None = None
+    # 1. Native / same-major cubin path (fast, pre-assembled by ptxas).
+    for target_arch in _compatible_cubin_arches(arch):
+        try:
+            rt = ext.Runtime(build_cubin(source_name, arch=target_arch).read_bytes())
+            rt.init_device(idx, probe_symbol)
+            _VERIFIED_RUNTIMES[cache_key] = rt
+            return rt
+        except Exception as exc:
+            last_exc = exc
+    # 2. Forward-compatible PTX driver-JIT path (e.g. SM90/SM120 when ptxas lacks native target).
+    for ptx_arch in _ptx_fallback_arches(arch):
+        try:
+            rt = ext.Runtime(build_ptx(source_name, arch=ptx_arch).read_bytes())
+            rt.init_device(idx, probe_symbol)
+            _VERIFIED_RUNTIMES[cache_key] = rt
+            return rt
+        except Exception as exc:
+            last_exc = exc
+    raise last_exc
+
+
 @lru_cache(maxsize=None)
 def _runtime(arch=86):
-    # If the local NVRTC/ptxas toolchain does not support a newer target (e.g. SM120 on CUDA 12),
-    # fall back to the highest compatible SM80+ target whose PTX/MMA ISA is supported.
-    fallback_chain = [arch]
-    for cand in (89, 86, 80):
-        if cand < arch and cand not in fallback_chain:
-            fallback_chain.append(cand)
     last_exc = None
-    for target_arch in fallback_chain:
+    for target_arch in _compatible_cubin_arches(arch):
         try:
             return _extension().Runtime(build_cubin(arch=target_arch).read_bytes())
+        except Exception as exc:
+            last_exc = exc
+    for ptx_arch in _ptx_fallback_arches(arch):
+        try:
+            return _extension().Runtime(build_ptx(arch=ptx_arch).read_bytes())
         except Exception as exc:
             last_exc = exc
     raise last_exc
@@ -648,7 +852,7 @@ def _device_arch(device):
 
 
 def _device_runtime(device):
-    return _runtime(_device_arch(device))
+    return _load_verified_runtime(device, source_name="fitq_kernels.cu", probe_symbol="fitq_dequant_tiles_s8")
 
 
 def _check(tensor, name, device, dtypes, shape=None):
@@ -823,11 +1027,26 @@ def fwht_quant_i8(x, sign_bits=None, rot_in=1, act_code=0):
     norm = _rotation(rot_in, k, 4096)
     signs = _signs(sign_bits, x, k, rot_in)
     out = torch.empty((m, k), device=x.device, dtype=torch.int8)
-    scratch = torch.empty((m, k), device=x.device, dtype=torch.float32) if k > 16384 else None
     scales = torch.empty(m, device=x.device, dtype=torch.float32)
     sums = torch.empty(m, device=x.device, dtype=torch.int32)
-    _device_runtime(x.device).fwht_quant_i8(x.device.index, _ptr(x), signs, _ptr(out), _ptr(scales),
-                             _ptr(sums), _ptr(scratch), m, k, rot_in, norm, _dtype(x), act_code)
+    rt = _device_runtime(x.device)
+    x_dtype = _dtype(x)
+    if k <= 16384:
+        rt.fwht_quant_i8(x.device.index, _ptr(x), signs, _ptr(out), _ptr(scales),
+                         _ptr(sums), 0, m, k, rot_in, norm, x_dtype, act_code)
+    else:
+        # Bound FP32 scratch for K > 16384 to <= 64 MiB by row-chunking (avoids multi-GiB OOM on 4 GB GPUs).
+        max_rows = max(1, (64 * 1024 * 1024) // (4 * k))
+        chunk_rows = min(m, max_rows)
+        scratch = torch.empty((chunk_rows, k), device=x.device, dtype=torch.float32)
+        for start in range(0, m, chunk_rows):
+            stop = min(start + chunk_rows, m)
+            rows = stop - start
+            rt.fwht_quant_i8(
+                x.device.index, _ptr(x[start:stop]), signs, _ptr(out[start:stop]),
+                _ptr(scales[start:stop]), _ptr(sums[start:stop]), _ptr(scratch),
+                rows, k, rot_in, norm, x_dtype, act_code,
+            )
     return out, scales, sums
 
 
@@ -933,6 +1152,9 @@ def launch_kernel(name, device, grid, block, args, *, shared_bytes=0, source_nam
         if not isinstance(arg, bytes) or not arg:
             raise ValueError("Kernel arguments must be CUDA tensors or nonempty packed bytes")
         packed.append(arg)
-    arch = _device_arch(device)
-    runtime = _runtime(arch) if source_name is None else _source_runtime(source_name, arch)
+    runtime = (
+        _load_verified_runtime(device, source_name="fitq_kernels.cu", probe_symbol=name)
+        if source_name is None
+        else _load_verified_runtime(device, source_name=source_name, probe_symbol=name)
+    )
     runtime.launch_kernel(name, device.index, grid, block, shared_bytes, packed)

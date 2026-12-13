@@ -135,6 +135,8 @@ def quantize_matrix(W, code, *, H=None, C=None, rot_in=None, rot_out=1, sign_in=
         if not torch.cuda.is_available():
             raise RuntimeError("FITQ offline encoding requires an NVIDIA CUDA GPU (SM80+)")
         gpu = torch.device("cuda", torch.cuda.current_device())
+    if not cuda_rt.is_encoder_runtime_available(gpu):
+        raise RuntimeError(f"FITQ CUDA encoder runtime is not available on {gpu} (requires Linux + SM80+ GPU)")
     out_dev = W.device if output_device is None else torch.device(output_device)
     generator = torch.Generator().manual_seed(seed)
     sign_in = _rotation_signs(sign_in, k, rot_in, generator, out_dev)

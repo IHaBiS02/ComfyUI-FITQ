@@ -1,10 +1,13 @@
 """Column-block LDLQ with a binary64 inverse reverse Cholesky factor."""
 
 import math
+import threading
 
 import torch
 
 from ..hadamard import rotate_in
+
+_TF32_LOCK = threading.RLock()
 
 
 def prepare_hessian(H, damp=0.01, *, device=None):
@@ -27,17 +30,18 @@ def prepare_hessian(H, damp=0.01, *, device=None):
 
 
 def _no_tf32_ctx():
-    """Context manager that temporarily disables CUDA matmul TF32 for exact IEEE FP32 solves."""
+    """Thread-safe context manager disabling CUDA matmul TF32 for exact IEEE FP32 solves."""
     class _Ctx:
         def __enter__(self):
+            _TF32_LOCK.acquire()
             self.prev_mm = torch.backends.cuda.matmul.allow_tf32
-            self.prev_cudnn = torch.backends.cudnn.allow_tf32
             torch.backends.cuda.matmul.allow_tf32 = False
-            torch.backends.cudnn.allow_tf32 = False
 
         def __exit__(self, exc_type, exc, tb):
-            torch.backends.cuda.matmul.allow_tf32 = self.prev_mm
-            torch.backends.cudnn.allow_tf32 = self.prev_cudnn
+            try:
+                torch.backends.cuda.matmul.allow_tf32 = self.prev_mm
+            finally:
+                _TF32_LOCK.release()
 
     return _Ctx()
 
@@ -79,20 +83,32 @@ def reverse_cholesky(H, damp=0.01, *, device=None, rot_in=1, sign_in=None,
             h_flip = h.flip((0, 1))
             del h
             chol = torch.linalg.cholesky(h_flip)
+            v_probe = None
             if verify_residual and solve_dtype != torch.float64:
+                diag_abs = chol.diagonal().abs()
+                if not torch.isfinite(diag_abs).all() or float(diag_abs.min().item()) < 1e-6:
+                    raise torch.linalg.LinAlgError("FP32 Cholesky diagonal near-singular")
                 # Cheap O(K^2) randomized Freivalds check: ||L L^T v - H v|| / ||H v|| <= 1e-3
                 gen = torch.Generator(device=on_device).manual_seed(0)
-                v = torch.randn((chol.shape[0], 4), dtype=solve_dtype, device=on_device, generator=gen)
-                lhs = chol @ (chol.T @ v)
-                rhs = h_flip @ v
+                v_probe = torch.randn((chol.shape[0], 4), dtype=solve_dtype, device=on_device, generator=gen)
+                lhs = chol @ (chol.T @ v_probe)
+                rhs = h_flip @ v_probe
                 rel = (lhs - rhs).norm() / rhs.norm().clamp(min=1e-12)
-                del v, lhs, rhs
+                del lhs, rhs
                 if not torch.isfinite(rel) or float(rel.item()) > 1e-3:
+                    del v_probe
                     raise torch.linalg.LinAlgError(f"FP32 Cholesky residual too high ({float(rel.item()):.2e})")
             del h_flip
             eye = torch.eye(chol.shape[0], dtype=solve_dtype, device=on_device)
             inverse = torch.linalg.solve_triangular(chol, eye, upper=False)
-            del chol, eye
+            del eye
+            if verify_residual and solve_dtype != torch.float64 and v_probe is not None:
+                # Directly verify the inverse factor actually used by LDLQ: ||L (L^-1 v) - v|| / ||v|| <= 1e-3
+                inv_res = (chol @ (inverse @ v_probe) - v_probe).norm() / v_probe.norm().clamp(min=1e-12)
+                del v_probe
+                if not torch.isfinite(inv_res) or float(inv_res.item()) > 1e-3:
+                    raise torch.linalg.LinAlgError(f"FP32 Cholesky inverse residual too high ({float(inv_res.item()):.2e})")
+            del chol
             out = inverse.flip((0, 1))
             del inverse
             if solve_dtype != torch.float64 and not torch.isfinite(out).all():
@@ -235,7 +251,8 @@ def asymmetric_target_shift(W, H, C, *, damp=0.01, alpha=1.0, max_rel_shift=None
                     raise RuntimeError("asymmetric_target_shift produced non-finite delta")
                 if alpha != 1.0:
                     delta_full.mul_(alpha)
-                out_buf = torch.empty((n, k), dtype=torch.float32, device=W.device)
+                out_dev = on_device if on_device.type == "cpu" else W.device
+                out_buf = torch.empty((n, k), dtype=torch.float32, device=out_dev)
                 for start in range(0, n, row_batch):
                     stop = min(start + row_batch, n)
                     w_blk = W[start:stop].to(device=on_device, dtype=torch.float32)
@@ -246,7 +263,7 @@ def asymmetric_target_shift(W, H, C, *, damp=0.01, alpha=1.0, max_rel_shift=None
                         cap = w_norm * max_rel_shift
                         scale = torch.where(d_norm > cap, cap / d_norm.clamp_min(1e-12), torch.ones_like(d_norm))
                         d_blk = d_blk * scale
-                    out_buf[start:stop] = (w_blk + d_blk).to(device=W.device)
+                    out_buf[start:stop] = (w_blk + d_blk).to(device=out_dev)
                 del delta_full
                 return out_buf, None
 
@@ -265,16 +282,28 @@ def asymmetric_target_shift(W, H, C, *, damp=0.01, alpha=1.0, max_rel_shift=None
     direct_out = None
     shift_f32 = None
     if solve_device.type == "cuda":
+        oom_cpu_fallback = False
         try:
             if use_gpu_fp32:
                 try:
                     direct_out, shift_f32 = _solve_direct_or_matrix(solve_device, torch.float32)
-                except (torch.linalg.LinAlgError, RuntimeError):
+                except torch.cuda.OutOfMemoryError as exc:
+                    exc.__traceback__ = None
+                    raise
+                except (torch.linalg.LinAlgError, RuntimeError) as exc:
+                    exc.__traceback__ = None
                     torch.cuda.empty_cache()
-                    direct_out, shift_f32 = _solve_direct_or_matrix(solve_device, torch.float64)
+                    free_now, _ = torch.cuda.mem_get_info(solve_device)
+                    if 6 * k * k * 8 + (256 << 20) <= free_now:
+                        direct_out, shift_f32 = _solve_direct_or_matrix(solve_device, torch.float64)
+                    else:
+                        oom_cpu_fallback = True
             else:
                 direct_out, shift_f32 = _solve_direct_or_matrix(solve_device, torch.float64)
-        except torch.cuda.OutOfMemoryError:
+        except torch.cuda.OutOfMemoryError as exc:
+            exc.__traceback__ = None
+            oom_cpu_fallback = True
+        if oom_cpu_fallback:
             torch.cuda.empty_cache()
             solve_device = torch.device("cpu")
             direct_out, shift_f32 = _solve_direct_or_matrix(solve_device, torch.float64)
@@ -289,9 +318,9 @@ def asymmetric_target_shift(W, H, C, *, damp=0.01, alpha=1.0, max_rel_shift=None
     if alpha != 1.0:
         shift_f32.mul_(alpha)
 
-    def _apply_rows(mul_dev: torch.device) -> torch.Tensor:
+    def _apply_rows(mul_dev: torch.device, out_dev: torch.device) -> torch.Tensor:
         s_dev = shift_f32.to(device=mul_dev)
-        out_buf = torch.empty((n, k), dtype=torch.float32, device=W.device)
+        out_buf = torch.empty((n, k), dtype=torch.float32, device=out_dev)
         for start in range(0, n, row_batch):
             stop = min(start + row_batch, n)
             w_blk = W[start:stop].to(device=mul_dev, dtype=torch.float32)
@@ -302,17 +331,18 @@ def asymmetric_target_shift(W, H, C, *, damp=0.01, alpha=1.0, max_rel_shift=None
                 cap = w_norm * max_rel_shift
                 scale = torch.where(d_norm > cap, cap / d_norm.clamp_min(1e-12), torch.ones_like(d_norm))
                 delta.mul_(scale)
-            out_buf[start:stop] = (w_blk + delta).to(device=W.device)
+            out_buf[start:stop] = (w_blk + delta).to(device=out_dev)
         return out_buf
 
     if solve_device.type == "cuda":
         try:
-            out = _apply_rows(solve_device)
-        except torch.cuda.OutOfMemoryError:
+            out = _apply_rows(solve_device, W.device)
+        except torch.cuda.OutOfMemoryError as exc:
+            exc.__traceback__ = None
             torch.cuda.empty_cache()
-            out = _apply_rows(torch.device("cpu"))
+            out = _apply_rows(torch.device("cpu"), torch.device("cpu"))
     else:
-        out = _apply_rows(torch.device("cpu"))
+        out = _apply_rows(torch.device("cpu"), torch.device("cpu"))
     del shift_f32
     if not torch.isfinite(out).all():
         raise RuntimeError("asymmetric_target_shift produced non-finite shifted weights")

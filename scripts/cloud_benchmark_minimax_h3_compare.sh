@@ -18,8 +18,11 @@
 #   INCLUDE_GGUF=1                   # Include GGUF Q4_K_M & Q3_K_M
 #   INCLUDE_NVFP4=1                  # Include sfumato-ai/MiniMax-H3-NVFP4
 #   INSTALL_LPIPS=1                  # Install lpips for perceptual LPIPS metric
-#   CLEANUP_BENCH_MODELS=1           # Delete downloaded comparison models after each target
+#   CLEANUP_BENCH_MODELS=1           # Delete downloaded comparison models after each model/target
+#   PREFETCH_NEXT=1                  # 1 = pipeline next model download while benchmarking current model
 #   UPLOAD_REPORT=0                  # 1 = upload benchmarks/{target}/ report + grid to HF repo
+#   UPLOAD_SAMPLES=0                 # 1 = upload current-run per-model .webp/.mp4 to benchmarks/{target}/samples/
+#   AUTO_STOP_POD=0                  # 1 = auto-stop RunPod / Vast.ai instance on script exit (success or error)
 #   WORK_DIR="/workspace/minimax_h3_gptaq"
 #   EXTRA_HF_MODELS=""               # Optional ';' separated 'Label|repo_id|filename' entries
 # ==============================================================================
@@ -52,11 +55,51 @@ INCLUDE_GGUF="${INCLUDE_GGUF:-1}"
 INCLUDE_NVFP4="${INCLUDE_NVFP4:-1}"
 INSTALL_LPIPS="${INSTALL_LPIPS:-1}"
 CLEANUP_BENCH_MODELS="${CLEANUP_BENCH_MODELS:-1}"
+PREFETCH_NEXT="${PREFETCH_NEXT:-1}"
 UPLOAD_REPORT="${UPLOAD_REPORT:-0}"
 UPLOAD_SAMPLES="${UPLOAD_SAMPLES:-0}"
 AUTO_STOP_POD="${AUTO_STOP_POD:-0}"
 EXTRA_HF_MODELS="${EXTRA_HF_MODELS:-}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
+
+_autostop_cloud_instance() {
+    local rc=$?
+    if [[ "${AUTO_STOP_POD}" != "1" ]]; then
+        return "${rc}"
+    fi
+    echo ""
+    echo ">>> AUTO_STOP_POD=1 (exit=${rc}): stopping cloud instance to avoid idle billing..."
+    local stopped=0
+    if [[ -n "${RUNPOD_POD_ID:-}" ]] && command -v runpodctl >/dev/null 2>&1; then
+        if runpodctl stop pod "${RUNPOD_POD_ID}"; then
+            stopped=1
+        else
+            echo "WARNING: runpodctl stop pod ${RUNPOD_POD_ID} failed." >&2
+        fi
+    elif [[ -n "${CONTAINER_ID:-}" ]]; then
+        if command -v vastai >/dev/null 2>&1; then
+            if [[ -n "${CONTAINER_API_KEY:-}" ]]; then
+                vastai --api-key "${CONTAINER_API_KEY}" stop instance "${CONTAINER_ID}" && stopped=1 || echo "WARNING: vastai stop instance failed." >&2
+            else
+                vastai stop instance "${CONTAINER_ID}" && stopped=1 || echo "WARNING: vastai stop instance failed." >&2
+            fi
+        elif [[ -n "${CONTAINER_API_KEY:-}" ]]; then
+            curl -fsSL -X PUT -H "Authorization: Bearer ${CONTAINER_API_KEY}" \
+                -H "Content-Type: application/json" \
+                "https://console.vast.ai/api/v1/instances/${CONTAINER_ID}/" \
+                -d '{"state":"stopped"}' && stopped=1 || echo "WARNING: Vast.ai REST stop request failed." >&2
+        else
+            echo "WARNING: Vast.ai CONTAINER_ID=${CONTAINER_ID} detected but neither vastai CLI nor CONTAINER_API_KEY is available." >&2
+        fi
+    else
+        echo "WARNING: Neither RUNPOD_POD_ID nor Vast.ai CONTAINER_ID detected; skipping auto-stop." >&2
+    fi
+    if [[ "${stopped}" == "1" ]]; then
+        echo ">>> Cloud instance stop requested successfully."
+    fi
+    return "${rc}"
+}
+trap _autostop_cloud_instance EXIT
 
 COMFY_DIR="${WORK_DIR}/ComfyUI"
 FITQ_DIR="${COMFY_DIR}/custom_nodes/ComfyUI-FITQ"
@@ -110,8 +153,8 @@ if [[ ! -d "${FITQ_DIR}/.git" ]]; then
 else
     git -C "${FITQ_DIR}" pull --ff-only || true
 fi
-# Warm up FITQ CUDA JIT extension before timing so one-time compile never inflates KSampler step 0
-"${PYTHON_BIN}" -c "import sys; sys.path.insert(0, '${FITQ_DIR}'); import fitq_comfy.cuda_rt as rt; print('FITQ CUDA JIT warmed:', rt.is_runtime_available())" || true
+# Warm up FITQ CUDA JIT extension on cuda:0 before timing so one-time compile never inflates KSampler step 0
+"${PYTHON_BIN}" -c "import sys, torch; sys.path.insert(0, '${FITQ_DIR}'); import fitq_comfy.cuda_rt as rt; dev = torch.device('cuda:0') if torch.cuda.is_available() else None; print('FITQ CUDA JIT warmed:', rt.is_runtime_available(dev))" || true
 
 if [[ "${INCLUDE_GGUF}" == "1" ]]; then
     if [[ ! -d "${GGUF_DIR}/.git" ]]; then
@@ -136,8 +179,8 @@ except Exception:
     print("")
 PY
 )"
-if [[ "${UPLOAD_REPORT}" == "1" && -z "${HF_AUTH_USER}" ]]; then
-    echo "ERROR: UPLOAD_REPORT=1 requires HuggingFace authentication. Run 'hf auth login' (or export HF_TOKEN=...) first." >&2
+if [[ ("${UPLOAD_REPORT}" == "1" || "${UPLOAD_SAMPLES}" == "1") && -z "${HF_AUTH_USER}" ]]; then
+    echo "ERROR: UPLOAD_REPORT=1 / UPLOAD_SAMPLES=1 requires HuggingFace authentication. Run 'hf auth login' (or export HF_TOKEN=...) first." >&2
     exit 1
 fi
 HF_USER="${HF_USER:-${HF_AUTH_USER:-IHaBiS}}"
@@ -243,53 +286,86 @@ for T in ${TARGETS}; do
     T_OUT="${BENCH_OUT_ROOT}/${T}"
     mkdir -p "${T_MDIR}" "${T_OUT}"
 
-    if [[ "${INCLUDE_INT8}" == "1" ]]; then
-        echo ">>> Fetching INT8-ConvRot GPTAQ from ${OUR_REPO}..."
-        P="$(hf_get_file "${OUR_REPO}" "${STEM}-int8convrot-gptaq.safetensors" "${T_MDIR}")"
-        MODEL_ARGS+=(--model "INT8-ConvRot=${P}")
-        DOWNLOADED_LINKS+=("${P}")
-    fi
+    if [[ "${PREFETCH_NEXT}" == "1" ]]; then
+        if [[ "${INCLUDE_INT8}" == "1" ]]; then
+            MODEL_ARGS+=(--hf-model "INT8-ConvRot=${OUR_REPO}|${STEM}-int8convrot-gptaq.safetensors")
+        fi
+        if [[ "${INCLUDE_FITQ}" == "1" ]]; then
+            MODEL_ARGS+=(--hf-model "FITQ-compact=${OUR_REPO}|${STEM}-fitq-compact-gptaq.safetensors")
+        fi
+        if [[ "${INCLUDE_NVFP4}" == "1" ]]; then
+            for oentry in "${OFFICIAL_LIST[@]}"; do
+                IFS='|' read -r olabel orepo ofile <<< "${oentry}"
+                MODEL_ARGS+=(--hf-model "${olabel}=${orepo}|${ofile}")
+            done
+        fi
+        if [[ "${INCLUDE_GGUF}" == "1" ]]; then
+            for gentry in "${GGUF_LIST[@]}"; do
+                IFS='|' read -r glabel gfile <<< "${gentry}"
+                MODEL_ARGS+=(--hf-model "${glabel}=${GGUF_REPO}|${gfile}")
+            done
+        fi
+        if [[ -n "${EXTRA_HF_MODELS}" ]]; then
+            IFS=';' read -ra EXTRAS <<< "${EXTRA_HF_MODELS}"
+            for entry in "${EXTRAS[@]}"; do
+                [[ -z "${entry}" ]] && continue
+                IFS='|' read -r elabel erepo efile <<< "${entry}"
+                MODEL_ARGS+=(--hf-model "${elabel}=${erepo}|${efile}")
+            done
+        fi
+        MODEL_ARGS+=(--hf-model-dir "${T_MDIR}" --prefetch-next)
+        if [[ "${CLEANUP_BENCH_MODELS}" == "1" ]]; then
+            MODEL_ARGS+=(--cleanup-each-model)
+        fi
+    else
+        if [[ "${INCLUDE_INT8}" == "1" ]]; then
+            echo ">>> Fetching INT8-ConvRot GPTAQ from ${OUR_REPO}..."
+            P="$(hf_get_file "${OUR_REPO}" "${STEM}-int8convrot-gptaq.safetensors" "${T_MDIR}")"
+            MODEL_ARGS+=(--model "INT8-ConvRot=${P}")
+            DOWNLOADED_LINKS+=("${P}")
+        fi
 
-    if [[ "${INCLUDE_FITQ}" == "1" ]]; then
-        echo ">>> Fetching FITQ compact GPTAQ from ${OUR_REPO}..."
-        P="$(hf_get_file "${OUR_REPO}" "${STEM}-fitq-compact-gptaq.safetensors" "${T_MDIR}")"
-        MODEL_ARGS+=(--model "FITQ-compact=${P}")
-        DOWNLOADED_LINKS+=("${P}")
-    fi
+        if [[ "${INCLUDE_FITQ}" == "1" ]]; then
+            echo ">>> Fetching FITQ compact GPTAQ from ${OUR_REPO}..."
+            P="$(hf_get_file "${OUR_REPO}" "${STEM}-fitq-compact-gptaq.safetensors" "${T_MDIR}")"
+            MODEL_ARGS+=(--model "FITQ-compact=${P}")
+            DOWNLOADED_LINKS+=("${P}")
+        fi
 
-    if [[ "${INCLUDE_NVFP4}" == "1" ]]; then
-        for oentry in "${OFFICIAL_LIST[@]}"; do
-            IFS='|' read -r olabel orepo ofile <<< "${oentry}"
-            echo ">>> Fetching ${olabel} from ${orepo}/${ofile}..."
-            if P="$(hf_get_file "${orepo}" "${ofile}" "${T_MDIR}")"; then
-                MODEL_ARGS+=(--model "${olabel}=${P}")
+        if [[ "${INCLUDE_NVFP4}" == "1" ]]; then
+            for oentry in "${OFFICIAL_LIST[@]}"; do
+                IFS='|' read -r olabel orepo ofile <<< "${oentry}"
+                echo ">>> Fetching ${olabel} from ${orepo}/${ofile}..."
+                if P="$(hf_get_file "${orepo}" "${ofile}" "${T_MDIR}")"; then
+                    MODEL_ARGS+=(--model "${olabel}=${P}")
+                    DOWNLOADED_LINKS+=("${P}")
+                else
+                    echo "WARNING: Failed to fetch ${orepo}/${ofile}, skipping ${olabel}." >&2
+                fi
+            done
+        fi
+
+        if [[ "${INCLUDE_GGUF}" == "1" ]]; then
+            for gentry in "${GGUF_LIST[@]}"; do
+                IFS='|' read -r glabel gfile <<< "${gentry}"
+                echo ">>> Fetching ${glabel} from ${GGUF_REPO}/${gfile}..."
+                P="$(hf_get_file "${GGUF_REPO}" "${gfile}" "${T_MDIR}")"
+                MODEL_ARGS+=(--model "${glabel}=${P}")
                 DOWNLOADED_LINKS+=("${P}")
-            else
-                echo "WARNING: Failed to fetch ${orepo}/${ofile}, skipping ${olabel}." >&2
-            fi
-        done
-    fi
+            done
+        fi
 
-    if [[ "${INCLUDE_GGUF}" == "1" ]]; then
-        for gentry in "${GGUF_LIST[@]}"; do
-            IFS='|' read -r glabel gfile <<< "${gentry}"
-            echo ">>> Fetching ${glabel} from ${GGUF_REPO}/${gfile}..."
-            P="$(hf_get_file "${GGUF_REPO}" "${gfile}" "${T_MDIR}")"
-            MODEL_ARGS+=(--model "${glabel}=${P}")
-            DOWNLOADED_LINKS+=("${P}")
-        done
-    fi
-
-    if [[ -n "${EXTRA_HF_MODELS}" ]]; then
-        IFS=';' read -ra EXTRAS <<< "${EXTRA_HF_MODELS}"
-        for entry in "${EXTRAS[@]}"; do
-            [[ -z "${entry}" ]] && continue
-            IFS='|' read -r elabel erepo efile <<< "${entry}"
-            echo ">>> Fetching extra model ${elabel} (${erepo}/${efile})..."
-            P="$(hf_get_file "${erepo}" "${efile}" "${T_MDIR}")"
-            MODEL_ARGS+=(--model "${elabel}=${P}")
-            DOWNLOADED_LINKS+=("${P}")
-        done
+        if [[ -n "${EXTRA_HF_MODELS}" ]]; then
+            IFS=';' read -ra EXTRAS <<< "${EXTRA_HF_MODELS}"
+            for entry in "${EXTRAS[@]}"; do
+                [[ -z "${entry}" ]] && continue
+                IFS='|' read -r elabel erepo efile <<< "${entry}"
+                echo ">>> Fetching extra model ${elabel} (${erepo}/${efile})..."
+                P="$(hf_get_file "${erepo}" "${efile}" "${T_MDIR}")"
+                MODEL_ARGS+=(--model "${elabel}=${P}")
+                DOWNLOADED_LINKS+=("${P}")
+            done
+        fi
     fi
 
     # Ensure required VAEs exist (auto-download on a fresh machine)
@@ -335,24 +411,40 @@ for T in ${TARGETS}; do
 
     "${CMD[@]}"
 
-    if [[ "${UPLOAD_REPORT}" == "1" ]]; then
+    if [[ "${UPLOAD_REPORT}" == "1" || "${UPLOAD_SAMPLES}" == "1" ]]; then
         GPU_SLUG="$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n 1 | tr '[:upper:]' '[:lower:]' | sed -E 's/nvidia //g; s/geforce //g; s/[^a-z0-9]+/-/g; s/^-+|-+$//g')"
         GPU_SLUG="${GPU_SLUG:-gpu}"
-        echo ">>> Uploading benchmark report & comparison grid to ${OUR_REPO}/benchmarks/${T}_${GPU_SLUG}..."
-        "${PYTHON_BIN}" - "${OUR_REPO}" "${T_OUT}" "${T}_${GPU_SLUG}" "${UPLOAD_SAMPLES}" <<'PY'
+        echo ">>> Uploading benchmark artifacts (report=${UPLOAD_REPORT}, samples=${UPLOAD_SAMPLES}) to ${OUR_REPO}/benchmarks/${T}_${GPU_SLUG}..."
+        "${PYTHON_BIN}" - "${OUR_REPO}" "${T_OUT}" "${T}_${GPU_SLUG}" "${UPLOAD_REPORT}" "${UPLOAD_SAMPLES}" <<'PY'
+import json
 import sys
 from pathlib import Path
 from huggingface_hub import HfApi, CommitOperationAdd
-repo, out_dir, target, upload_samples = sys.argv[1], Path(sys.argv[2]), sys.argv[3], sys.argv[4] == "1"
+repo, out_dir, target = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
+upload_report = sys.argv[4] == "1"
+upload_samples = sys.argv[5] == "1"
 ops = []
-for name in ("benchmark_report.md", "benchmark_results.json", "compare_grid.webp"):
-    p = out_dir / name
-    if p.is_file():
-        ops.append(CommitOperationAdd(path_in_repo=f"benchmarks/{target}/{name}", path_or_fileobj=str(p)))
+if upload_report:
+    for name in ("benchmark_report.md", "benchmark_results.json", "compare_grid.webp"):
+        p = out_dir / name
+        if p.is_file():
+            ops.append(CommitOperationAdd(path_in_repo=f"benchmarks/{target}/{name}", path_or_fileobj=str(p)))
 if upload_samples:
-    for p in sorted(out_dir.iterdir()):
-        if p.is_file() and p.name != "compare_grid.webp" and p.suffix.lower() in (".webp", ".mp4"):
-            ops.append(CommitOperationAdd(path_in_repo=f"benchmarks/{target}/samples/{p.name}", path_or_fileobj=str(p)))
+    # Publish ONLY media files recorded by successful current-run benchmark_results.json entries
+    # so stale outputs from previous or failed candidates are never uploaded.
+    results_json = out_dir / "benchmark_results.json"
+    if results_json.is_file():
+        records = json.loads(results_json.read_text(encoding="utf-8"))
+        seen = set()
+        for rec in records:
+            for field in ("media_file", "preview_file"):
+                fname = rec.get(field)
+                if not fname or fname in seen:
+                    continue
+                p = out_dir / fname
+                if p.is_file():
+                    seen.add(fname)
+                    ops.append(CommitOperationAdd(path_in_repo=f"benchmarks/{target}/samples/{p.name}", path_or_fileobj=str(p)))
 if ops:
     HfApi().create_commit(repo_id=repo, repo_type="model", operations=ops, commit_message=f"Add {target} multi-format comparison benchmark")
     print(f"Uploaded {len(ops)} benchmark files to {repo}/benchmarks/{target}/")
@@ -372,25 +464,3 @@ echo ""
 echo "=== [3/3] ALL BENCHMARKS COMPLETE! ==="
 echo "Reports & comparison grids saved under: ${BENCH_OUT_ROOT}"
 ls -lh "${BENCH_OUT_ROOT}"/*/*.md "${BENCH_OUT_ROOT}"/*/*.webp 2>/dev/null || true
-
-if [[ "${AUTO_STOP_POD}" == "1" ]]; then
-    echo ">>> AUTO_STOP_POD=1: stopping cloud instance to avoid idle billing..."
-    if [[ -n "${RUNPOD_POD_ID:-}" ]] && command -v runpodctl >/dev/null 2>&1; then
-        runpodctl stop pod "${RUNPOD_POD_ID}" || true
-    elif [[ -n "${CONTAINER_ID:-}" ]]; then
-        if command -v vastai >/dev/null 2>&1; then
-            if [[ -n "${CONTAINER_API_KEY:-}" ]]; then
-                vastai --api-key "${CONTAINER_API_KEY}" stop instance "${CONTAINER_ID}" || true
-            else
-                vastai stop instance "${CONTAINER_ID}" || true
-            fi
-        elif [[ -n "${CONTAINER_API_KEY:-}" ]]; then
-            curl -fsSL -X PUT -H "Authorization: Bearer ${CONTAINER_API_KEY}" \
-                -H "Content-Type: application/json" \
-                "https://console.vast.ai/api/v1/instances/${CONTAINER_ID}/" \
-                -d '{"state":"stopped"}' || true
-        fi
-    else
-        echo "WARNING: Neither RUNPOD_POD_ID nor Vast.ai CONTAINER_ID detected; skipping auto-stop." >&2
-    fi
-fi
