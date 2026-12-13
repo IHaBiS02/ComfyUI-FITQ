@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import struct
+import threading
 
 import torch
 
@@ -13,7 +14,7 @@ from .spec import _spec
 
 
 def install_comfy_fitq():
-    from comfy import model_detection, ops, quant_ops, utils as comfy_utils
+    from comfy import lora as comfy_lora, model_detection, ops, quant_ops, utils as comfy_utils
     from .layout import FITQLayout, _is_fitq, _sign_fingerprint
 
     load_original = ops._load_quantized_module
@@ -24,6 +25,9 @@ def install_comfy_fitq():
     input_act_original = ops.linear_input_act
     resolve_vbar_original = getattr(ops, "resolve_cast_module_with_vbar", None)
     copy_to_param_original = getattr(comfy_utils, "copy_to_param", None)
+    lora_keys_unet_original = getattr(comfy_lora, "model_lora_keys_unet", None)
+    lora_keys_clip_original = getattr(comfy_lora, "model_lora_keys_clip", None)
+    state_dict_tls = threading.local()
 
     if copy_to_param_original is not None:
         @wraps(copy_to_param_original)
@@ -187,6 +191,13 @@ def install_comfy_fitq():
             return save_original(module, sd, prefix, extra_quant_conf, extra_quant_params)
         # FITQ state tensors already include the full "weight" names.
         sd.update(weight.state_dict(prefix))
+        if getattr(state_dict_tls, "logical_weight_shapes", False):
+            # ComfyUI's lora key-mapping computes fused slice offsets (e.g. MOSS proj.qkv,
+            # QwenImage gate_up, Flux3 qkv, MiniMaxH3 PDD heads) from sd[k].shape[0].
+            # FITQ packs 16x16 tiles so qdata.shape[0] == N // 16; expose logical (N, K).
+            sd[prefix + "weight"] = torch.empty(
+                tuple(weight.shape), device="meta", dtype=weight.params.orig_dtype
+            )
         bias = getattr(module, "bias", None)
         if bias is not None:
             sd[prefix + "bias"] = bias
@@ -234,8 +245,17 @@ def install_comfy_fitq():
                 or torch.nn.modules.module._global_forward_hooks
                 or torch.nn.modules.module._global_forward_pre_hooks
             )
-            if has_hooks or getattr(linear, "pre_quant_scale", None) is not None:
-                # The fused helper bypasses Module.__call__, where PyTorch runs hooks and pre_quant_scale.
+            if (
+                has_hooks
+                or getattr(linear, "pre_quant_scale", None) is not None
+                or getattr(linear, "weight_lowvram_function", None) is not None
+                or getattr(linear, "bias_lowvram_function", None) is not None
+                or getattr(linear, "weight_function", None)
+                or getattr(linear, "bias_function", None)
+            ):
+                # The fused helper bypasses Module.__call__ (hooks/pre_quant_scale), and
+                # LoRA-patched FITQ weights run as dense float so running CastBiasWeightContext
+                # here would dequantize + apply lowvram_fn twice before falling back to linear().
                 x = ops._eager_input_act(x, input_act, act_weight, act_eps)
                 return _add_residual(linear(x), residual, residual_scale)
         return input_act_original(linear, x, input_act, act_weight, act_eps, residual, residual_scale)
@@ -250,6 +270,14 @@ def install_comfy_fitq():
                 and isinstance(prefetch, dict)
                 and not prefetch.get("resident", False)
             ):
+                return_weights = bool(args[5]) if len(args) >= 6 else bool(kwargs.get("return_weights", True))
+                if not return_weights:
+                    # Prefetch path (model_prefetch.pin_modules): do not RTN-requantize into the
+                    # VBAR slot or wastefully compute & discard dequant+LoRA. Set _v_relayout=True
+                    # so pin_modules skips relayout/GEMV cleanly, and defer patching to forward().
+                    s._v_signature = None
+                    s._v_relayout = True
+                    return None
                 new_args = list(args)
                 new_kwargs = dict(kwargs)
                 if len(new_args) >= 5:
@@ -265,6 +293,30 @@ def install_comfy_fitq():
             return resolve_vbar_original(s, *args, **kwargs)
 
         ops.resolve_cast_module_with_vbar = resolve_vbar
+
+    if lora_keys_unet_original is not None:
+        @wraps(lora_keys_unet_original)
+        def _fitq_model_lora_keys_unet(*args, **kwargs):
+            prev = getattr(state_dict_tls, "logical_weight_shapes", False)
+            state_dict_tls.logical_weight_shapes = True
+            try:
+                return lora_keys_unet_original(*args, **kwargs)
+            finally:
+                state_dict_tls.logical_weight_shapes = prev
+
+        comfy_lora.model_lora_keys_unet = _fitq_model_lora_keys_unet
+
+    if lora_keys_clip_original is not None:
+        @wraps(lora_keys_clip_original)
+        def _fitq_model_lora_keys_clip(*args, **kwargs):
+            prev = getattr(state_dict_tls, "logical_weight_shapes", False)
+            state_dict_tls.logical_weight_shapes = True
+            try:
+                return lora_keys_clip_original(*args, **kwargs)
+            finally:
+                state_dict_tls.logical_weight_shapes = prev
+
+        comfy_lora.model_lora_keys_clip = _fitq_model_lora_keys_clip
 
     try:
         from comfy import model_patcher

@@ -295,6 +295,92 @@ class ComfyIntegration(unittest.TestCase):
                 torch.testing.assert_close(w_lv, patched, atol=1e-2, rtol=1e-2)
                 torch.testing.assert_close(b_lv, linear.bias + 1.0, atol=1e-2, rtol=1e-2)
 
+    def test_moss_lora_fused_qkv_offsets_and_prefetch_relayout(self):
+        from comfy import lora as comfy_lora, memory_management, model_base
+
+        with torch.no_grad():
+            # 1. model_lora_keys_unet must see logical (N, K) for FITQ fused QKV (MOSS),
+            #    while regular state_dict() still exposes packed (N // 16, ...) storage.
+            cls = self.comfy_ops.mixed_precision_ops(compute_dtype=torch.bfloat16).Linear
+            qkv = cls(64, 192, bias=False, device="cpu")
+            qkv_fix = _fixture(192, 64)
+            qkv_fix.pop("bias", None)
+            qkv.load_state_dict(qkv_fix)
+
+            class _DummyMoss(model_base.MOSSImage):
+                def __init__(self, qkv_mod):
+                    torch.nn.Module.__init__(self)
+                    self.model_config = type("_Cfg", (), {"unet_config": {}})()
+                    self.diffusion_model = torch.nn.Module()
+                    layers = torch.nn.ModuleList([torch.nn.Module()])
+                    layers[0].proj = torch.nn.ModuleDict({"qkv": qkv_mod})
+                    self.diffusion_model.layers = layers
+
+            dummy = _DummyMoss(qkv)
+            self.assertEqual(dummy.state_dict()["diffusion_model.layers.0.proj.qkv.weight"].shape[0], 192 // 16)
+            km = comfy_lora.model_lora_keys_unet(dummy, {})
+            self.assertEqual(km["layers.0.proj.q"], ("diffusion_model.layers.0.proj.qkv.weight", (0, 0, 64)))
+            self.assertEqual(km["layers.0.proj.k"], ("diffusion_model.layers.0.proj.qkv.weight", (0, 64, 64)))
+            self.assertEqual(km["layers.0.proj.v"], ("diffusion_model.layers.0.proj.qkv.weight", (0, 128, 64)))
+            # State dict remains packed after model_lora_keys_unet finishes.
+            self.assertEqual(dummy.state_dict()["diffusion_model.layers.0.proj.qkv.weight"].shape[0], 192 // 16)
+
+            # 2. Prefetch path (return_weights=False) must set _v_relayout without invoking
+            #    lowvram_fn or crashing model_prefetch.pin_modules; subsequent forward
+            #    (return_weights=True) applies lowvram_fn once and preserves accuracy.
+            calls = []
+            delta = torch.full((192, 64), 0.125, dtype=torch.bfloat16)
+            expected_w = qkv.convert_weight(qkv.weight) + delta
+
+            def _lowvram(w):
+                calls.append(tuple(w.shape))
+                return w + delta.to(w.device, w.dtype)
+
+            qkv.weight_lowvram_function = _lowvram
+            qkv.seed_key = "fitq_prefetch_relayout"
+            geom = [qkv.weight, qkv.bias]
+            xfer_dest = torch.empty((memory_management.vram_aligned_size(geom),), dtype=torch.uint8, device="cpu")
+            for src, dst in zip(geom, memory_management.interpret_gathered_like(geom, xfer_dest)):
+                if dst is not None:
+                    dst.copy_(src)
+            qkv._prefetch = {
+                "resident": False,
+                "signature": "sig",
+                "xfer_dest": xfer_dest,
+                "needs_cast": False,
+                "cast_geometry": geom,
+                "cast_dest": None,
+            }
+            ret = self.comfy_ops.resolve_cast_module_with_vbar(
+                qkv, torch.bfloat16, torch.device("cpu"), torch.bfloat16, None, False, return_weights=False
+            )
+            self.assertIsNone(ret)
+            self.assertTrue(getattr(qkv, "_v_relayout", False))
+            self.assertIsNone(qkv._v_signature)
+            self.assertFalse(qkv._prefetch["resident"])
+            self.assertEqual(calls, [])
+
+            w_lv, b_lv = self.comfy_ops.resolve_cast_module_with_vbar(
+                qkv, torch.bfloat16, torch.device("cpu"), torch.bfloat16, torch.bfloat16, want_requant=True
+            )
+            self.assertIsNone(b_lv)
+            self.assertEqual(calls, [(192, 64)])
+            self.assertNotIsInstance(w_lv, self.quant_ops.QuantizedTensor)
+            torch.testing.assert_close(w_lv, expected_w, atol=1e-2, rtol=1e-2)
+
+            # 3. linear_input_act with weight_lowvram_function takes eager path (exactly 1 lowvram call).
+            if torch.cuda.is_available():
+                qkv._v = object()
+                qkv._prefetch["xfer_dest"] = xfer_dest.to("cuda")
+                x = torch.randn(2, 128, device="cuda", dtype=torch.bfloat16)
+                calls.clear()
+                out_act = self.comfy_ops.linear_input_act(qkv, x, "situ")
+                self.assertEqual(calls, [(192, 64)])
+                ref_act = torch.nn.functional.linear(
+                    self.comfy_ops._eager_input_act(x, "situ"), expected_w.to("cuda")
+                )
+                torch.testing.assert_close(out_act, ref_act, atol=1e-2, rtol=1e-2)
+
     def test_detection_uses_logical_shapes(self):
         def with_prefix(state, prefix):
             return {prefix + k: v for k, v in state.items()}
