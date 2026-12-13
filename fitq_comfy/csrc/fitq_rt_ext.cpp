@@ -94,8 +94,8 @@ class Runtime {
             found = entry.functions.emplace(name, std::make_pair(kernel, 0u)).first;
         }
         auto& [kernel, opted_in] = found->second;
-        // The quantizer uses 128 bytes of static shared memory for reductions.
-        constexpr unsigned default_dynamic_limit = 48 * 1024 - 128;
+        // The quantizer uses up to 256 bytes of static shared memory for reductions.
+        constexpr unsigned default_dynamic_limit = 48 * 1024 - 256;
         if (shared > default_dynamic_limit && shared > opted_in) {
             api.check(api.set_attribute(kernel, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                                         shared), "cuFuncSetAttribute");
@@ -212,7 +212,7 @@ public:
         void* params[] = {&x, &signs, &out, &scale, &sum, &scratch, &cols, &rot, &norm, &dtype, &act};
         unsigned batch = scratch ? std::min(cols, std::max(rot, 1024)) : cols;
         unsigned shared = (batch + (batch >> 5)) * sizeof(float);
-        unsigned threads = batch >= 4096 ? 512 : 256;
+        unsigned threads = batch >= 8192 ? 1024 : (batch >= 4096 ? 512 : 256);
         launch("fitq_fwht_quant_i8", device, {rows, 1, 1}, {threads, 1, 1}, shared, params);
     }
 

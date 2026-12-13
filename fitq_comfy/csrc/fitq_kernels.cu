@@ -342,8 +342,8 @@ extern "C" __global__ void fitq_fwht_quant_i8(
     const void* x, const uint8_t* signs, signed char* output, float* scales, int* sums,
     float* scratch, int K, int rot, float norm, int dtype, int act) {
     extern __shared__ float data[];
-    __shared__ float max_values[16];
-    __shared__ int sum_values[16];
+    __shared__ float max_values[32];
+    __shared__ int sum_values[32];
     int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     long long offset = (long long)blockIdx.x * K;
     long long input_offset = offset * ((act == 1 || act == 3) ? 2 : 1);
@@ -545,6 +545,10 @@ extern "C" __global__ void fitq_bf16_rank1_epilogue_v4(
     if (col >= chunk) return;
 
     uint2 s4 = reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(src) + (long long)row * chunk)[col4];
+    if (neg_rem_centre == 0.0f && !bias && !residual) {
+        reinterpret_cast<uint2*>(static_cast<uint16_t*>(out) + (long long)row * N + col_offset)[col4] = s4;
+        return;
+    }
     float v0 = bf16_bits_to_f32(s4.x & 0xFFFFu);
     float v1 = bf16_bits_to_f32(s4.x >> 16);
     float v2 = bf16_bits_to_f32(s4.y & 0xFFFFu);
@@ -613,6 +617,10 @@ extern "C" __global__ void fitq_bf16_rank1_epilogue_v8(
     if (col >= chunk) return;
 
     uint4 s8 = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(src) + (long long)row * chunk)[col8];
+    if (neg_rem_centre == 0.0f && !bias && !residual) {
+        reinterpret_cast<uint4*>(static_cast<uint16_t*>(out) + (long long)row * N + col_offset)[col8] = s8;
+        return;
+    }
     float v[8] = {
         bf16_bits_to_f32(s8.x & 0xFFFFu), bf16_bits_to_f32(s8.x >> 16),
         bf16_bits_to_f32(s8.y & 0xFFFFu), bf16_bits_to_f32(s8.y >> 16),

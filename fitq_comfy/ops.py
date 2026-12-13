@@ -1,5 +1,6 @@
 """FITQ weight expansion and weight-only linear inference."""
 from contextlib import contextmanager
+import os
 import threading
 import weakref
 
@@ -13,7 +14,9 @@ from .spec import CODE_SPECS, _spec, decode_tiles
 _ACT_CODES = {None: 0, "situ": 1, "gelu_tanh": 2, "swiglu": 3}
 _DEFAULT_CHUNK_BYTES = 16 * 1024 * 1024
 _CHUNK_BYTES = _DEFAULT_CHUNK_BYTES
-_CUTLASS_W_BYTES = 48 * 1024 * 1024
+_DEFAULT_CUTLASS_W_BYTES = 48 * 1024 * 1024
+_CUTLASS_W_BYTES = _DEFAULT_CUTLASS_W_BYTES
+_DEVICE_CUTLASS_W_CAPS: dict[int, int] = {}
 # (scale_mult, rem_centre) for centered signed int8 decode:
 #   q - centre = scale_mult * w_s8 - rem_centre
 _CENTERED_SPEC = {
@@ -322,9 +325,41 @@ def fitq_dequantize(streams, s_row, code, unit, rot_in, rot_out, sign_in, sign_o
     return weight.to(out_dtype).contiguous()
 
 
+def _cutlass_w_cap(device: torch.device) -> int:
+    """Choose the decoded-INT8 weight scratch cap for CUTLASS without strided-copy chunking on large GPUs."""
+    if _CHUNK_BYTES != _DEFAULT_CHUNK_BYTES:
+        return _CHUNK_BYTES
+    if _CUTLASS_W_BYTES != _DEFAULT_CUTLASS_W_BYTES:
+        return _CUTLASS_W_BYTES
+    env_mb = os.environ.get("FITQ_CUTLASS_W_MB")
+    if env_mb:
+        try:
+            mb = int(env_mb)
+            if mb > 0:
+                return mb * 1024 * 1024
+        except ValueError:
+            pass
+    if device.type != "cuda":
+        return _DEFAULT_CUTLASS_W_BYTES
+    idx = device.index
+    cap = _DEVICE_CUTLASS_W_CAPS.get(idx)
+    if cap is None:
+        total = torch.cuda.get_device_properties(device).total_memory
+        if total >= 20 * (1024 ** 3):
+            cap = 256 * 1024 * 1024
+        elif total >= 12 * (1024 ** 3):
+            cap = 160 * 1024 * 1024
+        elif total >= 8 * (1024 ** 3):
+            cap = 96 * 1024 * 1024
+        else:
+            cap = _DEFAULT_CUTLASS_W_BYTES
+        _DEVICE_CUTLASS_W_CAPS[idx] = cap
+    return cap
+
+
 def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residual,
                     res_scale, out_dtype, sign_out, rot_out, eff_scale_centered=None,
-                    res_scale_orig_dtype=None, eff_scale_version=None):
+                    res_scale_orig_dtype=None, eff_scale_version=None, max_w_bytes=None):
     m, k = a.shape
     n = eff_scale.numel()
     if k % 16 or n % 16 or not cuda_rt.has_cutlass_int8(a.device):
@@ -359,7 +394,7 @@ def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
         ws_full = _scaled_eff_scale(eff_scale, scale_mult)
     # Normalize alignment once for both CUTLASS and any vectorized BF16 epilogue fallback.
     ws_full = cuda_rt._aligned16_contiguous(ws_full, torch.float32)
-    w_cap = _CUTLASS_W_BYTES if _CHUNK_BYTES == _DEFAULT_CHUNK_BYTES else _CHUNK_BYTES
+    w_cap = _cutlass_w_cap(a.device) if max_w_bytes is None else max_w_bytes
     # When K >= 16384 and weights exceed a single chunk, cuBLASLt split-K beats multi-chunk CUTLASS+copy.
     if k >= 16384 and n * k > w_cap:
         return None
@@ -537,7 +572,14 @@ def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
                 else:
                     out[:, start:stop] = _apply_residual_fp32(residual[:, start:stop], tmp, chunk_scale)
             elif not in_place:
-                out[:, start:stop].copy_(tmp)
+                if (work_dtype == torch.bfloat16 and chunk % 4 == 0 and start % 4 == 0 and n % 4 == 0
+                        and (tmp.data_ptr() & 7) == 0 and (out.data_ptr() & 7) == 0):
+                    cuda_rt.bf16_rank1_epilogue(
+                        tmp, x_scale, sum_a, ws_full[start:stop], 0.0, out,
+                        col_offset=start, bias=None, residual=None,
+                    )
+                else:
+                    out[:, start:stop].copy_(tmp)
             if not in_place:
                 del tmp
     finally:
@@ -551,7 +593,7 @@ def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
 
 def _hybrid_attempt(code, a, streams, x_scale, sum_a, eff_scale, *, bias, residual,
                     res_scale, out_dtype, sign_out, rot_out, eff_scale_centered=None,
-                    res_scale_orig_dtype=None, eff_scale_version=None):
+                    res_scale_orig_dtype=None, eff_scale_version=None, max_w_bytes=None):
     m, k = a.shape
     if k > 65536:
         raise ValueError(f"K={k} exceeds safe int32 accumulator limit (65536)")
@@ -564,6 +606,7 @@ def _hybrid_attempt(code, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
         eff_scale_centered=eff_scale_centered,
         res_scale_orig_dtype=res_scale_orig_dtype,
         eff_scale_version=eff_scale_version,
+        max_w_bytes=max_w_bytes,
     )
     if cutlass_out is not None:
         return cutlass_out
@@ -614,6 +657,21 @@ def _hybrid(code, a, streams, x_scale, sum_a, eff_scale, *, bias, residual,
     if oom:
         _clear_act_cache()
         torch.cuda.empty_cache()
+        if _cutlass_w_cap(a.device) > _DEFAULT_CUTLASS_W_BYTES:
+            try:
+                return _hybrid_attempt(
+                    code, a, streams, x_scale, sum_a, eff_scale, bias=bias,
+                    residual=residual, res_scale=res_scale, out_dtype=out_dtype,
+                    sign_out=sign_out, rot_out=rot_out,
+                    eff_scale_centered=eff_scale_centered,
+                    res_scale_orig_dtype=res_scale_orig_dtype,
+                    eff_scale_version=eff_scale_version,
+                    max_w_bytes=_DEFAULT_CUTLASS_W_BYTES,
+                )
+            except torch.OutOfMemoryError as exc:
+                exc.__traceback__ = None
+                _clear_act_cache()
+                torch.cuda.empty_cache()
         return cuda_rt.gemm_sm86(code, a, streams, x_scale, sum_a, eff_scale, bias=bias,
                                  residual=residual, res_scale=res_scale, out_dtype=out_dtype,
                                  sign_out=sign_out, rot_out=rot_out)
