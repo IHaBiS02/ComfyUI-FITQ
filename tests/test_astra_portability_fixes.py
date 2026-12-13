@@ -519,6 +519,32 @@ class AstraRound2RegressionTests(unittest.TestCase):
             self.assertEqual(calls, [("cuda", torch.float32), ("cpu", torch.float64)])
             self.assertEqual(out.device.type, "cpu")
 
+    def test_stock_comfy_kitchen_t3_uses_cutlass_plus_bf16_rank1_epilogue(self):
+        """Stock comfy-kitchen (without cutlass_int8_dequant_rank1) accelerates t2/t3/t5/t6 via CUTLASS + bf16_rank1_epilogue."""
+        if not (torch.cuda.is_available() and cuda_rt.is_runtime_available(torch.device("cuda:0"))
+                and cuda_rt.has_cutlass_int8(torch.device("cuda:0"))):
+            self.skipTest("Requires SM80+ CUDA runtime with CUTLASS INT8")
+        dev = torch.device("cuda:0")
+        torch.manual_seed(123)
+        w = torch.randn(256, 512, dtype=torch.bfloat16, device=dev) * 0.05
+        q = encoder.quantize_matrix(w, "t3", rot_in=512, beam=16)
+        x = torch.randn(256, 512, dtype=torch.bfloat16, device=dev)
+        bias = torch.randn(256, dtype=torch.bfloat16, device=dev) * 0.1
+        res = torch.randn(256, 256, dtype=torch.bfloat16, device=dev)
+        with mock.patch.object(cuda_rt, "has_cutlass_int8_rank1", return_value=False):
+            y_fast = ops.fitq_linear(
+                x, q.streams, q.s_row, q.code, q.unit, q.rot_in, q.rot_out,
+                q.sign_in, q.sign_out, bias=bias, residual=res, residual_scale=0.5,
+            )
+        with mock.patch.object(cuda_rt, "has_cutlass_int8", return_value=False):
+            y_ref = ops.fitq_linear(
+                x, q.streams, q.s_row, q.code, q.unit, q.rot_in, q.rot_out,
+                q.sign_in, q.sign_out, bias=bias, residual=res, residual_scale=0.5,
+            )
+        diff = (y_fast.float() - y_ref.float())
+        snr_db = 10.0 * torch.log10(y_ref.float().pow(2).mean() / diff.pow(2).mean().clamp_min(1e-18)).item()
+        self.assertGreater(snr_db, 50.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -463,10 +463,16 @@ def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
     # Preserve FP32 bias precision: CUTLASS EVT reads bias in work_dtype only.
     if bias is not None and not rotated and bias.dtype != work_dtype:
         return None
-    if rem_centre != 0.0:
-        # Require fused CUTLASS rank-1 EVT so rank-1 + bias accumulate in FP32 before BF16/FP16 rounding.
-        if rotated or not cuda_rt.has_cutlass_int8_rank1(a.device):
-            return None
+    can_rank1_cutlass = rem_centre != 0.0 and not rotated and cuda_rt.has_cutlass_int8_rank1(a.device)
+    can_bf16_rank1_epilogue = (
+        rem_centre != 0.0
+        and not rotated
+        and not can_rank1_cutlass
+        and out_dtype == torch.bfloat16
+        and n % 4 == 0
+    )
+    if rem_centre != 0.0 and not (can_rank1_cutlass or can_bf16_rank1_epilogue):
+        return None
     if scale_mult == 1.0:
         ws_full = eff_scale
     elif (
@@ -484,6 +490,12 @@ def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
         ws_full = _scaled_eff_scale(eff_scale, scale_mult)
     # Normalize alignment once for both CUTLASS and any vectorized BF16 epilogue fallback.
     ws_full = cuda_rt._aligned16_contiguous(ws_full, torch.float32)
+    eff_full = ws_full if scale_mult == 1.0 else cuda_rt._aligned16_contiguous(eff_scale, torch.float32)
+    bias_bf16 = (
+        cuda_rt._aligned16_contiguous(bias, torch.bfloat16)
+        if (can_bf16_rank1_epilogue and bias is not None)
+        else bias
+    )
     w_cap = _cutlass_w_cap(a.device) if max_w_bytes is None else max_w_bytes
     # When K >= 16384 and weights exceed a single chunk, cuBLASLt split-K beats multi-chunk CUTLASS+copy.
     if k >= 16384 and n * k > w_cap:
@@ -499,13 +511,12 @@ def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
 
     # Fused 1-kernel CUTLASS EVT rank-1 path when comfy-kitchen exposes cutlass_int8_dequant_rank1(_residual)
     can_rank1_residual_cutlass = (
-        rem_centre != 0.0 and not rotated and residual is not None
+        can_rank1_cutlass and residual is not None
         and cuda_rt.has_cutlass_int8_rank1_residual(a.device)
         and cuda_rt._scale_exact_for_dtype(res_scale, out_dtype, res_scale_orig_dtype)
         and residual.dtype == out_dtype and residual.is_contiguous()
         and (residual.data_ptr() & 15) == 0 and (out.data_ptr() & 15) == 0
     )
-    can_rank1_cutlass = rem_centre != 0.0 and not rotated and cuda_rt.has_cutlass_int8_rank1(a.device)
     c_row = sum_a.float().mul_(-rem_centre).mul_(x_scale) if can_rank1_cutlass else None
     if can_rank1_cutlass and chunk_size == n:
         w_s8 = cuda_rt.dequant_s8_centered(spec, streams, n, k, 0, n)
@@ -532,6 +543,26 @@ def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
                 col_offset=0, bias=None, residual=residual, res_scale=res_scale,
             )
             return out
+        return _apply_residual_fp32(residual, out, res_scale)
+
+    # Stock comfy-kitchen fast path for non-zero-centred BF16 codes (t2/t2p5/t3/t5/t6):
+    # single CUTLASS INT8 GEMM (zero INT32 HBM round-trip) + vectorized in-place BF16 rank-1 epilogue.
+    if can_bf16_rank1_epilogue and chunk_size == n:
+        w_s8 = cuda_rt.dequant_s8_centered(spec, streams, n, k, 0, n)
+        ok = cuda_rt.cutlass_int8_dequant(a, w_s8, x_scale, ws_full, out, bias=None)
+        del w_s8
+        if not ok:
+            return None
+        if residual is None or (residual.stride(0) % 4 == 0 and (residual.data_ptr() & 7) == 0):
+            cuda_rt.bf16_rank1_epilogue(
+                out, x_scale, sum_a, eff_full, rem_centre, out,
+                col_offset=0, bias=bias_bf16, residual=residual, res_scale=res_scale,
+            )
+            return out
+        cuda_rt.bf16_rank1_epilogue(
+            out, x_scale, sum_a, eff_full, rem_centre, out,
+            col_offset=0, bias=bias_bf16, residual=None,
+        )
         return _apply_residual_fp32(residual, out, res_scale)
 
     if rem_centre == 0.0 and chunk_size == n and not rotated:
@@ -650,6 +681,29 @@ def _hybrid_cutlass(spec, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
                 if not in_place:
                     del tmp
                 continue
+            if can_bf16_rank1_epilogue:
+                tmp = out if in_place else torch.empty((m, chunk), device=a.device, dtype=torch.bfloat16)
+                ok = cuda_rt.cutlass_int8_dequant(a, w_s8, x_scale, ws_full[start:stop], tmp, bias=None)
+                del w_s8
+                if not ok:
+                    if not in_place:
+                        del tmp
+                    return None
+                b_chunk = None if bias_bf16 is None else bias_bf16[start:stop]
+                if residual is None or (residual.stride(0) % 4 == 0 and (residual.data_ptr() & 7) == 0):
+                    cuda_rt.bf16_rank1_epilogue(
+                        tmp, x_scale, sum_a, eff_full[start:stop], rem_centre, out,
+                        col_offset=start, bias=b_chunk, residual=residual, res_scale=chunk_scale,
+                    )
+                else:
+                    cuda_rt.bf16_rank1_epilogue(
+                        tmp, x_scale, sum_a, eff_full[start:stop], rem_centre, tmp,
+                        col_offset=0, bias=b_chunk, residual=None,
+                    )
+                    out[:, start:stop] = _apply_residual_fp32(residual[:, start:stop], tmp, chunk_scale)
+                if not in_place:
+                    del tmp
+                continue
             if rem_centre == 0.0 and not rotated and residual is None and cuda_rt.has_cutlass_int8_strided(a.device):
                 ok = cuda_rt.cutlass_int8_dequant(
                     a, w_s8, x_scale, ws_full[start:stop], out,
@@ -717,7 +771,12 @@ def _hybrid_attempt(code, a, streams, x_scale, sum_a, eff_scale, *, bias, residu
     if cutlass_out is not None:
         return cutlass_out
     # Fallback: cap dequantized weight chunk and int32 accumulator based on VRAM tier or retry budget.
-    w_budget = _CHUNK_BYTES if max_w_bytes is None else min(_CHUNK_BYTES, max_w_bytes)
+    if max_w_bytes is not None:
+        w_budget = max_w_bytes
+    elif a.device.type == "cuda" and _CHUNK_BYTES == _DEFAULT_CHUNK_BYTES:
+        w_budget = _cutlass_w_cap(a.device)
+    else:
+        w_budget = _CHUNK_BYTES
     max_n_w = w_budget // k
     if max_acc_bytes is not None:
         acc_cap = max_acc_bytes
