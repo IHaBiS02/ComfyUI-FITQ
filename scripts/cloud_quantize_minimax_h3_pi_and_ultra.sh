@@ -23,14 +23,18 @@
 #   ULTRA_PRESETS="ultra"                   # Space-separated: "ultra" or "ultra extreme"
 #   ALPHA=1.0                               # GPTAQ asymmetric shift strength
 #   BEAM=32                                 # Trellis beam width (32 = fast & accurate)
-#   PROMPTS=4                               # Calibration prompts (1..4)
-#   STEPS=4                                 # Calibration steps per prompt
-#   VID_RES=512                             # Video calibration resolution
-#   VID_FRAMES=22                           # Video calibration frames (17k+5 grid)
+#   PROMPTS=4                               # Calibration prompts (1..4; high-motion AV prompts)
+#   PI_STEPS=4                              # Calibration steps for distilled pi-H3 adapters (4-step/2-step)
+#   ULTRA_STEPS=8                           # Calibration steps for base MiniMax-H3 (res_multistep)
+#   VID_W=512                               # Video calibration width
+#   VID_H=320                               # Video calibration height
+#   VID_FRAMES=124                          # Video calibration frames (17k+5 grid; 124 = 5.1s trained range)
+#   VID_EDGE_START=3                        # Initial BF16 edge blocks (preserves motion velocity)
+#   VID_EDGE_END=2                          # Final BF16 edge blocks
 #   UPLOAD_HF=1                             # 1 = auto-upload finished safetensors + stats JSON to HF
 #   HF_REPO_VIDEO=""                        # Default: "<hf_user>/MiniMax-H3-FITQ"
 #   CLEANUP_OUT=1                           # 1 = delete local outputs after successful HF upload
-#   AUTO_STOP_POD=0                         # 1 = stop RunPod pod via runpodctl when everything succeeds
+#   AUTO_STOP_POD=0                         # 1 = stop RunPod / Vast.ai instance on exit (success or error)
 # ==============================================================================
 set -euo pipefail
 
@@ -46,9 +50,13 @@ DAMP="${DAMP:-0.01}"
 GPTAQ_DAMP="${GPTAQ_DAMP:-0.05}"
 MAX_REL_SHIFT="${MAX_REL_SHIFT:-0.35}"
 PROMPTS="${PROMPTS:-4}"
-STEPS="${STEPS:-4}"
-VID_RES="${VID_RES:-512}"
-VID_FRAMES="${VID_FRAMES:-22}"
+PI_STEPS="${PI_STEPS:-${STEPS:-4}}"
+ULTRA_STEPS="${ULTRA_STEPS:-8}"
+VID_W="${VID_W:-${VID_RES:-512}}"
+VID_H="${VID_H:-${VID_RES:-320}}"
+VID_FRAMES="${VID_FRAMES:-124}"
+VID_EDGE_START="${VID_EDGE_START:-3}"
+VID_EDGE_END="${VID_EDGE_END:-2}"
 CLIP_REPO="${CLIP_REPO:-Comfy-Org/MiniMax-H3}"
 CLIP_FILE="${CLIP_FILE:-text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors}"
 UPLOAD_HF="${UPLOAD_HF:-1}"
@@ -56,6 +64,33 @@ HF_REPO_VIDEO="${HF_REPO_VIDEO:-}"
 CLEANUP_OUT="${CLEANUP_OUT:-1}"
 AUTO_STOP_POD="${AUTO_STOP_POD:-0}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
+
+_autostop_cloud_instance() {
+    local rc=$?
+    if [[ "${AUTO_STOP_POD}" != "1" ]]; then
+        return "${rc}"
+    fi
+    echo ""
+    echo ">>> AUTO_STOP_POD=1 (exit=${rc}): stopping cloud instance to avoid idle billing..."
+    if [[ -n "${RUNPOD_POD_ID:-}" ]] && command -v runpodctl >/dev/null 2>&1; then
+        runpodctl stop pod "${RUNPOD_POD_ID}" || echo "WARNING: runpodctl stop pod failed." >&2
+    elif [[ -n "${CONTAINER_ID:-}" ]]; then
+        if command -v vastai >/dev/null 2>&1; then
+            if [[ -n "${CONTAINER_API_KEY:-}" ]]; then
+                vastai --api-key "${CONTAINER_API_KEY}" stop instance "${CONTAINER_ID}" || echo "WARNING: vastai stop instance failed." >&2
+            else
+                vastai stop instance "${CONTAINER_ID}" || echo "WARNING: vastai stop instance failed." >&2
+            fi
+        elif [[ -n "${CONTAINER_API_KEY:-}" ]]; then
+            curl -fsSL -X PUT -H "Authorization: Bearer ${CONTAINER_API_KEY}" \
+                -H "Content-Type: application/json" \
+                "https://console.vast.ai/api/v1/instances/${CONTAINER_ID}/" \
+                -d '{"state":"stopped"}' || echo "WARNING: Vast.ai REST stop failed." >&2
+        fi
+    fi
+    return "${rc}"
+}
+trap _autostop_cloud_instance EXIT
 
 # Pick fastest/largest local disk automatically when WORK_DIR is unset
 if [[ -z "${WORK_DIR:-}" ]]; then
@@ -89,12 +124,13 @@ free -h | awk '/Mem:/ {print "Host RAM:", $2, "(avail:", $7 ")"}'
 df -Th "${WORK_DIR}" | awk 'NR==2 {print "Work dir:", "'"${WORK_DIR}"'", "(" $2 ",", $5 " free)"}'
 echo "Phase A (pi-H3):  RUN_PI=${RUN_PI} | adapters=${PI_ADAPTERS} | presets=${PI_PRESETS}"
 echo "Phase B (ultra):  RUN_ULTRA=${RUN_ULTRA} | targets=${ULTRA_TARGETS} | presets=${ULTRA_PRESETS}"
-echo "GPTAQ:            alpha=${ALPHA}, beam=${BEAM}, prompts=${PROMPTS}, steps=${STEPS}"
+echo "GPTAQ:            alpha=${ALPHA}, beam=${BEAM}, prompts=${PROMPTS}, pi_steps=${PI_STEPS}, ultra_steps=${ULTRA_STEPS}, vid=${VID_W}x${VID_H}x${VID_FRAMES}, edges=${VID_EDGE_START}+${VID_EDGE_END}"
 echo "Upload:           UPLOAD_HF=${UPLOAD_HF} | CLEANUP_OUT=${CLEANUP_OUT} | AUTO_STOP_POD=${AUTO_STOP_POD}"
 echo "=================================================================="
 
 echo "=== [1/5] Installing deps & verifying HuggingFace auth ==="
 "${PYTHON_BIN}" -m pip install -q --upgrade "huggingface_hub" safetensors numpy pillow
+export HF_XET_HIGH_PERFORMANCE=1
 export HF_HUB_CACHE="${HF_HUB_CACHE:-${WORK_DIR}/.hf_cache/hub}"
 export HF_XET_CACHE="${HF_XET_CACHE:-${WORK_DIR}/.hf_cache/xet}"
 export TRITON_CACHE_DIR="${WORK_DIR}/.triton_cache"
@@ -139,9 +175,9 @@ if [[ -f "${FITQ_DIR}/requirements.txt" ]]; then
     "${PYTHON_BIN}" -m pip install -q -r "${WORK_DIR}/fitq_reqs_notorch.txt"
 fi
 
-# Warm up FITQ CUDA JIT runtime once
+# Warm up FITQ CUDA JIT runtime once on cuda:0
 PYTHONPATH="${FITQ_DIR}:${COMFY_DIR}" "${PYTHON_BIN}" -c \
-    "from fitq_comfy import cuda_rt as rt; print('FITQ CUDA JIT runtime available:', rt.is_runtime_available())"
+    "import torch; from fitq_comfy import cuda_rt as rt; dev = torch.device('cuda:0') if torch.cuda.is_available() else None; print('FITQ CUDA JIT runtime available:', rt.is_runtime_available(dev))"
 
 download_hf_file() {
     local repo="$1"
@@ -217,18 +253,19 @@ if [[ "${RUN_PI}" == "1" ]]; then
             --out "${MERGED_BF16}" \
             --strength 1.0
 
-        PI_SAMPLES="${SAMPLES_DIR}/fl2va_${adapter}_samples.pt"
+        PI_SAMPLES="${SAMPLES_DIR}/fl2va_${adapter}_${VID_W}x${VID_H}_f${VID_FRAMES}_s${PI_STEPS}_v2_samples.pt"
         if [[ ! -f "${PI_SAMPLES}" ]]; then
-            echo ">>> Capturing blocks.0 calibration samples for merged ${adapter}..."
+            echo ">>> Capturing blocks.0 calibration samples for merged ${adapter} (${VID_W}x${VID_H}x${VID_FRAMES}, ${PI_STEPS} steps)..."
             "${PYTHON_BIN}" "${FITQ_DIR}/scripts/quantize_minimax_h3_gptaq.py" \
                 --comfy-dir "${COMFY_DIR}" \
                 --source "${MERGED_BF16}" \
                 --clip "${CLIP_DST}" \
                 --prompts "${PROMPTS}" \
-                --steps "${STEPS}" \
-                --width "${VID_RES}" \
-                --height "${VID_RES}" \
+                --steps "${PI_STEPS}" \
+                --width "${VID_W}" \
+                --height "${VID_H}" \
                 --frames "${VID_FRAMES}" \
+                --sampler res_multistep \
                 --save-samples "${PI_SAMPLES}" \
                 --capture-only
         fi
@@ -237,7 +274,7 @@ if [[ "${RUN_PI}" == "1" ]]; then
             OUT_NAME="minimax_h3_fl2va_pruned_${adapter}-fitq-${preset}-gptaq.safetensors"
             OUT_PATH="${OUT_DIR}/${OUT_NAME}"
             STATS_PATH="${STATS_DIR}/${OUT_NAME%.safetensors}.json"
-            echo ">>> Quantizing ${OUT_NAME} (alpha=${ALPHA}, beam=${BEAM})..."
+            echo ">>> Quantizing ${OUT_NAME} (alpha=${ALPHA}, beam=${BEAM}, edges=${VID_EDGE_START}+${VID_EDGE_END})..."
             "${PYTHON_BIN}" "${FITQ_DIR}/scripts/quantize_minimax_h3_gptaq.py" \
                 --comfy-dir "${COMFY_DIR}" \
                 --source "${MERGED_BF16}" \
@@ -249,6 +286,8 @@ if [[ "${RUN_PI}" == "1" ]]; then
                 --gptaq-damp "${GPTAQ_DAMP}" \
                 --max-rel-shift "${MAX_REL_SHIFT}" \
                 --beam "${BEAM}" \
+                --edge-blocks-start "${VID_EDGE_START}" \
+                --edge-blocks-end "${VID_EDGE_END}" \
                 --load-samples "${PI_SAMPLES}" \
                 --stats-json "${STATS_PATH}"
 
@@ -285,18 +324,19 @@ if [[ "${RUN_ULTRA}" == "1" ]]; then
                 ;;
         esac
 
-        TGT_SAMPLES="${SAMPLES_DIR}/${STEM}_samples.pt"
+        TGT_SAMPLES="${SAMPLES_DIR}/${STEM}_${VID_W}x${VID_H}_f${VID_FRAMES}_s${ULTRA_STEPS}_v2_samples.pt"
         if [[ ! -f "${TGT_SAMPLES}" ]]; then
-            echo ">>> Capturing blocks.0 calibration samples for ${STEM}..."
+            echo ">>> Capturing blocks.0 calibration samples for ${STEM} (${VID_W}x${VID_H}x${VID_FRAMES}, ${ULTRA_STEPS} steps)..."
             "${PYTHON_BIN}" "${FITQ_DIR}/scripts/quantize_minimax_h3_gptaq.py" \
                 --comfy-dir "${COMFY_DIR}" \
                 --source "${SRC_FILE}" \
                 --clip "${CLIP_DST}" \
                 --prompts "${PROMPTS}" \
-                --steps "${STEPS}" \
-                --width "${VID_RES}" \
-                --height "${VID_RES}" \
+                --steps "${ULTRA_STEPS}" \
+                --width "${VID_W}" \
+                --height "${VID_H}" \
                 --frames "${VID_FRAMES}" \
+                --sampler res_multistep \
                 --save-samples "${TGT_SAMPLES}" \
                 --capture-only
         fi
@@ -305,7 +345,7 @@ if [[ "${RUN_ULTRA}" == "1" ]]; then
             OUT_NAME="${STEM}-fitq-${preset}-gptaq.safetensors"
             OUT_PATH="${OUT_DIR}/${OUT_NAME}"
             STATS_PATH="${STATS_DIR}/${OUT_NAME%.safetensors}.json"
-            echo ">>> Quantizing ${OUT_NAME} (alpha=${ALPHA}, beam=${BEAM})..."
+            echo ">>> Quantizing ${OUT_NAME} (alpha=${ALPHA}, beam=${BEAM}, edges=${VID_EDGE_START}+${VID_EDGE_END})..."
             "${PYTHON_BIN}" "${FITQ_DIR}/scripts/quantize_minimax_h3_gptaq.py" \
                 --comfy-dir "${COMFY_DIR}" \
                 --source "${SRC_FILE}" \
@@ -317,6 +357,8 @@ if [[ "${RUN_ULTRA}" == "1" ]]; then
                 --gptaq-damp "${GPTAQ_DAMP}" \
                 --max-rel-shift "${MAX_REL_SHIFT}" \
                 --beam "${BEAM}" \
+                --edge-blocks-start "${VID_EDGE_START}" \
+                --edge-blocks-end "${VID_EDGE_END}" \
                 --load-samples "${TGT_SAMPLES}" \
                 --stats-json "${STATS_PATH}"
 
@@ -333,8 +375,3 @@ fi
 echo "=================================================================="
 echo " ALL REQUESTED MINIMAX-H3 pi-H3 & ULTRA QUANTIZATIONS COMPLETE!"
 echo "=================================================================="
-
-if [[ "${AUTO_STOP_POD}" == "1" && -n "${RUNPOD_POD_ID:-}" ]] && command -v runpodctl >/dev/null 2>&1; then
-    echo "Stopping RunPod pod ${RUNPOD_POD_ID}..."
-    runpodctl stop pod "${RUNPOD_POD_ID}" || true
-fi
