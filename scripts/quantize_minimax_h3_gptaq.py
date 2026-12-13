@@ -103,6 +103,30 @@ CALIB_PROMPTS = [
         "steaming ramen stall, vibrant signage, atmospheric volumetric mist."
     ),
 ]
+# High-motion audio-visual prompts for MiniMax-H3 Video (fl2va / ref2va) GPTAQ calibration so
+# temporal attention and motion-velocity channels carry realistic energy instead of static bias.
+VIDEO_CALIB_PROMPTS = [
+    (
+        "Dynamic tracking shot following a golden retriever sprinting fast along a sunlit beach, "
+        "splashing through crashing ocean waves with spraying water droplets, brisk camera pan, "
+        "crisp sound of surf, splashing water, and excited barking."
+    ),
+    (
+        "Medium shot of an energetic street dancer spinning, leaping, and snapping rapid footwork "
+        "in a sunlit urban plaza, billowing jacket and hair swirling in motion, rhythmic sneakers "
+        "on pavement, lively hip-hop beat and clapping crowd."
+    ),
+    (
+        "Close-up handheld shot of an expressive young woman walking through a bustling cafe while "
+        "speaking enthusiastically to the camera with lively hand gestures and natural head turns, "
+        "clear natural voice speaking quickly over soft espresso machine hiss and cafe chatter."
+    ),
+    (
+        "Fast-paced kitchen shot of a chef vigorously tossing vegetables and noodles in a flaming "
+        "carbon-steel wok over a roaring gas burner, rising sparks and steam, quick camera push-in, "
+        "loud sizzling, metal spatula clangs, and bustling kitchen ambience."
+    ),
+]
 NEG_PROMPT = "worst quality, low quality, blurry, distorted, bad anatomy, watermark, text"
 
 
@@ -450,6 +474,7 @@ def capture_blocks0_samples(
     height: int = 512,
     frames: int = 22,
     cfg: float = 1.0,
+    sampler: str | None = None,
 ) -> list[dict]:
     """Run ComfyUI forward passes to capture exact blocks.0 input trajectories."""
     sys.argv = ["main.py"]
@@ -463,19 +488,22 @@ def capture_blocks0_samples(
     models_te = os.path.join(COMFY_DIR, "models", "text_encoders")
     clip_file = clip_path or _find_minimax_clip(models_te)
 
+    prompt_bank = VIDEO_CALIB_PROMPTS if arch == "minimax_h3" else CALIB_PROMPTS
+    used_sampler = sampler or ("res_multistep" if arch == "minimax_h3" else "euler")
+
     logging.info("Loading MiniMax text encoder: %s", clip_file)
     clip = comfy.sd.load_clip(ckpt_paths=[clip_file], clip_type=comfy.sd.CLIPType.MINIMAX)
     conds = []
     with torch.inference_mode():
         neg = clip.encode_from_tokens_scheduled(clip.tokenize(NEG_PROMPT))
-        for p in CALIB_PROMPTS[:num_prompts]:
+        for p in prompt_bank[:num_prompts]:
             pos = clip.encode_from_tokens_scheduled(clip.tokenize(p))
             conds.append((pos, neg))
     del clip
     mm.unload_all_models()
     mm.soft_empty_cache()
 
-    logging.info("Loading %s model for blocks.0 sample capture: %s", arch, source)
+    logging.info("Loading %s model for blocks.0 sample capture (sampler=%s, frames=%d): %s", arch, used_sampler, frames, source)
     model = comfy.sd.load_diffusion_model(str(source))
     dm = model.get_model_object("diffusion_model")
 
@@ -508,7 +536,7 @@ def capture_blocks0_samples(
             noise = comfy.sample.prepare_noise(latent_img, 1000 + i, None)
             with torch.inference_mode():
                 comfy.sample.sample(
-                    model, noise, steps, cfg, "euler", "simple",
+                    model, noise, steps, cfg, used_sampler, "simple",
                     pos, neg, latent_img, denoise=1.0, disable_pbar=True, seed=1000 + i,
                 )
     finally:
@@ -649,7 +677,9 @@ def quantize_minimax_h3_gptaq(
     beam: int = 32,
     group_size: int = 256,
     protect_edges: bool = True,
-    alpha: float = 0.50,
+    edge_blocks_start: int | None = None,
+    edge_blocks_end: int | None = None,
+    alpha: float = 1.0,
     damp: float = 0.01,
     gptaq_damp: float = 0.05,
     max_rel_shift: float | None = 0.35,
@@ -843,12 +873,18 @@ def quantize_minimax_h3_gptaq(
                 target_keys.append(gate_k)
 
             # Decide which linear weights in this block are quantized
+            n_edge_start = 0 if not protect_edges else (edge_blocks_start if edge_blocks_start is not None else (3 if arch == "minimax_h3" else 1))
+            n_edge_end = 0 if not protect_edges else (edge_blocks_end if edge_blocks_end is not None else (2 if arch == "minimax_h3" else 1))
+            is_protected_edge = (b < n_edge_start) or (b >= num_blocks - n_edge_end)
             sel_map: dict[str, str | None] = {}
             for tk in target_keys:
+                if is_protected_edge:
+                    sel_map[tk] = None
+                    continue
                 sh = tuple(b_tensors[tk].shape)
                 sel = _select_h3_code(
                     tk, sh, architecture=arch, preset=preset, code=code,
-                    num_blocks=num_blocks, protect_edges=protect_edges,
+                    num_blocks=num_blocks, protect_edges=False,
                 )
                 if fmt == "int8_convrot" and sel is not None and sh[1] % group_size != 0:
                     sel = None
@@ -1128,7 +1164,11 @@ def main() -> None:
     ap.add_argument("--rot-out", type=int, default=1)
     ap.add_argument("--group-size", type=int, default=256, help="ConvRot group size for int8_convrot")
     ap.add_argument("--no-protect-edges", action="store_true", help="Also quantize first & last transformer blocks")
-    ap.add_argument("--alpha", type=float, default=0.50, help="Asymmetric GPTAQ shift strength in [0, 1]")
+    ap.add_argument("--edge-blocks-start", type=int, default=None,
+                    help="Number of initial transformer blocks kept BF16 (default: 3 for video, 1 for image)")
+    ap.add_argument("--edge-blocks-end", type=int, default=None,
+                    help="Number of final transformer blocks kept BF16 (default: 2 for video, 1 for image)")
+    ap.add_argument("--alpha", type=float, default=1.0, help="Asymmetric GPTAQ shift strength in [0, 1]")
     ap.add_argument("--damp", type=float, default=0.01, help="LDLQ Hessian relative damping")
     ap.add_argument("--gptaq-damp", type=float, default=0.05, help="Asymmetric shift relative damping")
     ap.add_argument("--max-rel-shift", type=float, default=0.35, help="Per-row L2 cap on ||delta_W||/||W|| (<=0 disables)")
@@ -1137,11 +1177,12 @@ def main() -> None:
     ap.add_argument("--comfy-dir", type=Path, default=None,
                     help="Path to ComfyUI root directory (auto-detected if inside custom_nodes/ or sibling)")
     ap.add_argument("--clip", type=Path, default=None, help="MiniMax Qwen3VL-32B text encoder path for sample capture")
-    ap.add_argument("--steps", type=int, default=4, help="Sampling steps per prompt during capture")
-    ap.add_argument("--prompts", type=int, default=2, help="Number of calibration prompts (1..4)")
+    ap.add_argument("--steps", type=int, default=None, help="Sampling steps per prompt during capture (default: 8 video, 4 image)")
+    ap.add_argument("--prompts", type=int, default=4, help="Number of calibration prompts (1..4)")
     ap.add_argument("--width", type=int, default=512, help="Calibration width")
-    ap.add_argument("--height", type=int, default=512, help="Calibration height")
-    ap.add_argument("--frames", type=int, default=22, help="Calibration video frames for MiniMax-H3 Video (17k+5 grid)")
+    ap.add_argument("--height", type=int, default=320, help="Calibration height")
+    ap.add_argument("--frames", type=int, default=124, help="Calibration video frames for MiniMax-H3 Video (17k+5 grid; 124 = 5.1s)")
+    ap.add_argument("--sampler", default=None, help="Sampler for capture (default: res_multistep for video, euler for image)")
     ap.add_argument("--cfg", type=float, default=1.0, help="Calibration CFG scale")
     ap.add_argument("--save-samples", type=Path, default=None, help="Save captured blocks.0 samples (v1 envelope)")
     ap.add_argument("--load-samples", type=Path, default=None, help="Load cached blocks.0 samples (skips capture)")
@@ -1204,16 +1245,18 @@ def main() -> None:
         )
         logging.info("Loaded %d cached samples from %s", len(samples), args.load_samples)
     else:
+        eff_steps = args.steps if args.steps is not None else (8 if info["arch"] == "minimax_h3" else 4)
         samples = capture_blocks0_samples(
             args.source,
             info["arch"],
             clip_path=str(args.clip) if args.clip is not None else None,
-            steps=args.steps,
+            steps=eff_steps,
             num_prompts=args.prompts,
             width=args.width,
             height=args.height,
             frames=args.frames,
             cfg=args.cfg,
+            sampler=args.sampler,
         )
         if args.save_samples is not None:
             args.save_samples.parent.mkdir(parents=True, exist_ok=True)
@@ -1249,6 +1292,8 @@ def main() -> None:
         beam=args.beam,
         group_size=args.group_size,
         protect_edges=not args.no_protect_edges,
+        edge_blocks_start=args.edge_blocks_start,
+        edge_blocks_end=args.edge_blocks_end,
         alpha=args.alpha,
         damp=args.damp,
         gptaq_damp=args.gptaq_damp,

@@ -18,15 +18,21 @@
 #   RUN_FITQ=1                              # 1 = build FITQ GPTAQ presets, 0 = skip
 #   PRESETS="quality balanced compact ultra"# Space-separated FITQ presets to build & upload
 #   BEAM=64                                 # Trellis beam width (64 = best on cloud GPU, 32 = faster)
-#   ALPHA=0.50                              # GPTAQ asymmetric shift strength
+#   ALPHA=1.0                               # GPTAQ asymmetric shift strength (1.0 = full asymmetric LDLQ)
 #   DAMP=0.01                               # LDLQ Hessian relative damping
 #   GPTAQ_DAMP=0.05                         # GPTAQ shift relative damping
 #   MAX_REL_SHIFT=0.35                      # Per-row L2 cap on ||delta_W||/||W||
-#   PROMPTS=4                               # Calibration prompts (1..4)
-#   STEPS=4                                 # Calibration denoising steps per prompt
+#   PROMPTS=4                               # Calibration prompts (1..4; high-motion AV prompts for video)
+#   STEPS=4                                 # Image calibration denoising steps per prompt
+#   VID_STEPS=8                             # Video calibration denoising steps per prompt (res_multistep)
 #   IMG_RES=1536                            # H3-Image calibration resolution (~37k tokens for K=14336 ffn)
-#   VID_RES=512                             # H3-Video calibration width & height
-#   VID_FRAMES=22                           # H3-Video calibration frames (17k+5 grid)
+#   VID_W=512                               # H3-Video calibration width
+#   VID_H=320                               # H3-Video calibration height
+#   VID_FRAMES=124                          # H3-Video calibration frames (17k+5 grid; 124 = 5.1s trained range)
+#   VID_EDGE_START=3                        # Initial BF16 edge blocks for video (preserves motion velocity)
+#   VID_EDGE_END=2                          # Final BF16 edge blocks for video
+#   FORCE_REQUANT=0                         # 1 = re-quantize & overwrite even if file already exists on HF
+#   AUTO_STOP_POD=0                         # 1 = auto-stop RunPod / Vast.ai instance on script exit
 #   CLIP_FILE="text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
 #   WORK_DIR="/workspace/minimax_h3_gptaq"
 #   UPLOAD_HF=1                             # 1 = auto-upload each checkpoint to HF (default ON)
@@ -53,15 +59,21 @@ RUN_INT8="${RUN_INT8:-1}"
 RUN_FITQ="${RUN_FITQ:-1}"
 PRESETS="${PRESETS:-quality balanced compact ultra}"
 BEAM="${BEAM:-64}"
-ALPHA="${ALPHA:-0.50}"
+ALPHA="${ALPHA:-1.0}"
 DAMP="${DAMP:-0.01}"
 GPTAQ_DAMP="${GPTAQ_DAMP:-0.05}"
 MAX_REL_SHIFT="${MAX_REL_SHIFT:-0.35}"
 PROMPTS="${PROMPTS:-4}"
 STEPS="${STEPS:-4}"
+VID_STEPS="${VID_STEPS:-8}"
 IMG_RES="${IMG_RES:-1536}"
-VID_RES="${VID_RES:-512}"
-VID_FRAMES="${VID_FRAMES:-22}"
+VID_W="${VID_W:-${VID_RES:-512}}"
+VID_H="${VID_H:-${VID_RES:-320}}"
+VID_FRAMES="${VID_FRAMES:-124}"
+VID_EDGE_START="${VID_EDGE_START:-3}"
+VID_EDGE_END="${VID_EDGE_END:-2}"
+FORCE_REQUANT="${FORCE_REQUANT:-0}"
+AUTO_STOP_POD="${AUTO_STOP_POD:-0}"
 CLIP_REPO="${CLIP_REPO:-Comfy-Org/MiniMax-H3}"
 CLIP_FILE="${CLIP_FILE:-text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors}"
 WORK_DIR="${WORK_DIR:-/workspace/minimax_h3_gptaq}"
@@ -82,6 +94,33 @@ HF_REPO_IMAGE="${HF_REPO_IMAGE:-}"
 CLEANUP_SRC="${CLEANUP_SRC:-0}"
 CLEANUP_OUT="${CLEANUP_OUT:-0}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
+
+_autostop_cloud_instance() {
+    local rc=$?
+    if [[ "${AUTO_STOP_POD}" != "1" ]]; then
+        return "${rc}"
+    fi
+    echo ""
+    echo ">>> AUTO_STOP_POD=1 (exit=${rc}): stopping cloud instance to avoid idle billing..."
+    if [[ -n "${RUNPOD_POD_ID:-}" ]] && command -v runpodctl >/dev/null 2>&1; then
+        runpodctl stop pod "${RUNPOD_POD_ID}" || echo "WARNING: runpodctl stop pod failed." >&2
+    elif [[ -n "${CONTAINER_ID:-}" ]]; then
+        if command -v vastai >/dev/null 2>&1; then
+            if [[ -n "${CONTAINER_API_KEY:-}" ]]; then
+                vastai --api-key "${CONTAINER_API_KEY}" stop instance "${CONTAINER_ID}" || echo "WARNING: vastai stop instance failed." >&2
+            else
+                vastai stop instance "${CONTAINER_ID}" || echo "WARNING: vastai stop instance failed." >&2
+            fi
+        elif [[ -n "${CONTAINER_API_KEY:-}" ]]; then
+            curl -fsSL -X PUT -H "Authorization: Bearer ${CONTAINER_API_KEY}" \
+                -H "Content-Type: application/json" \
+                "https://console.vast.ai/api/v1/instances/${CONTAINER_ID}/" \
+                -d '{"state":"stopped"}' || echo "WARNING: Vast.ai REST stop failed." >&2
+        fi
+    fi
+    return "${rc}"
+}
+trap _autostop_cloud_instance EXIT
 
 COMFY_DIR="${WORK_DIR}/ComfyUI"
 FITQ_DIR="${COMFY_DIR}/custom_nodes/ComfyUI-FITQ"
@@ -313,7 +352,7 @@ run_sample_eval() {
 remote_file_exists() {
     local repo_id="$1"
     local fname="$2"
-    if [[ "${UPLOAD_HF}" != "1" ]]; then
+    if [[ "${UPLOAD_HF}" != "1" || "${FORCE_REQUANT}" == "1" ]]; then
         return 1
     fi
     "${PYTHON_BIN}" - "${repo_id}" "${fname}" <<'PY'
@@ -437,6 +476,10 @@ for M in ${MODELS}; do
             OUT_STEM="minimax_h3_image_pruned"
             CAP_W="${IMG_RES}"
             CAP_H="${IMG_RES}"
+            CAP_STEPS="${STEPS}"
+            CAP_FRAMES="1"
+            CAP_SAMPLER="euler"
+            EDGE_ARGS=(--edge-blocks-start 1 --edge-blocks-end 1)
             HF_KIND="image"
             TARGET_HF_REPO="${HF_REPO_IMAGE:-${HF_USER}/MiniMax-H3-Image-FITQ}"
             ;;
@@ -444,8 +487,12 @@ for M in ${MODELS}; do
             SRC_REPO="Comfy-Org/MiniMax-H3"
             SRC_FILE="diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors"
             OUT_STEM="minimax_h3_fl2va_pruned"
-            CAP_W="${VID_RES}"
-            CAP_H="${VID_RES}"
+            CAP_W="${VID_W}"
+            CAP_H="${VID_H}"
+            CAP_STEPS="${VID_STEPS}"
+            CAP_FRAMES="${VID_FRAMES}"
+            CAP_SAMPLER="res_multistep"
+            EDGE_ARGS=(--edge-blocks-start "${VID_EDGE_START}" --edge-blocks-end "${VID_EDGE_END}")
             HF_KIND="video"
             TARGET_HF_REPO="${HF_REPO_VIDEO:-${HF_USER}/MiniMax-H3-FITQ}"
             ;;
@@ -453,8 +500,12 @@ for M in ${MODELS}; do
             SRC_REPO="Comfy-Org/MiniMax-H3"
             SRC_FILE="diffusion_models/minimax_h3_ref2va_pruned_bf16.safetensors"
             OUT_STEM="minimax_h3_ref2va_pruned"
-            CAP_W="${VID_RES}"
-            CAP_H="${VID_RES}"
+            CAP_W="${VID_W}"
+            CAP_H="${VID_H}"
+            CAP_STEPS="${VID_STEPS}"
+            CAP_FRAMES="${VID_FRAMES}"
+            CAP_SAMPLER="res_multistep"
+            EDGE_ARGS=(--edge-blocks-start "${VID_EDGE_START}" --edge-blocks-end "${VID_EDGE_END}")
             HF_KIND="video"
             TARGET_HF_REPO="${HF_REPO_VIDEO:-${HF_USER}/MiniMax-H3-FITQ}"
             ;;
@@ -468,7 +519,7 @@ for M in ${MODELS}; do
     update_hf_readme "${TARGET_HF_REPO}" "${HF_KIND}"
 
     SRC_LOCAL="${DM_DIR}/$(basename "${SRC_FILE}")"
-    SAMPLE_FILE="${SAMPLES_DIR}/${OUT_STEM}_p${PROMPTS}_s${STEPS}_samples.pt"
+    SAMPLE_FILE="${SAMPLES_DIR}/${OUT_STEM}_p${PROMPTS}_s${CAP_STEPS}_${CAP_W}x${CAP_H}_f${CAP_FRAMES}_v2_samples.pt"
     EVAL_EXT="webp"
     if [[ "${HF_KIND}" == "video" ]]; then
         EVAL_EXT="mp4"
@@ -494,16 +545,17 @@ for M in ${MODELS}; do
     fi
 
     if [[ ! -f "${SAMPLE_FILE}" ]]; then
-        echo ">>> [${M}] Capturing blocks.0 calibration samples (${PROMPTS} prompts x ${STEPS} steps)..."
+        echo ">>> [${M}] Capturing blocks.0 calibration samples (${PROMPTS} prompts x ${CAP_STEPS} steps, ${CAP_W}x${CAP_H}x${CAP_FRAMES}, ${CAP_SAMPLER})..."
         "${PYTHON_BIN}" "${FITQ_DIR}/scripts/quantize_minimax_h3_gptaq.py" \
             --comfy-dir "${COMFY_DIR}" \
             --source "${SRC_LOCAL}" \
             --clip "${CLIP_LOCAL}" \
             --prompts "${PROMPTS}" \
-            --steps "${STEPS}" \
+            --steps "${CAP_STEPS}" \
             --width "${CAP_W}" \
             --height "${CAP_H}" \
-            --frames "${VID_FRAMES}" \
+            --frames "${CAP_FRAMES}" \
+            --sampler "${CAP_SAMPLER}" \
             --save-samples "${SAMPLE_FILE}" \
             --capture-only
     else
@@ -529,7 +581,8 @@ for M in ${MODELS}; do
                     --alpha "${ALPHA}" \
                     --damp "${DAMP}" \
                     --gptaq-damp "${GPTAQ_DAMP}" \
-                    --max-rel-shift "${MAX_REL_SHIFT}"
+                    --max-rel-shift "${MAX_REL_SHIFT}" \
+                    "${EDGE_ARGS[@]}"
             else
                 echo ">>> [${M}] Found local file, uploading: ${OUT_INT8}"
             fi
@@ -563,7 +616,8 @@ for M in ${MODELS}; do
                     --alpha "${ALPHA}" \
                     --damp "${DAMP}" \
                     --gptaq-damp "${GPTAQ_DAMP}" \
-                    --max-rel-shift "${MAX_REL_SHIFT}"
+                    --max-rel-shift "${MAX_REL_SHIFT}" \
+                    "${EDGE_ARGS[@]}"
             else
                 echo ">>> [${M}/${PRESET}] Found local file, uploading: ${OUT_FITQ}"
             fi
