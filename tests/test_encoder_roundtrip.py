@@ -201,8 +201,14 @@ class LDLQReference(unittest.TestCase):
 @unittest.skipUnless(sm86_available(), "Requires a CUDA SM86 device")
 class EncoderRoundtrip(unittest.TestCase):
     def test_all_codes_roundtrip_and_gaussian_sqnr(self):
-        minimum = {"t2": 9.5, "t2p5": 12.0, "t3": 14.5, "t3p5": 17.5,
-                   "t4": 20.5, "t5": 26.0, "t6": 31.0}
+        minimum = {
+            "t2": 9.5, "t2p5": 12.0, "t3": 14.5, "t3p5": 17.5,
+            "t4": 20.5, "t5": 26.0, "t6": 31.0,
+            "fq0p5": 2.0, "fq0p75": 3.3, "fq1": 4.5, "fq1p25": 6.0,
+            "fq1p5": 7.4, "fq1p75": 8.8, "fq2": 10.2, "fq2p5": 12.8,
+            "fq3": 15.5, "fq3p5": 18.2, "fq4": 21.0, "fq4p5": 23.8,
+            "fq5": 26.5, "fq5p5": 29.0, "fq6": 32.0,
+        }
         gen = torch.Generator().manual_seed(927)
         targets = torch.randn(96, 256, generator=gen).cuda()
         for code, spec in CODE_SPECS.items():

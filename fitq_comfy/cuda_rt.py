@@ -23,7 +23,7 @@ import threading
 
 import torch
 
-from .spec import _spec
+from .spec import _spec, ring_word_counts
 
 _SOURCE = Path(__file__).resolve().parent / "csrc"
 _CHECKOUT = _SOURCE.parent.parent
@@ -676,7 +676,12 @@ _CUDA_ERROR_OUT_OF_MEMORY = 2
 _CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8
 _CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT = 9
 _DEFAULT_DYNAMIC_SHARED_LIMIT = 48 * 1024 - 256
-_WIDE_WORDS = {"t2": 16, "t2p5": 20, "t3": 24, "t3p5": 28, "t4": 32, "t5": 40, "t6": 48}
+_WIDE_WORDS = {
+    "t2": 16, "t2p5": 20, "t3": 24, "t3p5": 28, "t4": 32, "t5": 40, "t6": 48,
+    "fq0p5": 4, "fq0p75": 6, "fq1": 8, "fq1p25": 10, "fq1p5": 12, "fq1p75": 14,
+    "fq2": 16, "fq2p5": 20, "fq3": 24, "fq3p5": 28, "fq4": 32, "fq4p5": 36,
+    "fq5": 40, "fq5p5": 44, "fq6": 48,
+}
 
 
 class CtypesCudaOomError(RuntimeError):
@@ -1001,6 +1006,46 @@ class _CtypesRuntime:
         threads = 1024 if batch >= 8192 else (512 if batch >= 4096 else 256)
         self._launch_args("fitq_fwht_quant_i8", device, (rows, 1, 1), (threads, 1, 1), shared, c_args)
 
+    def fwht_quant_i8_block(self, device: int, x: int, signs: int, out: int,
+                            scales: int, sums: int, scratch: int, rows: int,
+                            cols: int, rot: int, block_size: int, norm: float,
+                            dtype: int, act: int) -> None:
+        c_args = (
+            ct.c_size_t(x), ct.c_size_t(signs), ct.c_size_t(out),
+            ct.c_size_t(scales), ct.c_size_t(sums), ct.c_size_t(scratch),
+            ct.c_int32(cols), ct.c_int32(rot), ct.c_int32(block_size),
+            ct.c_float(norm), ct.c_int32(dtype), ct.c_int32(act),
+        )
+        batch = min(cols, max(rot, 1024)) if scratch else cols
+        shared = (batch + (batch >> 5)) * 4
+        threads = 1024 if batch >= 8192 else (512 if batch >= 4096 else 256)
+        self._launch_args("fitq2_fwht_quant_i8_block", device, (rows, 1, 1), (threads, 1, 1), shared, c_args)
+
+    def block_a8_accum(self, device: int, dot_s8: int, x_scale_blk: int, sum_a_blk: int,
+                       f_acc: int, m: int, chunk: int, clear: int) -> None:
+        c_args = (
+            ct.c_size_t(dot_s8), ct.c_size_t(x_scale_blk), ct.c_size_t(sum_a_blk),
+            ct.c_size_t(f_acc), ct.c_int32(chunk), ct.c_int32(clear),
+        )
+        col_blocks = (chunk + 255) // 256
+        self._launch_args("fitq2_block_a8_accum", device, (m, col_blocks, 1), (256, 1, 1), 0, c_args)
+
+    def block_a8_epilogue(self, device: int, f_acc: int, weighted_sum_a: int, eff_scale: int,
+                          bias: int, residual: int, out: int, m: int, n: int, chunk: int,
+                          offset: int, residual_stride: int, dtype: int, bias_dtype: int,
+                          residual_dtype: int, centre: float, res_scale: float,
+                          res_scales: int, res_scale_stride: int) -> None:
+        c_args = (
+            ct.c_size_t(f_acc), ct.c_size_t(weighted_sum_a), ct.c_size_t(eff_scale),
+            ct.c_size_t(bias), ct.c_size_t(residual), ct.c_size_t(out),
+            ct.c_int32(n), ct.c_int32(chunk), ct.c_int32(offset), ct.c_int64(residual_stride),
+            ct.c_int32(dtype), ct.c_int32(bias_dtype), ct.c_int32(residual_dtype),
+            ct.c_float(centre), ct.c_float(res_scale), ct.c_size_t(res_scales),
+            ct.c_int32(res_scale_stride),
+        )
+        col_blocks = (chunk + 255) // 256
+        self._launch_args("fitq2_block_a8_epilogue", device, (m, col_blocks, 1), (256, 1, 1), 0, c_args)
+
     def gemm_sm86(self, name: str, device: int, x: int, words: int,
                   xscale: int, sum_: int, effscale: int, bias: int,
                   residual: int, out: int, m: int, n: int, k: int, dtype: int,
@@ -1207,13 +1252,23 @@ def _check_verified_device_runtime(
 
 
 def is_inference_runtime_available(device: torch.device) -> bool:
-    """Return True when FITQ inference kernels compile and load on `device` (SM80+)."""
+    """Return True when FITQ 1.0 inference kernels compile and load on `device` (SM80+)."""
     return _check_verified_device_runtime(device, "fitq_kernels.cu", "fitq_dequant_tiles_s8")
 
 
+def is_v2_inference_runtime_available(device: torch.device) -> bool:
+    """Return True when FITQ 2.0 inference kernels compile and load on `device` (SM80+)."""
+    return _check_verified_device_runtime(device, "fitq_kernels_v2.cu", "fitq_dequant_tiles_s8")
+
+
 def is_encoder_runtime_available(device: torch.device) -> bool:
-    """Return True when FITQ encoder kernels compile and load on `device` (SM80+)."""
+    """Return True when FITQ 1.0 encoder kernels compile and load on `device` (SM80+)."""
     return _check_verified_device_runtime(device, "fitq_encoder.cu", "fitq_encode_t4_32")
+
+
+def is_v2_encoder_runtime_available(device: torch.device) -> bool:
+    """Return True when FITQ 2.0 encoder kernels compile and load on `device` (SM80+)."""
+    return _check_verified_device_runtime(device, "fitq_encoder_v2.cu", "fitq_encode_fq4_32")
 
 
 def is_runtime_available(device: torch.device | None = None) -> bool:
@@ -1643,6 +1698,14 @@ def _device_runtime(device):
     return _load_verified_runtime(device, source_name="fitq_kernels.cu", probe_symbol="fitq_dequant_tiles_s8")
 
 
+def _device_runtime_v2(device):
+    return _load_verified_runtime(device, source_name="fitq_kernels_v2.cu", probe_symbol="fitq_dequant_tiles_s8")
+
+
+def _device_runtime_for_spec(device, spec):
+    return _device_runtime_v2(device) if spec.version >= 2 else _device_runtime(device)
+
+
 def _check(tensor, name, device, dtypes, shape=None):
     if (tensor.device != device or not tensor.is_cuda or not tensor.is_contiguous()
             or tensor.dtype not in dtypes or (shape is not None and tensor.shape != shape)):
@@ -1680,8 +1743,10 @@ def dequant_u8(code, words, N, K):
         raise ValueError("N and K must be positive multiples of 16")
     _check(words, "words", words.device, _STREAM_DTYPES, (N // 16, K // 16 * spec.W))
     out = torch.empty((N, K), device=words.device, dtype=torch.uint8)
-    _device_runtime(words.device).dequant_u8(words.device.index, _ptr(words), _ptr(out),
-                          N // 16 * (K // 16), K, spec.code_id, 256)
+    _device_runtime_for_spec(words.device, spec).dequant_u8(
+        words.device.index, _ptr(words), _ptr(out),
+        N // 16 * (K // 16), K, spec.code_id, 256,
+    )
     return out
 
 
@@ -1694,7 +1759,7 @@ def dequant_s8(code, words, N, K, n_start=0, n_chunk=None):
         raise ValueError("Expected positive tile-aligned dimensions and an in-bounds N slice")
     _check(words, "words", words.device, _STREAM_DTYPES, (N // 16, K // 16 * spec.W))
     out = torch.empty((n_chunk, K), device=words.device, dtype=torch.int8)
-    _device_runtime(words.device).dequant_s8(
+    _device_runtime_for_spec(words.device, spec).dequant_s8(
         words.device.index, _ptr(words), _ptr(out), K, spec.code_id,
         n_start, n_chunk, words.shape[1],
     )
@@ -1702,7 +1767,7 @@ def dequant_s8(code, words, N, K, n_start=0, n_chunk=None):
 
 
 def dequant_s8_centered(code, words, N, K, n_start=0, n_chunk=None):
-    """Decode a tile-aligned N slice to centered signed int8 weights (zero-centre for t3p5/t4)."""
+    """Decode a tile-aligned N slice to centered signed int8 weights."""
     spec = _spec(code)
     n_chunk = N - n_start if n_chunk is None else n_chunk
     if (N < 1 or K < 1 or n_start < 0 or n_chunk < 1 or n_start + n_chunk > N
@@ -1710,7 +1775,7 @@ def dequant_s8_centered(code, words, N, K, n_start=0, n_chunk=None):
         raise ValueError("Expected positive tile-aligned dimensions and an in-bounds N slice")
     _check(words, "words", words.device, _STREAM_DTYPES, (N // 16, K // 16 * spec.W))
     out = torch.empty((n_chunk, K), device=words.device, dtype=torch.int8)
-    _device_runtime(words.device).dequant_s8_centered(
+    _device_runtime_for_spec(words.device, spec).dequant_s8_centered(
         words.device.index, _ptr(words), _ptr(out), K, spec.code_id,
         n_start, n_chunk, words.shape[1],
     )
@@ -1794,12 +1859,98 @@ def int32_epilogue(acc, x_scale, sum_a, eff_scale, shifted_centre, out, *,
 def decode_ring_u8(code, words, nvals):
     """Decode one tile or short ring on CUDA. Input pad bits must be zero."""
     spec = _spec(code)
-    if nvals < 1 or nvals % 32:
-        raise ValueError("nvals must be a positive multiple of 32")
-    _check(words, "words", words.device, _STREAM_DTYPES, ((nvals * spec.kS + 127) // 128,))
+    wc, wf = ring_word_counts(spec, nvals)
+    _check(words, "words", words.device, _STREAM_DTYPES, (wc + wf,))
     out = torch.empty(nvals, device=words.device, dtype=torch.uint8)
-    _device_runtime(words.device).dequant_u8(words.device.index, _ptr(words), _ptr(out), 1, 16, spec.code_id, nvals)
+    _device_runtime_for_spec(words.device, spec).dequant_u8(
+        words.device.index, _ptr(words), _ptr(out), 1, 16, spec.code_id, nvals,
+    )
     return out
+
+
+def fwht_quant_i8_block(x, block_size=128, sign_bits=None, rot_in=1, act_code=0):
+    """FITQ 2.0 normative Block-b_a8 dynamic INT8 activation quantization (ties-to-even, 1e-8 floor).
+
+    Returns (a_i8 [M, K], scales_f32 [M, K // block_size], sums_i32 [M, K // block_size]).
+    """
+    _check(x, "x", x.device, _DTYPE)
+    if x.ndim != 2 or x.shape[0] < 1 or act_code not in (0, 1, 2, 3):
+        raise ValueError("Expected a nonempty input matrix and act_code 0..3")
+    m, width = x.shape
+    halves = 2 if act_code in (1, 3) else 1
+    if width % halves:
+        raise ValueError("Gated activations require two equal input halves")
+    k = width // halves
+    if block_size < 16 or block_size % 16 != 0 or k % block_size != 0:
+        raise ValueError(f"block_size={block_size} must be a positive multiple of 16 dividing K={k}")
+    norm = _rotation(rot_in, k, 4096)
+    signs = _signs(sign_bits, x, k, rot_in)
+    num_blocks = k // block_size
+    out = torch.empty((m, k), device=x.device, dtype=torch.int8)
+    scales = torch.empty((m, num_blocks), device=x.device, dtype=torch.float32)
+    sums = torch.empty((m, num_blocks), device=x.device, dtype=torch.int32)
+    rt = _device_runtime_v2(x.device)
+    x_dtype = _dtype(x)
+    if k <= 16384:
+        rt.fwht_quant_i8_block(
+            x.device.index, _ptr(x), signs, _ptr(out), _ptr(scales), _ptr(sums),
+            0, m, k, rot_in, block_size, norm, x_dtype, act_code,
+        )
+    else:
+        max_rows = max(1, (64 * 1024 * 1024) // (4 * k))
+        chunk_rows = min(m, max_rows)
+        scratch = torch.empty((chunk_rows, k), device=x.device, dtype=torch.float32)
+        for start in range(0, m, chunk_rows):
+            stop = min(start + chunk_rows, m)
+            rows = stop - start
+            rt.fwht_quant_i8_block(
+                x.device.index, _ptr(x[start:stop]), signs, _ptr(out[start:stop]),
+                _ptr(scales[start:stop]), _ptr(sums[start:stop]), _ptr(scratch),
+                rows, k, rot_in, block_size, norm, x_dtype, act_code,
+            )
+    return out, scales, sums
+
+
+def block_a8_accum(dot_s8, x_scale_blk, sum_a_blk, f_acc, *, clear=False):
+    """Accumulate one block's int32 dot product (dot_s8 + 128*sum_a_blk) * x_scale_blk into FP32 f_acc."""
+    m, chunk = dot_s8.shape
+    device = dot_s8.device
+    _check(dot_s8, "dot_s8", device, (torch.int32,))
+    _check(x_scale_blk, "x_scale_blk", device, (torch.float32,), (m,))
+    _check(sum_a_blk, "sum_a_blk", device, (torch.int32,), (m,))
+    _check(f_acc, "f_acc", device, (torch.float32,), (m, chunk))
+    _device_runtime_v2(device).block_a8_accum(
+        device.index, _ptr(dot_s8), _ptr(x_scale_blk), _ptr(sum_a_blk),
+        _ptr(f_acc), m, chunk, 1 if clear else 0,
+    )
+
+
+def block_a8_epilogue(f_acc, weighted_sum_a, eff_scale, centre, out, *,
+                      col_offset=0, bias=None, residual=None, res_scale=1.0):
+    """Finalize block-A8 FP32 accumulator with factored-centre, bias, and residual epilogue."""
+    m, chunk = f_acc.shape
+    device = f_acc.device
+    _check(f_acc, "f_acc", device, (torch.float32,))
+    _check(weighted_sum_a, "weighted_sum_a", device, (torch.float32,), (m,))
+    _check(eff_scale, "eff_scale", device, (torch.float32,), (chunk,))
+    _check(out, "out", device, _DTYPE)
+    if m < 1 or chunk < 1 or out.ndim != 2 or out.shape[0] != m or not 0 <= col_offset <= out.shape[1] - chunk:
+        raise ValueError("Block-A8 accumulator does not fit the output slice")
+    if bias is not None:
+        _check(bias, "bias", device, _DTYPE, (chunk,))
+    if residual is not None:
+        if residual.shape == out.shape:
+            residual = residual[:, col_offset:col_offset + chunk]
+        if (residual.shape != f_acc.shape or residual.device != device or residual.dtype not in _DTYPE
+                or residual.stride(1) != 1):
+            raise ValueError("Residual must be a CUDA matrix with unit column stride")
+    scales, res_scale, scale_stride = _residual_scale(res_scale, device, chunk)
+    _device_runtime_v2(device).block_a8_epilogue(
+        device.index, _ptr(f_acc), _ptr(weighted_sum_a), _ptr(eff_scale),
+        _ptr(bias), _ptr(residual), _ptr(out), m, out.shape[1], chunk, col_offset,
+        0 if residual is None else residual.stride(0), _dtype(out), _dtype(bias),
+        _dtype(residual), float(centre), res_scale, _ptr(scales), scale_stride,
+    )
 
 
 def fwht_quant_i8(x, sign_bits=None, rot_in=1, act_code=0):
@@ -1903,10 +2054,12 @@ def gemm_sm86(code, a, words, x_scale, sum_a, eff_scale, *, bias=None, residual=
     scales, kernel_res_scale, scale_stride = _residual_scale(
         1.0 if intermediate else res_scale, a.device, n
     )
-    _device_runtime(a.device).gemm_sm86(f"fitq_gemm_sm86_{spec.name}", a.device.index, _ptr(a), _ptr(words),
-                        _ptr(x_scale), _ptr(sum_a), _ptr(eff_scale), _ptr(kernel_bias),
-                        _ptr(kernel_residual), _ptr(out), m, n, k, _dtype(out),
-                        _dtype(kernel_bias), _dtype(kernel_residual), kernel_res_scale, _ptr(scales), scale_stride)
+    _device_runtime_for_spec(a.device, spec).gemm_sm86(
+        f"fitq_gemm_sm86_{spec.name}", a.device.index, _ptr(a), _ptr(words),
+        _ptr(x_scale), _ptr(sum_a), _ptr(eff_scale), _ptr(kernel_bias),
+        _ptr(kernel_residual), _ptr(out), m, n, k, _dtype(out),
+        _dtype(kernel_bias), _dtype(kernel_residual), kernel_res_scale, _ptr(scales), scale_stride,
+    )
     if intermediate:
         return inv_hadamard(out, sign_out, rot_out, out_dtype=out_dtype, bias=bias,
                             residual=residual, res_scale=res_scale)

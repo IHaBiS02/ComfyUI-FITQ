@@ -70,10 +70,12 @@ def main() -> None:
     ap.add_argument("destination", type=Path, help="Output quantized .safetensors path (or dir with --sharded)")
     ap.add_argument(
         "--format",
-        choices=("fitq", "int8_convrot", "asym_w4a8_int8", "w6a8_int8", "w5a8_int8", "w3a8_int8", "w4a8", "w6a8", "w5a8", "w3a8"),
+        choices=("fitq", "fitq2", "int8_convrot", "asym_w4a8_int8", "w6a8_int8", "w5a8_int8", "w3a8_int8", "w4a8", "w6a8", "w5a8", "w3a8"),
         default="fitq",
-        help="Target format (default: fitq)",
+        help="Target format (default: fitq; use fitq2 or --fitq-version 2 for FITQ 2.0)",
     )
+    ap.add_argument("--fitq-version", type=int, choices=(1, 2), default=None,
+                    help="FITQ format version (1 or 2; automatically 2 when --format fitq2)")
     sel = ap.add_mutually_exclusive_group()
     sel.add_argument("--preset", choices=PRESETS, default="balanced", help="FITQ quality preset (default: balanced)")
     sel.add_argument("--code", choices=sorted(CODE_SPECS), help="Override all FITQ layers with a single code")
@@ -81,7 +83,13 @@ def main() -> None:
                      help="Allocate per-layer FITQ codes via 2-point sensitivity to hit --target-bpw")
     ap.add_argument("--target-bpw", type=float, default=4.0,
                     help="Target average FITQ bpw when --auto-budget is set (default: 4.0)")
+    ap.add_argument("--allowed-codes", type=str, default=None,
+                    help="Optional comma-separated allowed FITQ codes for --auto-budget")
+    ap.add_argument("--save-code-map", type=Path, default=None,
+                    help="Optional path to save --auto-budget code map JSON")
     ap.add_argument("--beam", type=int, default=32, help="FITQ Viterbi beam width 1..2048 (default: 32; 256..1024 for higher quality)")
+    ap.add_argument("--starts", type=int, choices=(1, 2, 4), default=1, help="FITQ 2.0 multi-start shifts (1, 2, or 4)")
+    ap.add_argument("--a8-block-size", type=int, default=None, help="Optional Block-b_a8 activation block size (e.g. 128)")
     ap.add_argument("--h-outs", type=Path, default=None,
                     help="Optional output Hessian dir/dict for two-sided wavefront LDLQ")
     ap.add_argument("--rot-in-max", type=int, default=1024, help="Max FITQ input Hadamard block size (default: 1024)")
@@ -213,7 +221,8 @@ def main() -> None:
             cmd.append("--strict-ldlq")
         if args.sharded:
             cmd.append("--sharded")
-    elif args.format == "fitq":
+    elif args.format in ("fitq", "fitq2"):
+        fitq_ver = 2 if args.format == "fitq2" else args.fitq_version
         cmd = [
             sys.executable,
             str(SCRIPT_DIR / "quantize_dit.py"),
@@ -224,10 +233,20 @@ def main() -> None:
             "--rot-out", str(args.rot_out),
             "--cholesky-dtype", args.cholesky_dtype,
         ]
+        if fitq_ver is not None:
+            cmd += ["--fitq-version", str(fitq_ver)]
+        if args.starts != 1:
+            cmd += ["--starts", str(args.starts)]
+        if args.a8_block_size is not None:
+            cmd += ["--a8-block-size", str(args.a8_block_size)]
         if args.code:
             cmd += ["--code", args.code]
         elif args.auto_budget:
             cmd += ["--auto-budget", "--target-bpw", str(args.target_bpw)]
+            if args.allowed_codes:
+                cmd += ["--allowed-codes", args.allowed_codes]
+            if args.save_code_map is not None:
+                cmd += ["--save-code-map", str(args.save_code_map.resolve())]
         else:
             cmd += ["--preset", args.preset]
         if hessian_dir is not None:

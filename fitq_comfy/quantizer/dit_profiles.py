@@ -67,12 +67,14 @@ def count_blocks(keys, architecture):
 
 
 def select_code(key, shape, architecture, *, preset="balanced", code=None,
-                num_blocks=None, protect_anima_edges=True):
+                num_blocks=None, protect_anima_edges=True, fitq_version=1):
     """Choose a code for aligned transformer linears; return None for BF16."""
     if code is not None and code not in CODE_SPECS:
         raise ValueError(f"Unknown FITQ code {code!r}")
     if preset not in PRESETS:
         raise ValueError(f"Unknown FITQ preset {preset!r}")
+    if fitq_version not in (1, 2):
+        raise ValueError(f"Unknown fitq_version {fitq_version!r}; expected 1 or 2")
     if not key.endswith(".weight") or len(shape) != 2:
         return None
     n, k = shape
@@ -96,11 +98,20 @@ def select_code(key, shape, architecture, *, preset="balanced", code=None,
             return None
     if code is not None:
         return code
-    attention, mlp = {
-        "quality": ("t6", "t5"),
-        "balanced": ("t4" if architecture == "krea2" else "t5", "t4"),
-        "compact": ("t4", "t3p5"),
-        "ultra": ("t3p5", "t2p5"),
-        "extreme": ("t3p5", "t2"),
-    }[preset]
+    if fitq_version == 2:
+        attention, mlp = {
+            "quality": ("fq6", "fq5"),
+            "balanced": ("fq4" if architecture == "krea2" else "fq5", "fq4"),
+            "compact": ("fq4", "fq3p5"),
+            "ultra": ("fq3", "fq2p5"),
+            "extreme": ("fq2p5", "fq2"),
+        }[preset]
+    else:
+        attention, mlp = {
+            "quality": ("t6", "t5"),
+            "balanced": ("t4" if architecture == "krea2" else "t5", "t4"),
+            "compact": ("t4", "t3p5"),
+            "ultra": ("t3p5", "t2p5"),
+            "extreme": ("t3p5", "t2"),
+        }[preset]
     return mlp if is_mlp else attention

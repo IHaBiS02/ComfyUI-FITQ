@@ -98,10 +98,17 @@ def install_comfy_fitq():
         metadata = state_dict.get(meta_key)
         if metadata is not None:
             conf = json.loads(metadata.cpu().numpy().tobytes())
-            if conf.get("format") == "fitq" and prefix + "weight" in state_dict:
+            fmt = conf.get("format")
+            if fmt in ("fitq", "fitq2") and prefix + "weight" in state_dict:
                 device = module.factory_kwargs["device"]
                 n, k = module._orig_shape
                 code = _spec(conf["code"])
+                ver_raw = conf.get("version")
+                if fmt == "fitq2" or (ver_raw is not None and str(ver_raw).startswith("2")):
+                    if code.version < 2:
+                        raise ValueError(
+                            f"{prefix}FITQ 2.0 layer refuses FITQ 1.0 code {code.name!r}"
+                        )
                 unit = float(conf["unit"])
                 rot_in, rot_out = int(conf["rot_in"]), int(conf["rot_out"])
                 _rotation(rot_in, k, 4096)
@@ -114,6 +121,16 @@ def install_comfy_fitq():
                     raise ValueError(f"{prefix}FITQ unit overflows FP32") from exc
                 if not math.isfinite(unit_f32) or unit_f32 <= 0:
                     raise ValueError(f"{prefix}FITQ unit must remain finite and positive in FP32")
+                tile_order = conf.get("tile_order", "row_major")
+                if tile_order not in ("row_major", "input_major"):
+                    raise ValueError(f"{prefix}unsupported FITQ tile_order {tile_order!r}")
+                a8_block_size = conf.get("a8_block_size")
+                if a8_block_size is not None:
+                    a8_block_size = int(a8_block_size)
+                    if a8_block_size < 16 or a8_block_size % 16 != 0 or k % a8_block_size != 0:
+                        raise ValueError(
+                            f"{prefix}a8_block_size={a8_block_size} must be a multiple of 16 dividing K={k}"
+                        )
 
                 def pop(name, dtype, shape, required=True):
                     key = prefix + name
@@ -128,10 +145,37 @@ def install_comfy_fitq():
                     raise ValueError(f"{prefix}FITQ dimensions must be multiples of 16")
                 if k > 65536:
                     raise ValueError(f"{prefix}FITQ K={k} exceeds maximum supported width 65536")
-                weight = pop("weight", torch.int32, (n // 16, k // 16 * code.W))
-                scale = pop("weight_scale", torch.float16, (n,))
+
+                w_key = prefix + "weight"
+                raw_w = state_dict.pop(w_key, None)
+                if raw_w is None or raw_w.dtype not in (torch.int32, torch.uint32):
+                    raise ValueError(f"{w_key} must be int32/uint32 packed FITQ streams")
+                if raw_w.dtype == torch.uint32:
+                    raw_w = raw_w.view(torch.int32)
+                nt, kt = n // 16, k // 16
+                if tile_order == "row_major":
+                    if raw_w.shape == (nt, kt * code.W):
+                        weight = raw_w.to(device=device).contiguous()
+                    elif raw_w.shape == (nt, kt, code.W):
+                        weight = raw_w.reshape(nt, kt * code.W).to(device=device).contiguous()
+                    else:
+                        raise ValueError(f"{w_key} must have shape {(nt, kt * code.W)} or {(nt, kt, code.W)}")
+                else:
+                    if raw_w.shape == (kt, nt, code.W):
+                        weight = raw_w.permute(1, 0, 2).contiguous().reshape(nt, kt * code.W).to(device=device).contiguous()
+                    elif raw_w.shape == (kt, nt * code.W):
+                        weight = raw_w.reshape(kt, nt, code.W).permute(1, 0, 2).contiguous().reshape(nt, kt * code.W).to(device=device).contiguous()
+                    else:
+                        raise ValueError(f"{w_key} (input_major) must have shape {(kt, nt, code.W)} or {(kt, nt * code.W)}")
+
+                scale_dtype = torch.float32 if code.version >= 2 else torch.float16
+                scale = pop("weight_scale", scale_dtype, (n,))
                 if not bool(torch.isfinite(scale).all()):
                     raise ValueError(f"{prefix}weight_scale contains non-finite values")
+                if code.version >= 2:
+                    tiny = torch.finfo(torch.float32).tiny
+                    if not bool(((scale == 0) | (scale.abs() >= tiny)).all()):
+                        raise ValueError(f"{prefix}FITQ 2.0 weight_scale contains subnormal values")
                 sign_in = pop("weight_sign_in", torch.int32, ((k + 31) // 32,), rot_in > 1)
                 sign_out = pop("weight_sign_out", torch.int32, ((n + 31) // 32,), rot_out > 1)
                 for s_name, s_tensor, s_width in (("weight_sign_in", sign_in, k), ("weight_sign_out", sign_out, n)):
@@ -149,19 +193,21 @@ def install_comfy_fitq():
                                            code.name, unit, rot_in, rot_out, sign_in, sign_out,
                                            eff_scale, False, _sign_fingerprint(sign_in),
                                            centered_eff_scale(code.name, eff_scale), eff_ver,
-                                           scale_ver, sign_ver)
-                module.quant_format = "fitq"
+                                           scale_ver, sign_ver, a8_block_size)
+                module.quant_format = fmt
                 module.layout_type = "FITQLayout"
                 module._full_precision_mm_config = conf.get("full_precision_matrix_mult", False)
-                module._full_precision_mm = (module._full_precision_mm or module._full_precision_mm_config
-                                             or "fitq" in module._disabled_formats)
+                module._full_precision_mm = (
+                    module._full_precision_mm or module._full_precision_mm_config
+                    or fmt in module._disabled_formats or "fitq" in module._disabled_formats
+                )
                 module.weight = torch.nn.Parameter(
                     quant_ops.QuantizedTensor(weight, "FITQLayout", params), requires_grad=False)
                 if hasattr(module, "set_weight"):
                     module.set_weight = _fitq_set_weight.__get__(module, type(module))
                 manually_loaded = [prefix + "weight"]
                 if load_extra_params:
-                    extra_names = quant_ops.QUANT_ALGOS.get("fitq", {}).get("parameters", set())
+                    extra_names = quant_ops.QUANT_ALGOS.get(fmt, {}).get("parameters", set())
                     for param_name in extra_names:
                         if param_name in {"weight_scale", "weight_scale_2"}:
                             continue
@@ -185,7 +231,8 @@ def install_comfy_fitq():
     @wraps(save_original)
     def save(module, sd, prefix, extra_quant_conf=None, extra_quant_params=()):
         weight = getattr(module, "weight", None)
-        if getattr(module, "quant_format", None) != "fitq" or not isinstance(
+        qfmt = getattr(module, "quant_format", None)
+        if qfmt not in ("fitq", "fitq2") or not isinstance(
             weight, quant_ops.QuantizedTensor
         ):
             return save_original(module, sd, prefix, extra_quant_conf, extra_quant_params)
@@ -202,8 +249,13 @@ def install_comfy_fitq():
         if bias is not None:
             sd[prefix + "bias"] = bias
         p = weight.params
-        conf = dict(extra_quant_conf or {}, format="fitq", code=p.code, unit=p.unit,
+        spec = _spec(p.code)
+        conf = dict(extra_quant_conf or {}, format=qfmt, code=p.code, unit=p.unit,
                     rot_in=p.rot_in, rot_out=p.rot_out)
+        if spec.version >= 2:
+            conf["version"] = "2.0"
+        if p.a8_block_size is not None:
+            conf["a8_block_size"] = int(p.a8_block_size)
         if module._full_precision_mm_config:
             conf["full_precision_matrix_mult"] = True
         sd[prefix + "comfy_quant"] = torch.tensor(list(json.dumps(conf).encode()), dtype=torch.uint8)
@@ -223,22 +275,33 @@ def install_comfy_fitq():
                 continue
             weight_key = key.removesuffix("comfy_quant") + "weight"
             packed = state_dict.get(weight_key)
-            if packed is None or packed.dtype != torch.int32 or packed.ndim != 2:
+            if packed is None or packed.dtype not in (torch.int32, torch.uint32) or packed.ndim not in (2, 3):
                 continue
             conf = json.loads(state_dict[key].cpu().numpy().tobytes())
-            if conf.get("format") == "fitq":
+            if conf.get("format") in ("fitq", "fitq2"):
+                w_words = _spec(conf["code"]).W
+                tile_order = conf.get("tile_order", "row_major")
+                if tile_order == "input_major":
+                    if packed.ndim == 3:
+                        n_rows, k_cols = packed.shape[1] * 16, packed.shape[0] * 16
+                    else:
+                        n_rows, k_cols = (packed.shape[1] // w_words) * 16, packed.shape[0] * 16
+                else:
+                    if packed.ndim == 3:
+                        n_rows, k_cols = packed.shape[0] * 16, packed.shape[1] * 16
+                    else:
+                        n_rows, k_cols = packed.shape[0] * 16, (packed.shape[1] // w_words) * 16
                 if logical is None:
                     logical = dict(state_dict)
                 logical[weight_key] = torch.empty(
-                    (packed.shape[0] * 16, packed.shape[1] // _spec(conf["code"]).W * 16),
-                    device="meta", dtype=torch.bfloat16,
+                    (n_rows, k_cols), device="meta", dtype=torch.bfloat16,
                 )
         return detect_original(state_dict if logical is None else logical, key_prefix, metadata)
 
     @wraps(input_act_original)
     def input_act(linear, x, input_act, act_weight=None, act_eps=0.0,
                   residual=None, residual_scale=None):
-        if getattr(linear, "quant_format", None) == "fitq" and not getattr(linear, "comfy_force_forward", False):
+        if getattr(linear, "quant_format", None) in ("fitq", "fitq2") and not getattr(linear, "comfy_force_forward", False):
             has_hooks = bool(
                 getattr(linear, "_forward_hooks", None)
                 or getattr(linear, "_forward_pre_hooks", None)
@@ -265,7 +328,7 @@ def install_comfy_fitq():
         def resolve_vbar(s, *args, **kwargs):
             prefetch = getattr(s, "_prefetch", None)
             if (
-                getattr(s, "quant_format", None) == "fitq"
+                getattr(s, "quant_format", None) in ("fitq", "fitq2")
                 and getattr(s, "weight_lowvram_function", None) is not None
                 and isinstance(prefetch, dict)
                 and not prefetch.get("resident", False)
@@ -343,10 +406,12 @@ def install_comfy_fitq():
         logging.getLogger(__name__).warning("FITQ failed to install ModelPatcher cache hooks: %s", exc)
 
     quant_ops.register_layout_class("FITQLayout", FITQLayout)
-    quant_ops.QUANT_ALGOS["fitq"] = {
+    algo_desc = {
         "storage_t": torch.int32, "parameters": {"weight_scale", "input_scale", "pre_quant_scale"},
         "comfy_tensor_layout": "FITQLayout", "quantize_input": False,
     }
+    quant_ops.QUANT_ALGOS["fitq"] = dict(algo_desc)
+    quant_ops.QUANT_ALGOS["fitq2"] = dict(algo_desc)
     load._fitq_installed = True
     ops._load_quantized_module = load
     ops._quantized_weight_state_dict = save

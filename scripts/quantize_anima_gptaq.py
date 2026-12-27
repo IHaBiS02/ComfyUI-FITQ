@@ -35,6 +35,7 @@ from fitq_comfy.encoder import FitqQuantizedMatrix, quantize_matrix
 from fitq_comfy.ops import fitq_linear
 from fitq_comfy.quantizer.convert import _StreamWriter, _json_tensor
 from fitq_comfy.quantizer.dit_profiles import PRESETS, select_code
+from fitq_comfy.spec import is_v2_code
 from scripts.quantize_int8_convrot_ldlq import (
     dequantize_int8_convrot,
     quantize_int8_convrot_matrix,
@@ -138,7 +139,7 @@ def _cross_attn_core(
 
 def _quant_linear_eval(x: torch.Tensor, q_obj, fmt: str) -> torch.Tensor:
     """Evaluate a quantized linear layer (FITQ CUDA or INT8-ConvRot dequantized weight)."""
-    if fmt == "fitq":
+    if fmt in ("fitq", "fitq2"):
         qm: FitqQuantizedMatrix = q_obj
         return fitq_linear(
             x,
@@ -277,7 +278,7 @@ def _write_layer_result(
     group_size: int = 256,
 ) -> float:
     base = key[:-len(".weight")]
-    if fmt == "fitq":
+    if fmt in ("fitq", "fitq2"):
         qm: FitqQuantizedMatrix = q_obj
         writer.write(key, qm.streams)
         writer.write(f"{base}.weight_scale", qm.s_row)
@@ -285,13 +286,16 @@ def _write_layer_result(
             writer.write(f"{base}.weight_sign_in", qm.sign_in.view(torch.int32))
         if qm.sign_out is not None:
             writer.write(f"{base}.weight_sign_out", qm.sign_out.view(torch.int32))
-        writer.write(f"{base}.comfy_quant", _json_tensor({
+        qconf = {
             "format": "fitq",
             "code": qm.code,
             "unit": qm.unit,
             "rot_in": qm.rot_in,
             "rot_out": qm.rot_out,
-        }))
+        }
+        if is_v2_code(qm.code):
+            qconf["version"] = "2.0"
+        writer.write(f"{base}.comfy_quant", _json_tensor(qconf))
         written.add(key)
         return float(qm.sqnr_db)
     else:
@@ -315,15 +319,19 @@ def quantize_anima_gptaq(
     samples: list[dict],
     *,
     fmt: str = "fitq",
+    fitq_version: int = 1,
     preset: str = "balanced",
     alpha: float = 1.0,
     damp: float = 0.01,
     gptaq_damp: float = 0.05,
     max_rel_shift: float = 0.35,
     beam: int = 32,
+    starts: int = 1,
     group_size: int = 256,
     protect_edges: bool = False,
 ) -> dict:
+    if fmt == "fitq2":
+        fitq_version = 2
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     t0 = time.perf_counter()
 
@@ -357,15 +365,16 @@ def quantize_anima_gptaq(
         final_drift = 0.0
 
         def _quant_one(key: str, W_cpu: torch.Tensor, H: torch.Tensor, C: torch.Tensor | None):
-            if fmt == "fitq":
+            if fmt in ("fitq", "fitq2"):
                 code = select_code(
                     key, tuple(W_cpu.shape), "anima",
                     preset=preset, num_blocks=num_blocks, protect_anima_edges=protect_edges,
+                    fitq_version=fitq_version,
                 )
                 if code is None:
                     return None
                 return quantize_matrix(
-                    W_cpu, code, beam=beam,
+                    W_cpu, code, beam=beam, starts=starts if fitq_version >= 2 else 1,
                     H=H, C=C,
                     damp=damp, gptaq_alpha=alpha, gptaq_damp=gptaq_damp, gptaq_max_rel_shift=max_rel_shift,
                 )
@@ -388,7 +397,7 @@ def quantize_anima_gptaq(
         def _to_eval_obj(q_obj, W_cpu: torch.Tensor):
             if q_obj is None:
                 return W_cpu.to(dev)
-            if fmt == "fitq":
+            if fmt in ("fitq", "fitq2"):
                 qm: FitqQuantizedMatrix = q_obj
                 return FitqQuantizedMatrix(
                     streams=qm.streams.to(dev),
@@ -722,8 +731,10 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Quantize Anima DiT with Asymmetric Block LDLQ (GPTAQ).")
     ap.add_argument("--source", type=Path, required=True)
     ap.add_argument("--out", type=Path, default=None)
-    ap.add_argument("--format", choices=["fitq", "int8_convrot"], default="fitq")
+    ap.add_argument("--format", choices=["fitq", "fitq2", "int8_convrot"], default="fitq")
+    ap.add_argument("--fitq-version", type=int, choices=(1, 2), default=1)
     ap.add_argument("--preset", choices=list(PRESETS), default="balanced")
+    ap.add_argument("--starts", type=int, choices=(1, 2, 4), default=1)
     ap.add_argument("--clip", type=Path, default=Path(COMFY_DIR) / "models/text_encoders/qwen_3_06b_base.safetensors")
     ap.add_argument("--load-samples", type=Path, default=None)
     ap.add_argument("--save-samples", type=Path, default=None)
@@ -761,10 +772,11 @@ def main() -> None:
 
     res = quantize_anima_gptaq(
         args.source, args.out, samples,
-        fmt=args.format, preset=args.preset,
+        fmt=args.format, fitq_version=2 if args.format == "fitq2" else args.fitq_version,
+        preset=args.preset,
         alpha=args.alpha, damp=args.damp,
         gptaq_damp=args.gptaq_damp, max_rel_shift=args.max_rel_shift,
-        beam=args.beam, group_size=args.group_size,
+        beam=args.beam, starts=args.starts, group_size=args.group_size,
         protect_edges=args.protect_edges,
     )
     if args.stats_json is not None:

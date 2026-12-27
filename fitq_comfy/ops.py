@@ -8,8 +8,8 @@ import torch
 import torch.nn.functional as F
 
 from . import cuda_rt
-from .hadamard import inv_rotate_out
-from .spec import CODE_SPECS, _spec, decode_tiles
+from .hadamard import inv_rotate_out, rotate_in
+from .spec import CODE_SPECS, _spec, decode_tiles, quantize_activation_a8_block128
 
 _ACT_CODES = {None: 0, "situ": 1, "gelu_tanh": 2, "swiglu": 3}
 _DEFAULT_CHUNK_BYTES = 16 * 1024 * 1024
@@ -20,6 +20,7 @@ _DEVICE_CUTLASS_W_CAPS: dict[int, int] = {}
 # (scale_mult, rem_centre) for centered signed int8 decode:
 #   q - centre = scale_mult * w_s8 - rem_centre
 _CENTERED_SPEC = {
+    # FITQ 1.0 (code_id 0..6)
     0: (1.0, CODE_SPECS["t2"].centre - 128.0),
     1: (1.0, CODE_SPECS["t2p5"].centre - 128.0),
     2: (1.0, CODE_SPECS["t3"].centre - 128.0),
@@ -27,6 +28,22 @@ _CENTERED_SPEC = {
     4: (0.5, 0.0),    # t4:   w_s8 = 2*q - 57 (exact zero-centre, 0.5x scale)
     5: (1.0, -0.5),   # t5:   w_s8 = q - 115
     6: (1.0, -0.5),   # t6:   w_s8 = q - 113
+    # FITQ 2.0 (code_id 7..21): 13 of 15 codes achieve exact zero-centre (rem_centre = 0.0)!
+    7:  (0.5, 0.0),   # fq0p5:  2*q - 3
+    8:  (1.0, 0.0),   # fq0p75: q - 1
+    9:  (0.5, 0.0),   # fq1:    2*q - 15
+    10: (1.0, 0.0),   # fq1p25: q - 15
+    11: (1.0, 0.0),   # fq1p5:  q - 15
+    12: (1.0, 0.0),   # fq1p75: q - 15
+    13: (0.5, 0.0),   # fq2:    2*q - 45
+    14: (0.5, 0.0),   # fq2p5:  2*q - 45
+    15: (1.0, 0.0),   # fq3:    q - 19
+    16: (1.0, 0.0),   # fq3p5:  q - 21
+    17: (0.5, 0.0),   # fq4:    2*q - 57
+    18: (0.5, 0.0),   # fq4p5:  2*q - 57
+    19: (1.0, -0.5),  # fq5:    q - 115
+    20: (1.0, -0.5),  # fq5p5:  q - 98
+    21: (1.0, 0.0),   # fq6:    q - 120 (exact zero-centre!)
 }
 _ACT_CACHE = None
 _ACT_CACHE_TOKEN = 0
@@ -244,10 +261,14 @@ def _sign_bytes(sign):
     return None if sign is None else sign.contiguous().view(torch.uint8)
 
 
-def _can_use_cuda(x):
-    return (x.is_cuda and torch.version.cuda is not None
+def _can_use_cuda(x, spec=None):
+    if not (x.is_cuda and torch.version.cuda is not None
             and torch.cuda.get_device_capability(x.device) >= (8, 0)
-            and cuda_rt.is_runtime_available(x.device))
+            and cuda_rt.is_runtime_available(x.device)):
+        return False
+    if spec is not None and spec.version >= 2:
+        return cuda_rt.is_v2_inference_runtime_available(x.device)
+    return True
 
 
 def _eager_activation(x, input_act):
@@ -293,7 +314,7 @@ def fitq_dequantize(streams, s_row, code, unit, rot_in, rot_out, sign_in, sign_o
     k = streams.shape[1] // spec.W * 16
     if n == 0 or k == 0 or n % 16 or streams.shape != (n // 16, k // 16 * spec.W):
         raise ValueError("Packed streams and row scales do not describe an FITQ matrix")
-    if _can_use_cuda(streams) and rot_out == 1:
+    if _can_use_cuda(streams, spec) and rot_out == 1:
         streams_c = streams.contiguous()
         s_row_f = s_row.float()
         sign_in_b = _sign_bytes(sign_in) if rot_in > 1 else None
@@ -313,7 +334,7 @@ def fitq_dequantize(streams, s_row, code, unit, rot_in, rot_out, sign_in, sign_o
             out[start:stop].copy_(w)
             del w
         return out
-    if _can_use_cuda(streams):
+    if _can_use_cuda(streams, spec):
         q = cuda_rt.dequant_u8(spec, streams.contiguous(), n, k)
     else:
         words = streams.cpu().numpy()
@@ -352,11 +373,7 @@ def _eager_fitq_linear(x, streams, s_row, spec, unit, rot_in, rot_out, sign_in, 
     s_row_f32 = s_row.float()
     sign_in_b = _sign_bytes(sign_in) if rot_in > 1 else None
     sign_out_b = _sign_bytes(sign_out) if rot_out > 1 else None
-    use_cuda_deq = (
-        streams.is_cuda
-        and torch.cuda.get_device_capability(streams.device) >= (8, 0)
-        and cuda_rt.is_runtime_available(streams.device)
-    )
+    use_cuda_deq = _can_use_cuda(streams, spec)
     words_cpu = None if use_cuda_deq else streams.detach().cpu().contiguous().numpy().view("uint32")
     tile_cols = k // 16
     need_grad = torch.is_grad_enabled() and any(
@@ -869,10 +886,119 @@ def _hybrid(code, a, streams, x_scale, sum_a, eff_scale, *, bias, residual,
                                  sign_out=sign_out, rot_out=rot_out)
 
 
+def _eager_a8_block_linear(x, streams, s_row, spec, unit, rot_in, rot_out, sign_in, sign_out,
+                           a8_block_size, bias, input_act, residual, residual_scale, out_dtype):
+    """Exact FORMAT.md §4 Block-b_a8 eager reference (CPU or autograd/non-CUDA fallback)."""
+    x_act = _eager_activation(x, input_act)
+    n = s_row.numel()
+    k = streams.shape[1] // spec.W * 16
+    shape = (*x_act.shape[:-1], n)
+    if n == 0 or not x_act.numel():
+        y = torch.empty(shape, device=x_act.device, dtype=out_dtype)
+        return _add_residual(y, residual, residual_scale)
+    x_flat = x_act.reshape(-1, k).float()
+    if rot_in > 1:
+        x_rot = rotate_in(x_flat, _sign_bytes(sign_in), rot_in, dtype=torch.float32)
+    else:
+        x_rot = x_flat
+    a_np, x_sc_np, sum_np = quantize_activation_a8_block128(
+        x_rot.detach().cpu().numpy(), block_size=a8_block_size
+    )
+    a_t = torch.from_numpy(a_np)  # [M, K] i8
+    x_sc = torch.from_numpy(x_sc_np)  # [M, nb] f32
+    sum_t = torch.from_numpy(sum_np)  # [M, nb] i32
+    words_cpu = streams.detach().cpu().contiguous().numpy().view("uint32")
+    tiles = decode_tiles(spec, words_cpu.reshape(-1, spec.W))
+    q_u8 = torch.from_numpy(
+        tiles.reshape(n // 16, k // 16, 16, 16).transpose(0, 2, 1, 3).reshape(n, k)
+    )
+    m = a_t.shape[0]
+    nb = k // a8_block_size
+    f_acc = torch.zeros((m, n), dtype=torch.float32)
+    for b_idx in range(nb):
+        c0 = b_idx * a8_block_size
+        c1 = c0 + a8_block_size
+        dot = a_t[:, c0:c1].to(torch.int32) @ q_u8[:, c0:c1].to(torch.int32).T
+        f_acc = f_acc + dot.float() * x_sc[:, b_idx : b_idx + 1]
+    weighted_sum = (sum_t.float() * x_sc).sum(dim=1, keepdim=True)
+    eff = s_row.detach().cpu().float() * float(unit)
+    y = (f_acc - float(spec.centre) * weighted_sum) * eff[None, :]
+    y = y.to(device=x_act.device)
+    if rot_out > 1:
+        y = inv_rotate_out(y, _sign_bytes(sign_out), rot_out)
+    if bias is not None:
+        y = y + bias.float()
+    y = y.to(out_dtype).reshape(shape)
+    return _add_residual(y, residual, residual_scale)
+
+
+def _cuda_a8_block_linear(spec, x_flat, streams, eff_scale, rot_in, rot_out, sign_in, sign_out,
+                          act_code, a8_block_size, *, bias, residual, res_scale, out_dtype):
+    """CUDA Block-b_a8 dynamic INT8 linear matching FORMAT.md §4 (exact ties-to-even + 1e-8 floor)."""
+    m = x_flat.shape[0]
+    n = eff_scale.numel()
+    k = streams.shape[1] // spec.W * 16
+    a, x_scales, sum_a = cuda_rt.fwht_quant_i8_block(
+        x_flat, block_size=a8_block_size, sign_bits=_sign_bytes(sign_in),
+        rot_in=rot_in, act_code=act_code,
+    )
+    nb = k // a8_block_size
+    weighted_sum_a = (sum_a.float() * x_scales).sum(dim=1).contiguous()
+    rotated = rot_out > 1
+    out = torch.empty((m, n), device=a.device, dtype=torch.float32 if rotated else out_dtype)
+
+    w_budget = _cutlass_w_cap(a.device) if _CHUNK_BYTES == _DEFAULT_CHUNK_BYTES else _CHUNK_BYTES
+    max_n_w = max(64, (w_budget // max(1, k) // 64) * 64)
+    max_n_acc = max(64, ((48 * 1024 * 1024) // max(1, 4 * m) // 64) * 64)
+    chunk_size = min(n, min(max_n_w, max_n_acc))
+
+    m_pad = max(24, ((m + 7) // 8) * 8) if (m <= 16 or m % 8 != 0) else m
+    pad_rows = m_pad - m
+    a_blocks = []
+    for b_idx in range(nb):
+        c0 = b_idx * a8_block_size
+        ab = a[:, c0:c0 + a8_block_size].contiguous()
+        if pad_rows:
+            ab = F.pad(ab, (0, 0, 0, pad_rows))
+        a_blocks.append(ab)
+
+    streams_c = streams.contiguous()
+    for start in range(0, n, chunk_size):
+        stop = min(start + chunk_size, n)
+        chunk = stop - start
+        w_s8 = cuda_rt.dequant_s8(spec, streams_c, n, k, start, chunk)
+        f_acc = torch.empty((m, chunk), device=a.device, dtype=torch.float32)
+        for b_idx in range(nb):
+            c0 = b_idx * a8_block_size
+            w_blk_t = w_s8[:, c0:c0 + a8_block_size].contiguous().T
+            dot_s8 = torch._int_mm(a_blocks[b_idx], w_blk_t)[:m].contiguous()
+            cuda_rt.block_a8_accum(
+                dot_s8, x_scales[:, b_idx].contiguous(), sum_a[:, b_idx].contiguous(),
+                f_acc, clear=(b_idx == 0),
+            )
+            del w_blk_t, dot_s8
+        chunk_scale = res_scale
+        if not rotated and isinstance(res_scale, torch.Tensor) and res_scale.numel() != 1:
+            chunk_scale = res_scale[start:stop]
+        cuda_rt.block_a8_epilogue(
+            f_acc, weighted_sum_a, eff_scale[start:stop].contiguous(), spec.centre, out,
+            col_offset=start,
+            bias=None if (rotated or bias is None) else bias[start:stop],
+            residual=None if rotated else residual,
+            res_scale=1.0 if rotated else chunk_scale,
+        )
+        del f_acc, w_s8
+    del a_blocks
+    if rotated:
+        return cuda_rt.inv_hadamard(out, _sign_bytes(sign_out), rot_out, out_dtype=out_dtype,
+                                    bias=bias, residual=residual, res_scale=res_scale)
+    return out
+
+
 def fitq_linear(x, streams, s_row, code, unit, rot_in, rot_out, sign_in, sign_out,
                 bias=None, input_act=None, residual=None, residual_scale=None,
                 eff_scale=None, out_dtype=None, sign_in_key=None, eff_scale_centered=None,
-                eff_scale_version=None):
+                eff_scale_version=None, a8_block_size=None):
     """Evaluate FITQ linear over arbitrary leading dimensions."""
     act_code = _ACT_CODES[input_act]
     spec = _spec(code)
@@ -881,11 +1007,21 @@ def fitq_linear(x, streams, s_row, code, unit, rot_in, rot_out, sign_in, sign_ou
     width = k * (2 if act_code in (1, 3) else 1)
     if x.ndim == 0 or x.shape[-1] != width:
         raise ValueError(f"FITQ linear expected an input of width {width}")
+    if a8_block_size is not None:
+        a8_block_size = int(a8_block_size)
+        if a8_block_size < 16 or a8_block_size % 16 != 0 or k % a8_block_size != 0:
+            raise ValueError(
+                f"a8_block_size={a8_block_size} must be a positive multiple of 16 dividing K={k}"
+            )
     out_dtype = x.dtype if out_dtype is None else out_dtype
     shape = (*x.shape[:-1], n)
     capturing = x.is_cuda and _is_capturing(x.device)
+    need_cuda_v2 = spec.version >= 2 or a8_block_size is not None
+    can_cuda = _can_use_cuda(x, spec) and (
+        not need_cuda_v2 or cuda_rt.is_v2_inference_runtime_available(x.device)
+    )
     need_eager = (
-        not _can_use_cuda(x) or x.dtype not in cuda_rt._DTYPE
+        not can_cuda or x.dtype not in cuda_rt._DTYPE
         or out_dtype not in cuda_rt._DTYPE or not x.numel()
         or k > 65536
         or (torch.is_grad_enabled() and any(
@@ -897,6 +1033,11 @@ def fitq_linear(x, streams, s_row, code, unit, rot_in, rot_out, sign_in, sign_ou
             raise RuntimeError(
                 "FITQ CUDA Graph capture cannot use the CPU/eager fallback "
                 "(warm up the FITQ CUDA runtime on this device before capture and ensure K <= 65536)."
+            )
+        if a8_block_size is not None:
+            return _eager_a8_block_linear(
+                x, streams, s_row, spec, unit, rot_in, rot_out, sign_in, sign_out,
+                a8_block_size, bias, input_act, residual, residual_scale, out_dtype,
             )
         return _eager_fitq_linear(
             x, streams, s_row, spec, unit, rot_in, rot_out, sign_in, sign_out,
@@ -925,8 +1066,15 @@ def fitq_linear(x, streams, s_row, code, unit, rot_in, rot_out, sign_in, sign_ou
     res_scale_orig_dtype = residual_scale.dtype if (fuse_residual and tensor_scale) else None
     if fuse_residual and tensor_scale:
         res_scale = res_scale.reshape(-1).float().contiguous()
-    a, x_scale, sum_a = _cached_fwht_quant_i8(x_orig, x_flat, sign_in, rot_in, act_code, sign_in_key)
     eff_scale = s_row.float() * unit if eff_scale is None else eff_scale.contiguous()
+    if a8_block_size is not None:
+        y = _cuda_a8_block_linear(
+            spec, x_flat, streams, eff_scale, rot_in, rot_out, sign_in, sign_out,
+            act_code, a8_block_size, bias=bias, residual=res, res_scale=res_scale,
+            out_dtype=out_dtype,
+        ).reshape(shape)
+        return y if fuse_residual else _add_residual(y, residual, residual_scale)
+    a, x_scale, sum_a = _cached_fwht_quant_i8(x_orig, x_flat, sign_in, rot_in, act_code, sign_in_key)
     m = a.shape[0]
     fused_max_m = 128
     env_fm = os.environ.get("FITQ_FUSED_MAX_M")

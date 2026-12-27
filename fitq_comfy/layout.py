@@ -37,6 +37,7 @@ class FITQLayout(QuantizedLayout):
         eff_scale_version: int | None = None
         scale_version: int | None = None
         sign_in_version: int | None = None
+        a8_block_size: int | None = None
 
         def _tensor_fields(self):
             return [f.name for f in fields(self) if isinstance(getattr(self, f.name), torch.Tensor)]
@@ -104,10 +105,10 @@ class FITQLayout(QuantizedLayout):
     @classmethod
     def quantize(cls, tensor, *, code="t4", unit=None, rot_in=None, rot_out=1,
                  sign_in=None, sign_out=None, stochastic_rounding=None,
-                 scale=None, inplace_ops=False):
+                 scale=None, inplace_ops=False, a8_block_size=None, starts=1):
         q = quantize_matrix(tensor, code, unit=unit, rot_in=rot_in, rot_out=rot_out,
                             sign_in=_sign_bytes(sign_in), sign_out=_sign_bytes(sign_out),
-                            seed=int(stochastic_rounding or 0))
+                            seed=int(stochastic_rounding or 0), starts=starts)
         sign_in_t = None if q.sign_in is None else q.sign_in.view(torch.int32)
         sign_out_t = None if q.sign_out is None else q.sign_out.view(torch.int32)
         eff_scale = q.s_row.float().mul_(q.unit)
@@ -118,14 +119,17 @@ class FITQLayout(QuantizedLayout):
         params = cls.Params(q.s_row, tensor.dtype, tuple(tensor.shape), q.code, q.unit,
                             q.rot_in, q.rot_out, sign_in_t, sign_out_t, eff_scale,
                             False, _sign_fingerprint(sign_in_t), eff_scale_c, eff_ver,
-                            scale_ver, sign_ver)
+                            scale_ver, sign_ver, a8_block_size)
         return q.streams, params
 
     @classmethod
     def requantize_kwargs(cls, qtensor):
         p = qtensor.params
-        return {name: getattr(p, name) for name in
-                ("code", "unit", "rot_in", "rot_out", "sign_in", "sign_out")}
+        kw = {name: getattr(p, name) for name in
+              ("code", "unit", "rot_in", "rot_out", "sign_in", "sign_out")}
+        if p.a8_block_size is not None:
+            kw["a8_block_size"] = p.a8_block_size
+        return kw
 
     @classmethod
     def dequantize(cls, qdata, params):
@@ -175,7 +179,8 @@ class FITQLayout(QuantizedLayout):
                            residual=residual, residual_scale=residual_scale,
                            eff_scale=eff_scale, sign_in_key=sign_key,
                            eff_scale_centered=eff_centered,
-                           eff_scale_version=eff_ver)
+                           eff_scale_version=eff_ver,
+                           a8_block_size=p.a8_block_size)
 
 
 def _is_fitq(weight):

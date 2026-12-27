@@ -34,7 +34,7 @@ class FitqQuantizedMatrix:
     rel_err: float
 
 
-def _settings(code, unit, beam):
+def _settings(code, unit, beam, starts=1):
     spec = _spec(code)
     unit = spec.default_unit if unit is None else float(unit)
     if not 0 < unit <= torch.finfo(torch.float32).max:
@@ -43,22 +43,28 @@ def _settings(code, unit, beam):
     if unit == 0:
         raise ValueError("unit rounds to zero in fp32")
     if beam is None:
-        beam = 128 if spec.name == "t6" else 64
+        beam = 128 if spec.name in ("t6", "fq6") else 64
     beam = operator.index(beam)
     if not 1 <= beam <= 2048:
         raise ValueError("beam must be between 1 and 2048")
-    return spec, unit, beam
+    starts = operator.index(starts)
+    if starts not in (1, 2, 4):
+        raise ValueError("starts must be 1, 2, or 4")
+    if spec.version < 2 and starts != 1:
+        raise ValueError("Multi-start encoding (starts > 1) is supported for FITQ 2.0 codes only")
+    return spec, unit, beam, starts
 
 
 @torch.no_grad()
-def encode_tiles(code, tiles_f32, unit=None, beam=None):
+def encode_tiles(code, tiles_f32, unit=None, beam=None, *, starts=1):
     """Encode contiguous CUDA fp32 targets [B,256], returning streams and winning q.
 
-    Supports beam widths 1..2048: widths <= 128 use the warp-bitonic SMEM kernel
-    (`fitq_encoder.cu`), while widths 129..2048 dispatch to the 256-bin histogram Top-K
-    fused 2-pass kernel (`fitq_encoder_hibeam.cu`) with bounded 64 MiB backtrace scratch.
+    Supports beam widths 1..2048 for both FITQ 1.0 (`t2..t6`) and FITQ 2.0 (`fq0p5..fq6`):
+    widths <= 128 use the warp-bitonic SMEM kernel (`fitq_encoder[_v2].cu`), while
+    widths 129..2048 dispatch to the 256-bin histogram Top-K fused 2-pass kernel
+    (`fitq_encoder[_v2]_hibeam.cu`) with bounded 64 MiB backtrace scratch.
     """
-    spec, unit, beam = _settings(code, unit, beam)
+    spec, unit, beam, starts = _settings(code, unit, beam, starts)
     if tiles_f32.ndim != 2 or tiles_f32.shape[1] != 256:
         raise ValueError("tiles_f32 must have shape [B, 256]")
     cuda_rt._check(tiles_f32, "tiles_f32", tiles_f32.device, (torch.float32,))
@@ -68,16 +74,21 @@ def encode_tiles(code, tiles_f32, unit=None, beam=None):
         # A contiguous view can have a nonzero, unaligned storage offset.
         if tiles_f32.data_ptr() % 16:
             tiles_f32 = tiles_f32.clone()
+        is_v2 = spec.version >= 2
         if beam <= 128:
             capacity = 32 if beam <= 32 else 64 if beam <= 64 else 128
+            src = "fitq_encoder_v2.cu" if is_v2 else "fitq_encoder.cu"
+            args = (tiles_f32, streams, q, struct.pack("=f", unit), struct.pack("=i", beam))
+            if is_v2:
+                args = (*args, struct.pack("=i", starts))
             cuda_rt.launch_kernel(
                 f"fitq_encode_{spec.name}_{capacity}", tiles_f32.device, (len(tiles_f32), 1, 1),
-                (256, 1, 1), (tiles_f32, streams, q, struct.pack("=f", unit), struct.pack("=i", beam)),
-                source_name="fitq_encoder.cu",
+                (256, 1, 1), args, source_name=src,
             )
         else:
             capacity = 256 if beam <= 256 else 512 if beam <= 512 else 1024 if beam <= 1024 else 2048
-            shared_bytes = 48 * capacity + 2112
+            shared_bytes = 48 * capacity + (2880 if is_v2 else 2112)
+            src = "fitq_encoder_v2_hibeam.cu" if is_v2 else "fitq_encoder_hibeam.cu"
             max_chunk = max(1, (64 << 20) // (64 * capacity * 4))
             bt_pool = torch.empty((min(len(tiles_f32), max_chunk), 64, capacity),
                                   device=tiles_f32.device, dtype=torch.int32)
@@ -88,14 +99,17 @@ def encode_tiles(code, tiles_f32, unit=None, beam=None):
                     t_chunk = t_chunk.clone()
                 s_chunk = streams[start:stop]
                 q_chunk = q[start:stop]
+                args = (t_chunk, s_chunk, q_chunk, bt_pool, struct.pack("=f", unit), struct.pack("=i", beam))
+                if is_v2:
+                    args = (*args, struct.pack("=i", starts))
                 cuda_rt.launch_kernel(
                     f"fitq_encode_hibeam_{spec.name}_{capacity}",
                     tiles_f32.device,
                     (stop - start, 1, 1),
                     (256, 1, 1),
-                    (t_chunk, s_chunk, q_chunk, bt_pool, struct.pack("=f", unit), struct.pack("=i", beam)),
+                    args,
                     shared_bytes=shared_bytes,
-                    source_name="fitq_encoder_hibeam.cu",
+                    source_name=src,
                 )
     return streams, q
 
@@ -124,18 +138,21 @@ def _tiles(matrix):
 
 @torch.no_grad()
 def quantize_matrix(W, code, *, H=None, H_out=None, C=None, rot_in=None, rot_out=1, sign_in=None, sign_out=None,
-                    unit=None, beam=None, damp=0.01, damp_out=0.01, gptaq_alpha=1.0, gptaq_damp=None,
+                    unit=None, beam=None, starts=1, damp=0.01, damp_out=0.01, gptaq_alpha=1.0, gptaq_damp=None,
                     gptaq_max_rel_shift=None, seed=0, compute_device=None, output_device=None,
-                    cholesky_dtype="auto"):
+                    cholesky_dtype="auto", srow_refit=False, energy_preserve_srow=False):
     """Quantize [N,K] weights, returning streams and packed signs on W.device.
 
-    CPU weights are encoded in CUDA batches. When rot_in is omitted, use the
-    largest power-of-two block up to 4096 that divides the input dimension.
-    When C = (X - X_hat)^T X_hat is provided alongside H = X_hat^T X_hat,
+    FITQ 1.0 codes (`t2..t6`) emit FP16 `s_row`; FITQ 2.0 codes (`fq0p5..fq6`) emit
+    normative FP32 `s_row`. CPU weights are encoded in CUDA batches. When rot_in is
+    omitted, use the largest power-of-two block up to 4096 that divides the input
+    dimension. When C = (X - X_hat)^T X_hat is provided alongside H = X_hat^T X_hat,
     applies GPTAQ asymmetric target shifting W* = W + alpha * W C H^-1 before
     Block LDLQ. Quality metrics measure the unweighted error in the rotated basis.
     """
-    spec, unit, beam = _settings(code, unit, beam)
+    spec, unit, beam, starts = _settings(code, unit, beam, starts)
+    if srow_refit and energy_preserve_srow:
+        raise ValueError("srow_refit and energy_preserve_srow are mutually exclusive")
     if W.ndim != 2 or not W.is_floating_point():
         raise ValueError("W must be a floating-point matrix")
     n, k = W.shape
@@ -171,7 +188,12 @@ def quantize_matrix(W, code, *, H=None, H_out=None, C=None, rot_in=None, rot_out
         if not torch.cuda.is_available():
             raise RuntimeError("FITQ offline encoding requires an NVIDIA CUDA GPU (SM80+)")
         gpu = torch.device("cuda", torch.cuda.current_device())
-    if not cuda_rt.is_encoder_runtime_available(gpu):
+    enc_ok = (
+        cuda_rt.is_v2_encoder_runtime_available(gpu)
+        if spec.version >= 2
+        else cuda_rt.is_encoder_runtime_available(gpu)
+    )
+    if not enc_ok:
         raise RuntimeError(f"FITQ CUDA encoder runtime is not available on {gpu} (requires SM80+ CUDA GPU)")
     out_dev = W.device if output_device is None else torch.device(output_device)
     generator = torch.Generator().manual_seed(seed)
@@ -179,7 +201,11 @@ def quantize_matrix(W, code, *, H=None, H_out=None, C=None, rot_in=None, rot_out
     sign_out = _rotation_signs(sign_out, n, rot_out, generator, out_dev)
     sign_in_gpu = None if sign_in is None else sign_in.to(gpu)
     sign_out_gpu = None if sign_out is None else sign_out.to(gpu)
-    s_row_gpu = torch.empty(n, device=gpu, dtype=torch.float16)
+    is_v2 = spec.version >= 2
+    s_row_dtype = torch.float32 if is_v2 else torch.float16
+    s_row_min = torch.finfo(torch.float32).tiny if is_v2 else (2.0 ** -14)
+    s_row_max = torch.finfo(s_row_dtype).max
+    s_row_gpu = torch.empty(n, device=gpu, dtype=s_row_dtype)
     output_group = max(16, rot_out)
     rows_per_batch = max(output_group, min(1024, (2 << 20) // k) // output_group * output_group)
     W_src = W
@@ -261,7 +287,7 @@ def quantize_matrix(W, code, *, H=None, H_out=None, C=None, rot_in=None, rot_out
             right = min(left + 16 * max_tile_cols, cols)
             tgt = target[:, left:right]
             tiles = _tiles((tgt if tgt.is_cuda else tgt.to(gpu)) / scale)
-            streams, q_tiles = encode_tiles(spec, tiles, unit, beam)
+            streams, q_tiles = encode_tiles(spec, tiles, unit, beam, starts=starts)
             streams_3d = streams.reshape(rows // 16, -1, spec.W)
             packed[start // 16:stop // 16, (col + left) // 16:(col + right) // 16] = (
                 streams_3d if packed.device == streams_3d.device else streams_3d.to(packed.device)
@@ -278,7 +304,7 @@ def quantize_matrix(W, code, *, H=None, H_out=None, C=None, rot_in=None, rot_out
         target = rotated(start, stop)
         finite_ok &= torch.isfinite(target).all()
         rms = torch.linalg.vector_norm(target, dim=1) / math.sqrt(k)
-        s_row_gpu[start:stop] = rms.clamp(2**-14, torch.finfo(torch.float16).max).half()
+        s_row_gpu[start:stop] = rms.clamp(s_row_min, s_row_max).to(s_row_dtype)
         if H is None:
             encode_region(target, start, stop, 0, k)
         else:
@@ -297,7 +323,7 @@ def quantize_matrix(W, code, *, H=None, H_out=None, C=None, rot_in=None, rot_out
                 )  # [B, 16, 1]
                 t_gpu = tiles_bhw if tiles_bhw.is_cuda else tiles_bhw.to(gpu)
                 norm_tiles = (t_gpu / scales_b).reshape(len(coords), 256).contiguous()
-                streams_b, q_b = encode_tiles(spec, norm_tiles, unit, beam)
+                streams_b, q_b = encode_tiles(spec, norm_tiles, unit, beam, starts=starts)
                 s_store = streams_b if packed.device == streams_b.device else streams_b.to(packed.device)
                 for idx, (r, c) in enumerate(coords):
                     packed[r, c] = s_store[idx]
@@ -320,6 +346,35 @@ def quantize_matrix(W, code, *, H=None, H_out=None, C=None, rot_in=None, rot_out
 
             block_ldlq(work, U, encode_block)
             del work, U
+
+    if srow_refit or energy_preserve_srow:
+        for start in range(0, n, rows_per_batch):
+            stop = min(start + rows_per_batch, n)
+            target = rotated(start, stop, mask_dead=False)
+            max_cols = 16 * (4096 // ((stop - start) // 16))
+            num = torch.zeros(stop - start, device=gpu, dtype=torch.float64)
+            den = torch.zeros(stop - start, device=gpu, dtype=torch.float64)
+            for col in range(0, k, max_cols):
+                end = min(col + max_cols, k)
+                streams_slice = packed[start // 16:stop // 16, col // 16:end // 16]
+                streams = (streams_slice if streams_slice.is_cuda else streams_slice.to(gpu)).contiguous()
+                q = cuda_rt.dequant_u8(spec, streams.flatten(1), stop - start, end - col)
+                w_unit = ((q.float() - spec.centre) * unit).double()
+                ref_d = target[:, col:end].double()
+                if srow_refit:
+                    num += (ref_d * w_unit).sum(dim=1)
+                    den += w_unit.square().sum(dim=1)
+                else:
+                    num += ref_d.square().sum(dim=1)
+                    den += w_unit.square().sum(dim=1)
+            valid = den > 0.0
+            if srow_refit:
+                fitted = torch.where(valid, (num / den.clamp_min(1e-30)).float(), s_row_gpu[start:stop].float())
+                fitted = torch.where(fitted > 0.0, fitted, s_row_gpu[start:stop].float())
+            else:
+                fitted = torch.where(valid, torch.sqrt(num / den.clamp_min(1e-30)).float(), s_row_gpu[start:stop].float())
+            s_row_gpu[start:stop] = fitted.clamp(s_row_min, s_row_max).to(s_row_dtype)
+        s_row_f32_gpu = s_row_gpu.float()[:, None]
 
     sig_gpu = torch.zeros((), device=gpu, dtype=torch.float64)
     err_gpu = torch.zeros((), device=gpu, dtype=torch.float64)

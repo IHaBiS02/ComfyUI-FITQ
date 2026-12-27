@@ -229,6 +229,36 @@ public:
         launch("fitq_fwht_quant_i8", device, {rows, 1, 1}, {threads, 1, 1}, shared, params);
     }
 
+    void fwht_quant_i8_block(int device, uintptr_t x, uintptr_t signs, uintptr_t out,
+                             uintptr_t scales, uintptr_t sums, uintptr_t scratch, unsigned rows,
+                             int cols, int rot, int block_size, float norm, int dtype, int act) {
+        void* params[] = {&x, &signs, &out, &scales, &sums, &scratch,
+                          &cols, &rot, &block_size, &norm, &dtype, &act};
+        unsigned batch = scratch ? std::min(cols, std::max(rot, 1024)) : cols;
+        unsigned shared = (batch + (batch >> 5)) * sizeof(float);
+        unsigned threads = batch >= 8192 ? 1024 : (batch >= 4096 ? 512 : 256);
+        launch("fitq2_fwht_quant_i8_block", device, {rows, 1, 1}, {threads, 1, 1}, shared, params);
+    }
+
+    void block_a8_accum(int device, uintptr_t dot_s8, uintptr_t x_scale_blk, uintptr_t sum_a_blk,
+                        uintptr_t f_acc, int m, int chunk, int clear) {
+        void* params[] = {&dot_s8, &x_scale_blk, &sum_a_blk, &f_acc, &chunk, &clear};
+        unsigned col_blocks = (unsigned(chunk) + 255) / 256;
+        launch("fitq2_block_a8_accum", device, {unsigned(m), col_blocks, 1}, {256, 1, 1}, 0, params);
+    }
+
+    void block_a8_epilogue(int device, uintptr_t f_acc, uintptr_t weighted_sum_a,
+                           uintptr_t eff_scale, uintptr_t bias, uintptr_t residual, uintptr_t out,
+                           int m, int n, int chunk, int offset, int64_t residual_stride,
+                           int dtype, int bias_dtype, int residual_dtype, float centre,
+                           float res_scale, uintptr_t res_scales, int res_scale_stride) {
+        void* params[] = {&f_acc, &weighted_sum_a, &eff_scale, &bias, &residual, &out,
+                          &n, &chunk, &offset, &residual_stride, &dtype, &bias_dtype,
+                          &residual_dtype, &centre, &res_scale, &res_scales, &res_scale_stride};
+        unsigned col_blocks = (unsigned(chunk) + 255) / 256;
+        launch("fitq2_block_a8_epilogue", device, {unsigned(m), col_blocks, 1}, {256, 1, 1}, 0, params);
+    }
+
     void gemm_sm86(const std::string& name, int device, uintptr_t x, uintptr_t words,
                    uintptr_t xscale, uintptr_t sum, uintptr_t effscale, uintptr_t bias,
                    uintptr_t residual, uintptr_t out, int m, int n, int k, int dtype,
@@ -238,13 +268,21 @@ public:
         bool small = m <= 64 || k % 64 != 0;
         if (!small && n >= 256 && m >= 256 && (dtype != 2 || (out & 3u) == 0u)) {
             unsigned words = 32;
-            if (name.ends_with("_t2")) words = 16;
-            else if (name.ends_with("_t2p5")) words = 20;
-            else if (name.ends_with("_t3")) words = 24;
-            else if (name.ends_with("_t3p5")) words = 28;
-            else if (name.ends_with("_t4")) words = 32;
-            else if (name.ends_with("_t5")) words = 40;
-            else if (name.ends_with("_t6")) words = 48;
+            if (name.ends_with("_t2") || name.ends_with("_fq2")) words = 16;
+            else if (name.ends_with("_t2p5") || name.ends_with("_fq2p5")) words = 20;
+            else if (name.ends_with("_t3") || name.ends_with("_fq3")) words = 24;
+            else if (name.ends_with("_t3p5") || name.ends_with("_fq3p5")) words = 28;
+            else if (name.ends_with("_t4") || name.ends_with("_fq4")) words = 32;
+            else if (name.ends_with("_fq4p5")) words = 36;
+            else if (name.ends_with("_t5") || name.ends_with("_fq5")) words = 40;
+            else if (name.ends_with("_fq5p5")) words = 44;
+            else if (name.ends_with("_t6") || name.ends_with("_fq6")) words = 48;
+            else if (name.ends_with("_fq0p5")) words = 4;
+            else if (name.ends_with("_fq0p75")) words = 6;
+            else if (name.ends_with("_fq1")) words = 8;
+            else if (name.ends_with("_fq1p25")) words = 10;
+            else if (name.ends_with("_fq1p5")) words = 12;
+            else if (name.ends_with("_fq1p75")) words = 14;
             unsigned smem = 3u * (128u * 16u + 16u * 4u * words) * 4u;
             unsigned tiles = grid_size(((uint64_t(n) + 255) / 256) * ((unsigned(m) + 127) / 128));
             launch(name + "_wide", device, {tiles, 1, 1}, {256, 1, 1}, smem, params);
@@ -280,6 +318,9 @@ PYBIND11_MODULE(fitq_rt_ext, m) {
         .def("bf16_rank1_epilogue", &Runtime::bf16_rank1_epilogue, py::call_guard<py::gil_scoped_release>())
         .def("int32_epilogue", &Runtime::int32_epilogue, py::call_guard<py::gil_scoped_release>())
         .def("fwht_quant_i8", &Runtime::fwht_quant_i8, py::call_guard<py::gil_scoped_release>())
+        .def("fwht_quant_i8_block", &Runtime::fwht_quant_i8_block, py::call_guard<py::gil_scoped_release>())
+        .def("block_a8_accum", &Runtime::block_a8_accum, py::call_guard<py::gil_scoped_release>())
+        .def("block_a8_epilogue", &Runtime::block_a8_epilogue, py::call_guard<py::gil_scoped_release>())
         .def("gemm_sm86", &Runtime::gemm_sm86, py::call_guard<py::gil_scoped_release>())
         .def("inv_hadamard", &Runtime::inv_hadamard, py::call_guard<py::gil_scoped_release>());
 }

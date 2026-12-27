@@ -12,7 +12,7 @@ import torch
 from safetensors import safe_open
 
 from ..encoder import quantize_matrix
-from ..spec import CODE_SPECS
+from ..spec import CODE_SPECS, is_v2_code
 from .dit_profiles import PRESETS, count_blocks, detect_architecture, select_code
 
 _FLOAT_DTYPES = {torch.float32, torch.float16, torch.bfloat16}
@@ -117,10 +117,13 @@ def _hessian_for(hessians, key, expected_k=None):
 
 @torch.no_grad()
 def convert_checkpoint(source, destination, *, preset="balanced", code=None, code_map=None,
-                       auto_budget=False, target_bpw=4.0, allowed_codes=("t3", "t3p5", "t4", "t5", "t6"),
-                       rot_in_max=1024, rot_out=1, beam=None, hessians=None, h_outs=None,
+                       fitq_version=None, auto_budget=False, target_bpw=4.0,
+                       allowed_codes=None, save_code_map=None,
+                       rot_in_max=1024, rot_out=1, beam=None, starts=1,
+                       a8_block_size=None, srow_refit=False, energy_preserve_srow=False,
+                       protect_anima_edges=True, hessians=None, h_outs=None,
                        damp_out=0.01, strict_ldlq=False, cholesky_dtype="auto"):
-    """Write a ComfyUI mixed-precision safetensors checkpoint atomically."""
+    """Write a ComfyUI mixed-precision safetensors checkpoint atomically (FITQ 1.0 or 2.0)."""
     source, destination = Path(source), Path(destination)
     if source.resolve() == destination.resolve():
         raise ValueError("Source and destination checkpoints must differ")
@@ -134,15 +137,34 @@ def convert_checkpoint(source, destination, *, preset="balanced", code=None, cod
         raise ValueError("beam must be between 1 and 2048")
     if strict_ldlq and not hessians:
         raise ValueError("strict_ldlq=True requires non-empty hessians")
+    if fitq_version is None:
+        if code is not None and is_v2_code(code):
+            fitq_version = 2
+        elif code_map is not None and any(is_v2_code(c) for c in code_map.values()):
+            fitq_version = 2
+        elif allowed_codes is not None and any(is_v2_code(c) for c in allowed_codes):
+            fitq_version = 2
+        else:
+            fitq_version = 1
+    if fitq_version not in (1, 2):
+        raise ValueError(f"Unsupported fitq_version {fitq_version!r}; expected 1 or 2")
+    if a8_block_size is not None and (int(a8_block_size) < 16 or int(a8_block_size) % 16 != 0):
+        raise ValueError(f"a8_block_size must be a positive multiple of 16, got {a8_block_size!r}")
+
+    budget_summary = None
     if auto_budget and code_map is None and code is None:
         from .sensitivity import allocate_checkpoint_codes
-        code_map, _ = allocate_checkpoint_codes(
+        code_map, budget_summary = allocate_checkpoint_codes(
             source,
             hessians=hessians,
             target_bpw=target_bpw,
+            fitq_version=fitq_version,
             allowed_codes=allowed_codes,
             rot_in_max=rot_in_max,
+            rot_out=rot_out,
             beam=32 if beam is None else min(beam, 64),
+            protect_anima_edges=protect_anima_edges,
+            save_path=save_code_map,
         )
     if code_map is not None:
         for k_cm, c_cm in code_map.items():
@@ -153,7 +175,9 @@ def convert_checkpoint(source, destination, *, preset="balanced", code=None, cod
     h_outs = {} if h_outs is None else h_outs
     started = time.perf_counter()
     quantized = ldlq_layers = rtn_fallback = weight_count = fitq_bytes = 0
+    code_histogram: dict[str, int] = {}
 
+    destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".fitq-") as work:
         output = Path(work) / "checkpoint.safetensors"
         with (Path(work) / "payload").open("w+b") as payload, safe_open(
@@ -168,7 +192,7 @@ def convert_checkpoint(source, destination, *, preset="balanced", code=None, cod
             legacy = json.loads(metadata.pop("_quantization_metadata", "{}")).get("layers", {})
             consumed = set()
             foreign_layers = set()
-            logging.info("Detected %s checkpoint", architecture)
+            logging.info("Detected %s checkpoint (FITQ v%d)", architecture, fitq_version)
 
             for key in sorted(keys):
                 if not key.endswith(".weight"):
@@ -188,7 +212,9 @@ def convert_checkpoint(source, destination, *, preset="balanced", code=None, cod
                     selected = code_map.get(key, code_map.get(layer))
                 else:
                     selected = select_code(key, view.get_shape(), architecture, preset=preset,
-                                           code=code, num_blocks=num_blocks)
+                                           code=code, num_blocks=num_blocks,
+                                           protect_anima_edges=protect_anima_edges,
+                                           fitq_version=fitq_version)
                 if selected is None and conf is not None:
                     foreign_layers.add(layer)
                     if meta_key not in keys:
@@ -227,6 +253,12 @@ def convert_checkpoint(source, destination, *, preset="balanced", code=None, cod
                 if h_out is not None and hessian is not None:
                     qm_kwargs["H_out"] = h_out
                     qm_kwargs["damp_out"] = damp_out
+                if is_v2_code(selected) and starts != 1:
+                    qm_kwargs["starts"] = starts
+                if srow_refit:
+                    qm_kwargs["srow_refit"] = True
+                if energy_preserve_srow:
+                    qm_kwargs["energy_preserve_srow"] = True
                 q = quantize_matrix(weight, selected, H=hessian, rot_in=min(k & -k, rot_cap),
                                     rot_out=rot_out, beam=beam, **qm_kwargs)
                 start = writer.offset
@@ -238,12 +270,17 @@ def convert_checkpoint(source, destination, *, preset="balanced", code=None, cod
                     writer.write(f"{layer}.weight_sign_out", q.sign_out.view(torch.int32))
                 qconf = {"format": "fitq", "code": q.code, "unit": q.unit,
                          "rot_in": q.rot_in, "rot_out": q.rot_out}
+                if is_v2_code(q.code):
+                    qconf["version"] = "2.0"
+                if a8_block_size is not None and k % int(a8_block_size) == 0:
+                    qconf["a8_block_size"] = int(a8_block_size)
                 if conf is not None and conf.get("full_precision_matrix_mult"):
                     qconf["full_precision_matrix_mult"] = True
                 writer.write(meta_key, _json_tensor(qconf))
                 fitq_bytes += writer.offset - start
                 weight_count += weight.numel()
                 quantized += 1
+                code_histogram[q.code] = code_histogram.get(q.code, 0) + 1
                 logging.info("%s %s %.2f dB SQNR%s", layer, selected, q.sqnr_db,
                              " (LDLQ)" if hessian is not None else "")
                 del weight, q, hessian
@@ -262,17 +299,21 @@ def convert_checkpoint(source, destination, *, preset="balanced", code=None, cod
 
     coverage = (100.0 * ldlq_layers / quantized) if quantized else 0.0
     stats = {
-        "architecture": architecture, "quantized_layers": quantized,
+        "architecture": architecture, "fitq_version": int(fitq_version),
+        "quantized_layers": quantized,
         "ldlq_layers": ldlq_layers, "rtn_fallback": rtn_fallback,
         "hessian_coverage": coverage,
         "file_size": destination.stat().st_size,
         "effective_bpw": 8 * fitq_bytes / weight_count if weight_count else 0.0,
+        "code_histogram": dict(sorted(code_histogram.items(), key=lambda kv: CODE_SPECS[kv[0]].bits)),
+        "budget_summary": budget_summary,
         "elapsed_seconds": time.perf_counter() - started,
     }
     logging.info(
         "Quantized layers: %d | LDLQ layers: %d | RTN fallback: %d | Hessian coverage: %.2f%%",
         quantized, ldlq_layers, rtn_fallback, coverage,
     )
-    logging.info("%d FITQ layers, %.2f MiB file, %.3f effective bpw, %.1fs",
-                 quantized, stats["file_size"] / 2**20, stats["effective_bpw"], stats["elapsed_seconds"])
+    logging.info("%d FITQ v%d layers, %.2f MiB file, %.3f effective bpw, %.1fs | codes=%s",
+                 quantized, fitq_version, stats["file_size"] / 2**20, stats["effective_bpw"],
+                 stats["elapsed_seconds"], stats["code_histogram"])
     return stats
