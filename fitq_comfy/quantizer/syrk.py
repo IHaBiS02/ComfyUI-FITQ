@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-# Adapted from Morrowmake/fitq (Copyright 2026 Morrowmake, Apache-2.0).
+# Copyright 2026 Morrowmake
+# Ported and adapted from Morrowmake/fitq (https://github.com/Morrowmake/fitq,
+# fitq/convert/syrk.py, Apache-2.0); modifications by comfyui-fitq contributors
+# (inlined FP32 matmul fallback and try/except fallback in syrk_gram).
 """Packed Lower-Triangle Triton SYRK (``X^T @ X``) for Hessian Gram accumulation.
 
 Exploits symmetry of ``H = X^T @ X`` by launching ONLY lower-triangle output tiles

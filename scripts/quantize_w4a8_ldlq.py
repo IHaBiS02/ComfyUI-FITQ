@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 IHaBiS02 / comfyui-fitq contributors
+# Codebook constants, `_nearest_sorted_idx`, and `_pick_group_s_rel_fp8` (2-step ALS
+# and +/-1 ULP e4m3fn scale search) adapted from Comfy-Org/comfy-kitchen
+# (comfy_kitchen/backends/eager/w4a8_int8.py, Copyright 2025 Comfy Org, Apache-2.0).
 """Quantize DiT safetensors to native ComfyUI W3A8 / W4A8 / W5A8 / W6A8 with ConvRot-basis LDLQ / GPTAQ.
 
 Produces 100% stock ComfyUI `AsymW4A8Int8Layout` checkpoints (`asym_w4a8_int8`, `w6a8_int8`,

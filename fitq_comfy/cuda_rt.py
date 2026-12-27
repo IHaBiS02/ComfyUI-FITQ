@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 IHaBiS02 / comfyui-fitq contributors
+# `_dlpack` helper idiom follows Comfy-Org/comfy-kitchen (Copyright 2025 Comfy Org, Apache-2.0).
 """Build and launch the FITQ CUDA kernels without nvcc.
 
 Build artifacts default to the checkout's .cache/comfyui-fitq directory.

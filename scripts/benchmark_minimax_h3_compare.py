@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 IHaBiS02 / comfyui-fitq contributors
+# `_load_gguf_model` loader sequence adapted from city96/ComfyUI-GGUF (Apache-2.0).
 """Unified A/B benchmark for MiniMax-H3 / H3-Image across FITQ, INT8-ConvRot, BF16, GGUF, NF4, FP8, NVFP4.
 
 Runs each candidate checkpoint in a fresh isolated subprocess inside real ComfyUI

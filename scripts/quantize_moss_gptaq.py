@@ -67,8 +67,10 @@ def _modulate(x: torch.Tensor, norm_w: torch.Tensor, shift: torch.Tensor, scale:
 
 
 def _rope_split_half(x: torch.Tensor, pe: torch.Tensor) -> torch.Tensor:
-    x_ = x.to(pe.dtype).unflatten(-1, (2, -1)).movedim(-2, -1).unsqueeze(-2)
-    return (pe[..., 0] * x_[..., 0] + pe[..., 1] * x_[..., 1]).movedim(-1, -2).flatten(-2).type_as(x)
+    half_a, half_b = x.to(dtype=pe.dtype).chunk(2, dim=-1)
+    out_a = pe[..., 0, 0] * half_a + pe[..., 0, 1] * half_b
+    out_b = pe[..., 1, 0] * half_a + pe[..., 1, 1] * half_b
+    return torch.cat((out_a, out_b), dim=-1).to(dtype=x.dtype)
 
 
 def _attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,

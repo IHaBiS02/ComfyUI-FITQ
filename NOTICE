@@ -17,6 +17,24 @@ Apache-2.0 / CC-BY-4.0:
   Source: https://github.com/Morrowmake/fitq
   Adaptations: Standalone ComfyUI custom node, NVRTC SM80/SM86+ CUDA kernels,
   GPU tail-biting trellis encoders (including high-beam histogram Top-K & Pass-1
-  ancestor forward-propagation), Triton lower-triangle SYRK (syrk.py), batched
-  reverse Cholesky, one- and two-sided wavefront Block LDLQ, 2-point sensitivity
-  bit-budget allocator, and SnapRef bridge.
+  ancestor forward-propagation), Triton lower-triangle SYRK (syrk.py, ported
+  and adapted from fitq/convert/syrk.py), batched reverse Cholesky and H_out
+  helpers (ldlq.py), one- and two-sided wavefront Block LDLQ, 2-point
+  sensitivity bit-budget allocator, and SnapRef bridge.
+
+Includes adaptations from the following third-party Apache-2.0 works:
+
+- Comfy-Org/comfy-kitchen:
+  Copyright (c) 2025 Comfy Org.
+  License: Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+  Source: https://github.com/Comfy-Org/comfy-kitchen
+  Adaptations: W4A8/W3A8/W5A8/W6A8 codebook / 2-step ALS / +/-1 ULP FP8 e4m3fn
+  scale search in scripts/quantize_w4a8_ldlq.py, Regular Hadamard ConvRot
+  helper in scripts/quantize_int8_convrot_ldlq.py, and DLPack wrapper idiom in
+  fitq_comfy/cuda_rt.py.
+
+- city96/ComfyUI-GGUF:
+  License: Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+  Source: https://github.com/city96/ComfyUI-GGUF
+  Adaptations: GGUF model loader helper (_load_gguf_model) in
+  scripts/benchmark_minimax_h3_compare.py.

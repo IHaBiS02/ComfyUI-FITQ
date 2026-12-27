@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 IHaBiS02 / comfyui-fitq contributors
+# `_regular_hadamard` and `_convrot_rotate_cols` adapted from Comfy-Org/comfy-kitchen
+# (comfy_kitchen/tensor/int8_utils.py, Copyright 2025 Comfy Org, Apache-2.0).
 """Offline INT8-ConvRot (group=256, per-row) quantizer with rotated-basis LDLQ/GPTQ.
 
 Produces ComfyUI / comfy_kitchen / rtx3050-comfy-opt compatible safetensors

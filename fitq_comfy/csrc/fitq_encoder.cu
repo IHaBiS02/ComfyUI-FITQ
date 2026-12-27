@@ -1,4 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 IHaBiS02 / comfyui-fitq contributors
 // FITQ 1.0 two-pass tail-biting beam Viterbi. Compiled by NVRTC.
+// Implements the FITQ 1.0 codec constants and packing specification from
+// Morrowmake/fitq FORMAT.md (Copyright 2026 Morrowmake, CC BY 4.0).
 using Word = unsigned int;
 using Key = unsigned long long;
 constexpr Key invalid = ~0ull;

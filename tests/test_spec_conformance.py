@@ -13,10 +13,7 @@ from fitq_comfy import (
 )
 from fitq_comfy.cuda_rt import decode_ring_u8, dequant_u8
 
-_DEFAULT_FORMAT = Path(__file__).resolve().parents[2] / (
-    ".gemini/antigravity-cli/brain/"
-    "3a0d27cb-b790-4d86-af9a-fae482a2ac53/scratch/fitq-upstream/FORMAT.md"
-)
+_DEFAULT_FORMAT = Path(__file__).resolve().parent / "fixtures" / "fitq_1_0_vectors.txt"
 
 
 @dataclass

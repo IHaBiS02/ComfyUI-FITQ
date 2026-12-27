@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 IHaBiS02 / comfyui-fitq contributors
+# `_diag_block_inv`, `prepare_hout`, and `reverse_cholesky_batch` adapted from
+# Morrowmake/fitq (Copyright 2026 Morrowmake, Apache-2.0).
 """Column-block LDLQ with a binary64 inverse reverse Cholesky factor."""
 
 import math

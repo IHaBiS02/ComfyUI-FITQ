@@ -1,4 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 IHaBiS02 / comfyui-fitq contributors
 // FITQ 1.0 decoding and SM86 inference. Compiled by NVRTC.
+// Implements the FITQ 1.0 codec constants and decoding specification from
+// Morrowmake/fitq FORMAT.md (Copyright 2026 Morrowmake, CC BY 4.0).
 typedef unsigned int uint32_t;
 typedef unsigned short uint16_t;
 typedef unsigned char uint8_t;
