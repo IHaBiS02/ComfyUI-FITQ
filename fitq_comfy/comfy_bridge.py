@@ -185,7 +185,7 @@ def install_comfy_fitq():
                         if last_word & pad_mask:
                             raise ValueError(f"{prefix}{s_name} has nonzero padding bits")
                 state_dict.pop(meta_key)
-                eff_scale = scale.float().mul_(unit)
+                eff_scale = scale.float() * unit
                 eff_ver = None if eff_scale.is_inference() else eff_scale._version
                 scale_ver = None if scale.is_inference() else scale._version
                 sign_ver = None if (sign_in is None or sign_in.is_inference()) else sign_in._version

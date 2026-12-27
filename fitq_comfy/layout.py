@@ -44,7 +44,7 @@ class FITQLayout(QuantizedLayout):
 
         def _refresh_derived(self, non_blocking=False):
             # Re-derive eff_scale and centered scale directly from authoritative self.scale + unit.
-            re_eff = self.scale.float().mul_(self.unit)
+            re_eff = self.scale.float() * self.unit
             if (
                 self.eff_scale is not None
                 and self.eff_scale.shape == re_eff.shape
@@ -111,7 +111,7 @@ class FITQLayout(QuantizedLayout):
                             seed=int(stochastic_rounding or 0), starts=starts)
         sign_in_t = None if q.sign_in is None else q.sign_in.view(torch.int32)
         sign_out_t = None if q.sign_out is None else q.sign_out.view(torch.int32)
-        eff_scale = q.s_row.float().mul_(q.unit)
+        eff_scale = q.s_row.float() * q.unit
         eff_scale_c = centered_eff_scale(q.code, eff_scale)
         eff_ver = None if eff_scale.is_inference() else eff_scale._version
         scale_ver = None if q.s_row.is_inference() else q.s_row._version

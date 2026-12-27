@@ -572,7 +572,19 @@ class Fitq2CudaConformance(unittest.TestCase):
         }
         lin_im = comfy_ops.mixed_precision_ops().Linear(128, 64, bias=False, device="cuda", dtype=torch.bfloat16)
         lin_im.load_state_dict(sd_im)
-        torch.testing.assert_close(lin_rm.weight.dequantize(), lin_im.weight.dequantize(), atol=0, rtol=0)
+        # Regression: FP32 weight_scale must NEVER be mutated in-place by load_state_dict, to(), clone(), or copy_from()
+        orig_scale = qm.s_row.cuda()
+        torch.testing.assert_close(lin_rm.weight.params.scale, orig_scale, atol=0, rtol=0)
+        torch.testing.assert_close(lin_im.weight.params.scale, orig_scale, atol=0, rtol=0)
+        lin_rm_cpu = lin_rm.to("cpu")
+        lin_rm_gpu = lin_rm_cpu.to("cuda")
+        torch.testing.assert_close(lin_rm_gpu.weight.params.scale, orig_scale, atol=0, rtol=0)
+        torch.testing.assert_close(lin_rm_gpu.weight.params.eff_scale, orig_scale * qm.unit, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(lin_rm_gpu.weight.dequantize(), lin_im.weight.dequantize(), atol=0, rtol=0)
+        x_chk = torch.randn(32, 128, device="cuda", dtype=torch.bfloat16)
+        y_chk = lin_rm_gpu(x_chk)
+        y_deq = F.linear(x_chk.float(), lin_rm_gpu.weight.dequantize().float()).to(torch.bfloat16)
+        self.assertLess(((y_chk.float() - y_deq.float()).norm() / y_deq.float().norm()).item(), 0.03)
 
         # Verify save() round-trip preserves version 2.0 and a8_block_size
         saved = lin_im.state_dict()
