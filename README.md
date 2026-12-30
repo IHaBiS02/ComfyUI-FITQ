@@ -2,20 +2,22 @@
 
 English | [한국어](README-ko.md)
 
-Standalone ComfyUI custom node, SM80/SM86+ CUDA inference kernels, GPU tail-biting trellis encoder, and Block LDLQ offline quantizer implementing the **FITQ 1.0** (Fewest-Instruction Trellis Quantization) format for Diffusion Transformers (DiTs) — with full **SnapRef** & LoRA compatibility and zero edits to ComfyUI core.
+Standalone ComfyUI custom node, SM80/SM86+ CUDA inference kernels, GPU tail-biting trellis encoders, and Block LDLQ / GPTAQ offline quantizer implementing both **FITQ 1.0** and **FITQ 2.0** (Fewest-Instruction Trellis Quantization, `0.5–6.0 bpw`) for Diffusion Transformers (DiTs) and Text Encoders — with full **SnapRef**, LoRA, and **[ComfyUI-MAGI2-FITQ](https://github.com/IHaBiS02/ComfyUI-MAGI2-FITQ)** compatibility and zero edits to ComfyUI core.
 
 ## Highlights
 
-- **Normative FITQ 1.0 Codec (`t2`, `t2p5`, `t3`, `t3p5`, `t4`, `t5`, `t6`)**: 100% conformant against all 19 published FITQ 1.0 section 6.8 test vectors.
-- **Zero-`nvcc` Cross-Platform SM80/SM86+ CUDA Runtime (Linux & Windows)**: Compiles `.cu` kernels via PyTorch's bundled `libnvrtc` directly to CUBIN via pure-Python `ctypes` CUDA Driver API (or `ptxas` + C++ extension on Linux) — **zero Visual Studio, `g++`, or `nvcc` required on Windows**, with automatic PyTorch eager fallback on older/non-CUDA hosts. Features **Zero-Centre SWAR INT8 decoding (`t3p5`/`t4`)** directly feeding **`comfy_kitchen` CUTLASS INT8 (`cutlass_int8_dequant` / `cutlass_int8_dequant_residual` / `cutlass_int8_dequant_rank1(_residual)`)**, vectorized `uint4` BF16 residual epilogue (`fitq_bf16_rank1_epilogue_v8`), and a 3-stage `cp.async` `128×256` 1×8-warp `fitq_gemm_sm86_*_wide` fallback (`214–215` regs, 0 bytes spill, `2.38×` faster than hybrid at `M=256` and `1.30–1.38×` faster on MOSS FFNdn `t5`/`t6` with zero `W_s8` buffer). Achieves **32–40.7 TOPS** on RTX 3050 4GB Laptop, **matching INT8-ConvRot end-to-end speed on MOSS-Image (`75.84s` vs `76.00s`) and beating INT8-ConvRot on Krea2 Turbo (`56.56s` vs `64.89s`, `-12.8%`) and MOSS SnapRef (`103.31s` vs `106.17s`) at 40–51% smaller checkpoint size**.
+- **Normative FITQ 1.0 & FITQ 2.0 Codecs**:
+  - **FITQ 2.0 (`fq0p5`, `fq0p75`, `fq1`, `fq1p25`, `fq1p5`, `fq1p75`, `fq2`, `fq2p5`, `fq3`, `fq3p5`, `fq4`, `fq4p5`, `fq5`, `fq5p5`, `fq6`)**: 15 codes spanning **`0.5 bpw` to `6.0 bpw`**, Container v2 (`container_v2.py`, float-free `weights_sha256`, optional Block-128 A8 activation quantization `--a8-block-size 128`), multi-start shifts (`--starts 1|2|4`), SM80/SM86+ NVRTC inference kernels (`fitq_kernels_v2.cu`), GPU trellis encoders (`fitq_encoder_v2.cu` + high-beam `fitq_encoder_v2_hibeam.cu`), sensitivity-guided exact DP auto-budget solver, and full conformance suite (`tests/test_fitq2_conformance.py`).
+  - **FITQ 1.0 (`t2`, `t2p5`, `t3`, `t3p5`, `t4`, `t5`, `t6`)**: 100% conformant against all 19 published FITQ 1.0 §6.8 test vectors.
+- **Zero-`nvcc` Cross-Platform SM80/SM86+ CUDA Runtime (Linux & Windows)**: Compiles `.cu` kernels via PyTorch's bundled `libnvrtc` directly to CUBIN via pure-Python `ctypes` CUDA Driver API (or `ptxas` + C++ extension on Linux) — **zero Visual Studio, `g++`, or `nvcc` required on Windows**, with automatic PyTorch eager fallback on older/non-CUDA hosts. Features **Zero-Centre SWAR INT8 decoding (`t3p5`/`t4` and FITQ 2.0 zero-centre codes)** directly feeding **`comfy_kitchen` CUTLASS INT8 (`cutlass_int8_dequant` / `cutlass_int8_dequant_residual` / `cutlass_int8_dequant_rank1(_residual)`)**, vectorized `uint4` BF16 residual epilogue (`fitq_bf16_rank1_epilogue_v8`), and a 3-stage `cp.async` `128×256` 1×8-warp `fitq_gemm_sm86_*_wide` fallback (`214–215` regs, 0 bytes spill). Achieves **32–40.7 TOPS** on RTX 3050 4GB Laptop, **matching INT8-ConvRot end-to-end speed on MOSS-Image (`75.84s` vs `76.00s`) and beating INT8-ConvRot on Krea2 Turbo (`56.56s` vs `64.89s`, `-12.8%`) and MOSS SnapRef (`103.31s` vs `106.17s`) at 40–51% smaller checkpoint size**.
 - **Native ComfyUI `W3A8 / W4A8 / W5A8 / W6A8 + ConvRot-LDLQ` Quantizer (`scripts/quantize_w4a8_ldlq.py`)**: Produces 100% stock ComfyUI `AsymW4A8Int8Layout` checkpoints (zero custom node required at inference!) while applying Regular-Hadamard ConvRot-basis panel-blocked LDLQ & optional GPTAQ shift — boosting MOSS-Image W4A8 by **`+4.49 dB` PSNR (`-50.2%` MAE)** and Krea2 Turbo W4A8 by **`+1.40 dB` PSNR (`-25.4%` MAE)** over RTN with zero speed overhead.
-- **High-Beam GPU Tail-Biting Trellis Encoder (`beam 1..2048`) + One-/Two-Sided Wavefront Block LDLQ (`d=16`)**: Warp-bitonic SMEM encoder (`beam <= 128`, up to 25k tiles/s) + 256-bin histogram Top-K fused 2-pass NVRTC encoder (`beam 256..2048` with Pass-1 `anc[K]` early-exit, adding `+1.1–6.9 dB` tile SQNR on `t3p5..t6` at zero file-size/inference-speed cost) + Triton lower-triangle SYRK (`~0.5×` FLOPs Hessian capture) + batched FP64 reverse-Cholesky + two-sided wavefront LDLQ (`H_in` + `H_out`) + DiT 2-point FP32 sensitivity bit-budget allocator (`--auto-budget --target-bpw`).
-- **Zero-Edit ComfyUI & SnapRef Integration**: Registers `FITQLayout` and `QUANT_ALGOS["fitq"]` dynamically at custom-node load time, preserves PyTorch forward hooks for **SnapRef Anima** and **SnapRef Moss**, and fuses `gelu_tanh`/`situ`/`swiglu`/residual via `linear_input_act`.
+- **High-Beam GPU Tail-Biting Trellis Encoders (`beam 1..2048`) + One-/Two-Sided Wavefront Block LDLQ / GPTAQ (`d=16`)**: Warp-bitonic SMEM encoder (`beam <= 128`, up to 25k tiles/s) + 256-bin histogram Top-K fused 2-pass NVRTC encoder (`beam 256..2048` with Pass-1 `anc[K]` early-exit, adding `+1.1–6.9 dB` tile SQNR at zero file-size/inference-speed cost) + Triton lower-triangle SYRK (`~0.5×` FLOPs Hessian capture) + batched FP64 reverse-Cholesky + two-sided wavefront LDLQ (`H_in` + `H_out`) + 2-point FP32 sensitivity exact DP + boundary-swap bit-budget allocator (`--auto-budget --target-bpw`).
+- **Zero-Edit ComfyUI, SnapRef & MAGI-2 Ecosystem Integration**: Registers `FITQLayout` and `QUANT_ALGOS["fitq"]` dynamically at custom-node load time, preserves PyTorch forward hooks for **SnapRef Anima** and **SnapRef Moss**, fuses `gelu_tanh`/`situ`/`swiglu`/residual via `linear_input_act`, and serves as the FITQ 2.0 kernel/codec backend for **[ComfyUI-MAGI2-FITQ](https://github.com/IHaBiS02/ComfyUI-MAGI2-FITQ)** (482B Sand.ai MAGI-2 & Qwen3.5-27B text encoder).
 - **Cloud / Vast.ai 33B DiT Quantizer**: Streaming sharded-safetensors quantizer for **MiniMax-H3** & **MiniMax-H3-Image** ([docs/VASTAI_MINIMAX_H3.md](docs/VASTAI_MINIMAX_H3.md)).
 
 ## Real Benchmarks (RTX 3050 4GB Laptop, `rtx3050-comfy-opt` enabled)
 
-> See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for side-by-side visual comparisons (Anima, MOSS-Image, SnapRef, Krea2) and SM86 kernel TOPS microbenchmarks.
+> See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for side-by-side visual comparisons (Anima, MOSS-Image, SnapRef, Krea2) and SM86 kernel TOPS microbenchmarks. Pre-quantized checkpoints are available on Hugging Face under [`IHaBiS`](https://huggingface.co/IHaBiS) (`Anima-FITQ`, `MOSS-Image-FITQ`, `Krea-2-FITQ`, `MiniMax-H3-FITQ`, `MiniMax-H3-Image-FITQ`, `MAGI-2-FITQ`, `MAGI-2-preview-FITQ`).
 
 ### Anima v1.1 (`896×1152`, 20 steps, CFG 4.0, `er_sde`/`simple`)
 | Model | File Size | Avg bpw (FITQ bpw) | KSampler (steady) | Peak RAM | Peak VRAM | vs BF16 PSNR / WinSSIM |
@@ -23,9 +25,11 @@ Standalone ComfyUI custom node, SM80/SM86+ CUDA inference kernels, GPU tail-biti
 | BF16 (source) | 3.90 GiB | 16.00 | 50.84s (`2.483 s/it`) | 9.26 GiB | 2,856 MiB | ref |
 | INT8 ConvRot (RTN, 254 blocks + 26 BF16 edges) | 2.47 GiB | 10.14 (~8.0) | 36.57s (`1.717 s/it`) | 5.12 GiB | 2,873 MiB | 21.47 dB / 0.7943 |
 | **INT8 ConvRot + LDLQ (all 280 blocks)** | **2.26 GiB (-215 MiB)** | **9.28 (~8.0)** | **32.55s (`1.583 s/it`)** | **4.65 GiB** | **2,775 MiB** | **22.49 dB / 0.8262 (+1.02 dB)** |
-| FITQ `compact` (RTN, 280 blocks) | 1.38 GiB | 5.67 (3.74) | 43.94s (`2.160 s/it`) | 3.33 GiB | 2,523 MiB | 14.42 dB / 0.4773 |
+| **FITQ 2.0 Auto `4.5 bpw` LDLQ (254L, edges BF16)** | **1.84 GiB (47.2%)** | **4.50 eff (`fq3..fq6`)** | **43.59s (`1.952 s/it`)** | **3.33 GiB** | **2,934 MiB** | **20.28 dB / 0.7273** |
+| **FITQ 2.0 Auto `3.0 bpw` min-2.5 LDLQ (all 280L)** | **1.23 GiB (31.5%)** | **3.00 eff (`fq2p5..fq4p5`)** | **38.00s (`1.779 s/it`, `-24.5%` vs BF16!)** | **3.33 GiB** | **2,307 MiB** | **17.27 dB / 0.6013** *(beats FITQ 1.0 Ultra GPTAQ `16.78 dB`)* |
+| FITQ 1.0 `compact` (RTN, 280 blocks) | 1.38 GiB | 5.67 (3.74) | 43.94s (`2.160 s/it`) | 3.33 GiB | 2,523 MiB | 14.42 dB / 0.4773 |
 | ComfyUI `W4A8` (RTN) | 1.54 GiB | 6.31 (~4.5) | 36.7s (`1.750 s/it`) | 4.35 GiB | 2,616 MiB | 18.51 dB / 0.6272 |
-| **FITQ `balanced-ldlq` (280 blocks)** | **1.53 GiB (39.3%)** | **6.29 (4.47)** | **38.80s (`1.856 s/it`)** | **3.33 GiB** | **2,622 MiB** | **20.15 dB / 0.7496** (`gptaq`: **20.98 dB**) |
+| **FITQ 1.0 `balanced-ldlq` (280 blocks)** | **1.53 GiB (39.3%)** | **6.29 (4.47)** | **38.80s (`1.856 s/it`)** | **3.33 GiB** | **2,622 MiB** | **20.15 dB / 0.7496** (`gptaq`: **20.98 dB**) |
 | SnapRef Anima (`balanced-ldlq`, 16st) | 1.53 GiB | 6.29 (4.47) | 47.70s (`2.783 s/it`) | 4.83 GiB | 2,934 MiB | 18.21 dB / 0.7229 (vs INT8) |
 
 ### MOSS-Image SFT (`1024×1024`, 16 steps, CFG 2.5, `er_sde`/`simple`)
@@ -53,23 +57,35 @@ Standalone ComfyUI custom node, SM80/SM86+ CUDA inference kernels, GPU tail-biti
 
 ## Installation
 
-Symlink or clone this repository into `ComfyUI/custom_nodes/ComfyUI-FITQ`:
+Clone or symlink this repository into `ComfyUI/custom_nodes/ComfyUI-FITQ`:
 
 ```bash
 git clone https://github.com/IHaBiS02/ComfyUI-FITQ.git ComfyUI/custom_nodes/ComfyUI-FITQ
 ```
 
-Restart ComfyUI — FITQ checkpoints load directly through the standard **Load Diffusion Model** node.
+Restart ComfyUI — both **FITQ 1.0** and **FITQ 2.0** checkpoints (including quantized Diffusion Models and Qwen3.5 FITQ 2.0 Text Encoders) load directly through standard ComfyUI loaders (**Load Diffusion Model** / **Load CLIP**).
 
 ## Offline Quantization CLI
 
-> Full guide to presets (`quality` / `balanced` / `compact` / `ultra`), protected FP32/BF16 layers, LDLQ Hessian calibration, MiniMax-H3 / H3-Image, and all CLI flags: **[docs/QUANTIZATION.md](docs/QUANTIZATION.md)** ([한국어](docs/QUANTIZATION-ko.md)).
+> Full guide to presets (`quality` / `balanced` / `compact` / `ultra` / `extreme`), protected FP32/BF16 layers, LDLQ Hessian calibration, MiniMax-H3 / H3-Image, and all CLI flags: **[docs/QUANTIZATION.md](docs/QUANTIZATION.md)** ([한국어](docs/QUANTIZATION-ko.md)).
 
 ### One-Command All-in-One (Recommended)
-Auto-detects architecture (`anima`, `moss`, `krea2`, `minimax_h3`, `minimax_h3_image`, or generic DiT), collects/reuses Hessians, and quantizes to FITQ 1.0 or INT8-ConvRot + LDLQ:
+Auto-detects architecture (`anima`, `moss`, `krea2`, `minimax_h3`, `minimax_h3_image`, or generic DiT), collects/reuses Hessians, and quantizes to **FITQ 2.0**, **FITQ 1.0**, **INT8-ConvRot + LDLQ**, or **native ComfyUI W3A8–W6A8 + ConvRot-LDLQ**:
 
 ```bash
-# FITQ balanced + automatic Hessian calibration & Block LDLQ
+# FITQ 2.0 sensitivity-guided auto-budget + Block LDLQ (recommended for 2.0–4.5 bpw!)
+python scripts/quantize_model.py \
+    ../ComfyUI/models/diffusion_models/anima-aesthetic-v1.1.safetensors \
+    models_out/anima-fitq2-auto3p0-ldlq.safetensors \
+    --format fitq2 --auto-budget --target-bpw 3.0 --beam 256
+
+# FITQ 2.0 balanced preset with optional multi-start shifts & Block-128 A8
+python scripts/quantize_model.py \
+    ../ComfyUI/models/diffusion_models/moss_image_sft_bf16.safetensors \
+    models_out/moss-fitq2-balanced-ldlq.safetensors \
+    --format fitq2 --preset balanced --starts 2
+
+# FITQ 1.0 balanced + automatic Hessian calibration & Block LDLQ
 python scripts/quantize_model.py \
     ../ComfyUI/models/diffusion_models/anima-aesthetic-v1.1.safetensors \
     models_out/anima-fitq-balanced-ldlq.safetensors
@@ -79,11 +95,6 @@ python scripts/quantize_model.py \
     ../ComfyUI/models/diffusion_models/moss_image_sft_bf16.safetensors \
     models_out/moss-fitq-auto4p0-b512.safetensors \
     --auto-budget --target-bpw 4.0 --beam 512
-
-# Krea2 / large DiT with compact preset
-python scripts/quantize_model.py \
-    ../ComfyUI/models/diffusion_models/krea2_turbo_anime_v3.0_bf16.safetensors \
-    models_out/krea2-fitq-compact-ldlq.safetensors --preset compact
 
 # MiniMax-H3 / MiniMax-H3-Image (33B Video+Audio or Image; single file or sharded HF dir)
 python scripts/quantize_model.py \
@@ -96,7 +107,7 @@ python scripts/quantize_model.py \
     ../ComfyUI/models/diffusion_models/anima-aesthetic-v1.1.safetensors \
     models_out/anima-int8convrot-ldlq.safetensors --format int8_convrot
 
-# Native ComfyUI W4A8 / W6A8 + ConvRot-basis LDLQ (100% stock ComfyUI, zero custom node at inference!)
+# Native ComfyUI W4A8 / W6A8 + ConvRot-LDLQ (100% stock ComfyUI, zero custom node at inference!)
 python scripts/quantize_model.py \
     ../ComfyUI/models/diffusion_models/moss_image_sft_bf16.safetensors \
     models_out/moss-w4a8-ldlq.safetensors --format asym_w4a8_int8
@@ -106,12 +117,12 @@ python scripts/quantize_model.py \
 Supported built-in architectures (auto-detected, including automatic LDLQ calibration): **`anima`**, **`moss`**, **`krea2`**, **`minimax_h3`**, **`minimax_h3_image`** (plus **`generic`** fallback for other DiTs; FP32 islands such as MiniMax-H3 `video_patch_proj` / `audio_patch_proj` / `final_layer` / `adaln_t_table` / `rope.inv_freq` and `token_refiner` are automatically preserved).
 
 - **Quality presets** (embeddings, AdaLN, norms, and output heads stay unquantized):
-  - `quality`: Attention `t6` / MLP `t5` (~5.3 bpw, highest fidelity)
-  - `balanced` *(default)*: Attention `t5` (Krea2 `t4`) / MLP `t4` (~4.3–4.5 bpw)
-  - `compact`: Attention `t4` / MLP `t3p5` (~3.65 bpw)
-  - `ultra`: Attention `t3p5` / MLP `t2p5` (~2.8 bpw, 4× faster encoding than `t3`)
-  - `extreme`: Attention `t3p5` / MLP `t2` (~2.45 bpw, 16× faster encoding than `t3`)
-  - Single-code override: `--code t4` etc. (add `--no-ldlq` for fast RTN without Hessians)
+  - `quality`: Attention `fq6`/`t6` · MLP `fq5`/`t5` (~5.3 bpw, highest fidelity)
+  - `balanced` *(default)*: Attention `fq5`/`t5` (Krea2 `fq4`/`t4`) · MLP `fq4`/`t4` (~4.3–4.5 bpw)
+  - `compact`: Attention `fq4`/`t4` · MLP `fq3p5`/`t3p5` (~3.65 bpw)
+  - `ultra`: Attention `fq3`/`t3p5` · MLP `fq2p5`/`t2p5` (~2.7–2.8 bpw)
+  - `extreme`: Attention `fq2p5`/`t3p5` · MLP `fq2`/`t2` (~2.2–2.45 bpw)
+  - Single-code override: `--code fq4` / `--code t4` etc. (add `--no-ldlq` for fast RTN without Hessians; use `--format fitq2 --auto-budget --target-bpw <bpw>` for arbitrary 0.5–6.0 bpw sensitivity-allocated mixed precision).
 
 ### Step-by-Step Scripts
 
@@ -121,11 +132,11 @@ python scripts/calibrate_dit.py --arch moss \
     --model ComfyUI/models/diffusion_models/moss_image_sft_int8_convrot.safetensors \
     --out models_out/moss_sft_hessians --steps 4 --prompts 2
 
-# 2) Quantize DiT checkpoint to FITQ with Block LDLQ
+# 2) Quantize DiT checkpoint to FITQ 2.0 (or FITQ 1.0) with Block LDLQ
 python scripts/quantize_dit.py \
     ComfyUI/models/diffusion_models/moss_image_sft_bf16.safetensors \
-    models_out/moss_image_sft-fitq-balanced-ldlq.safetensors \
-    --preset balanced --beam 32 --rot-in-max 1024 \
+    models_out/moss_image_sft-fitq2-balanced-ldlq.safetensors \
+    --fitq-version 2 --preset balanced --beam 32 --rot-in-max 1024 \
     --hessians models_out/moss_sft_hessians
 
 # 3) Optional: Quantize DiT checkpoint to INT8-ConvRot with Regular-Hadamard LDLQ
@@ -134,7 +145,7 @@ python scripts/quantize_int8_convrot_ldlq.py \
     models_out/anima-int8convrot-ldlq.safetensors \
     --hessians models_out/anima_v11_hessians
 
-# 4) Optional: Quantize DiT checkpoint to native ComfyUI W3A8/W4A8/W5A8/W6A8 with ConvRot-basis LDLQ
+# 4) Optional: Quantize DiT checkpoint to native ComfyUI W3A8/W4A8/W5A8/W6A8 with ConvRot-LDLQ
 python scripts/quantize_w4a8_ldlq.py \
     ComfyUI/models/diffusion_models/moss_image_sft_bf16.safetensors \
     models_out/moss-w4a8-ldlq.safetensors \
@@ -149,4 +160,4 @@ python -m unittest discover -s tests -v
 
 ## License
 
-Apache-2.0 ([LICENSE](LICENSE)). See [NOTICE](NOTICE) for FITQ 1.0 format specification (CC BY 4.0) and reference implementation (Apache-2.0) attribution.
+Apache-2.0 ([LICENSE](LICENSE)). See [NOTICE](NOTICE) for FITQ 1.0 & 2.0 format specifications (CC BY 4.0) and reference implementation (Apache-2.0) attributions.
